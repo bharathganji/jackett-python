@@ -12,7 +12,9 @@ from app.services.cache import (
 )
 from app.services.jackett_client import (
     _fetch_results_from_jackett,
+    _parse_indexer_categories,
     fetch_indexers_data,
+    get_detailed_configured_indexers,
     get_jackett_cookie,
     get_jackett_cookie_cached,
 )
@@ -202,3 +204,74 @@ async def test_fetch_results_from_jackett_expired_cookie_retry():
         assert results[0]["Title"] == "Test Torrent"
         assert call_count == 2
 
+
+def test_parse_indexer_categories_normalizes_sorts_and_deduplicates():
+    caps = [
+        {"ID": "5070", "Name": "Anime"},
+        {"ID": 2040, "Name": "Movies/HD"},
+        {"ID": "2000", "Name": "Movies"},
+        {"ID": "2000", "Name": "Duplicate Movies"},
+        {"ID": "100001", "Name": "Custom - 1080p"},
+        {"ID": "500", "Name": "Low Range"},
+        {"ID": "9500", "Name": "High Range"},
+        {"ID": "abc", "Name": "Non Numeric"},
+        {"id": "3010", "name": "Audio/MP3"},
+        {"ID": True, "Name": "Bool ID"},
+        {"ID": "", "Name": "Empty ID"},
+        {"ID": "4000", "Name": "   "},
+        "invalid-item",
+    ]
+
+    result = _parse_indexer_categories(caps)
+
+    assert result == [
+        {"id": "500", "name": "Low Range", "group": "Other"},
+        {"id": "2000", "name": "Movies", "group": "Movies"},
+        {"id": "2040", "name": "Movies/HD", "group": "Movies"},
+        {"id": "3010", "name": "Audio/MP3", "group": "Audio"},
+        {"id": "5070", "name": "Anime", "group": "TV"},
+        {"id": "9500", "name": "High Range", "group": "Other"},
+        {"id": "100001", "name": "Custom - 1080p", "group": "Other"},
+        {"id": "abc", "name": "Non Numeric", "group": "Other"},
+    ]
+
+
+def test_parse_indexer_categories_handles_invalid_caps():
+    assert _parse_indexer_categories(None) == []
+    assert _parse_indexer_categories("not-a-list") == []
+    assert _parse_indexer_categories([]) == []
+
+
+@pytest.mark.asyncio
+async def test_get_detailed_configured_indexers_includes_categories():
+    sample_indexers = [
+        {
+            "id": "1337x",
+            "configured": True,
+            "site_link": "https://1337x.to/",
+            "caps": [
+                {"ID": "2000", "Name": "Movies"},
+                {"ID": "5000", "Name": "TV"},
+            ],
+        },
+        {
+            "id": "unconfigured_site",
+            "configured": False,
+            "site_link": "https://example.com/",
+            "caps": [{"ID": "2000", "Name": "Movies"}],
+        },
+    ]
+
+    with patch("app.services.jackett_client.fetch_indexers_data", return_value=sample_indexers):
+        result = await get_detailed_configured_indexers("dummy_cookie")
+
+    assert result == [
+        {
+            "id": "1337x",
+            "site_link": "https://1337x.to/",
+            "categories": [
+                {"id": "2000", "name": "Movies", "group": "Movies"},
+                {"id": "5000", "name": "TV", "group": "TV"},
+            ],
+        }
+    ]

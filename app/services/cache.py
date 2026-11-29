@@ -1,13 +1,27 @@
 import logging
 import os
+from typing import TypedDict
 
 from diskcache import Cache
 
 logger = logging.getLogger(__name__)
 
+
+class IndexerCategory(TypedDict):
+    id: str
+    name: str
+    group: str
+
+
+class DetailedIndexer(TypedDict):
+    id: str
+    site_link: str
+    categories: list[IndexerCategory]
+
+
 CACHE_DIR = os.path.join(os.getcwd(), "cache_dir")
 CACHE_KEY = "configured_indexers"
-CACHE_KEY_DETAILED = "configured_indexers_detailed"
+CACHE_KEY_DETAILED = "configured_indexers_detailed_v2"
 CACHE_KEY_COOKIE = "jackett_cookie"
 CACHE_DURATION = 86400  # seconds (24 hours)
 CACHE_COOKIE_DURATION = 1209600  # seconds (14 days)
@@ -74,7 +88,7 @@ def set_configured_indexers_in_cache(indexers: list[str]) -> bool:
         return False
 
 
-def get_detailed_configured_indexers_from_cache() -> list[dict[str, str]] | None:
+def get_detailed_configured_indexers_from_cache() -> list[DetailedIndexer] | None:
     """
     Loads detailed configured indexers from diskcache.
     Returns None if cache is unavailable or key doesn't exist.
@@ -99,7 +113,7 @@ def get_detailed_configured_indexers_from_cache() -> list[dict[str, str]] | None
         return None
 
 
-def set_detailed_configured_indexers_in_cache(indexers: list[dict[str, str]]) -> bool:
+def set_detailed_configured_indexers_in_cache(indexers: list[DetailedIndexer]) -> bool:
     """
     Saves detailed configured indexers to diskcache.
     Returns True if successful, False otherwise.
@@ -113,7 +127,14 @@ def set_detailed_configured_indexers_in_cache(indexers: list[dict[str, str]]) ->
         return False
 
     # Validate structure
-    if not all(isinstance(item, dict) and "id" in item and "site_link" in item for item in indexers):
+    if not all(
+        isinstance(item, dict)
+        and "id" in item
+        and "site_link" in item
+        and "categories" in item
+        and isinstance(item["categories"], list)
+        for item in indexers
+    ):
         logger.error("Invalid detailed indexers structure for cache")
         return False
 

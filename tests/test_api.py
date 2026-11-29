@@ -79,3 +79,52 @@ def test_search_multiple_validation():
     response3 = client.post("/search/multiple?query=ubuntu", json={"indexer_ids": ["  ", ""]})
     assert response3.status_code == 400
     assert "At least one valid indexer ID is required" in response3.json()["detail"]
+
+
+def test_get_indexers_returns_cached_categories():
+    cached = [
+        {
+            "id": "1337x",
+            "site_link": "https://1337x.to/",
+            "categories": [{"id": "2000", "name": "Movies", "group": "Movies"}],
+        }
+    ]
+
+    with patch("app.api.get_detailed_configured_indexers_from_cache", return_value=cached):
+        response = client.get("/indexers")
+
+    assert response.status_code == 200
+    assert response.json() == {"indexers": cached, "total": 1}
+
+
+def test_get_indexers_refresh_bypasses_cache():
+    fresh = [
+        {
+            "id": "yts",
+            "site_link": "https://yts.mx/",
+            "categories": [{"id": "2000", "name": "Movies", "group": "Movies"}],
+        }
+    ]
+
+    with (
+        patch("app.api.get_detailed_configured_indexers_from_cache") as mock_get_cache,
+        patch("app.api.get_jackett_cookie_cached", new=AsyncMock(return_value="cookie")),
+        patch("app.api.get_detailed_configured_indexers", new=AsyncMock(return_value=fresh)),
+        patch("app.api.set_detailed_configured_indexers_in_cache") as mock_set_cache,
+        patch("app.api.set_configured_indexers_in_cache") as mock_set_simple,
+    ):
+        response = client.get("/indexers?refresh=true")
+
+    assert response.status_code == 200
+    assert response.json() == {"indexers": fresh, "total": 1}
+    mock_get_cache.assert_not_called()
+    mock_set_cache.assert_called_once_with(fresh)
+    mock_set_simple.assert_called_once_with(["yts"])
+
+
+def test_root_documents_categories():
+    response = client.get("/")
+    assert response.status_code == 200
+    data = response.json()
+    assert "categories" in data["endpoints"]["/indexers"]
+    assert "categories" in data["enhancements"]["indexers_endpoint"]

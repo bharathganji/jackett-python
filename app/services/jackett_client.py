@@ -10,6 +10,8 @@ from fastapi import HTTPException
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.services.cache import (
+    DetailedIndexer,
+    IndexerCategory,
     clear_jackett_cookie_cache,
     get_jackett_cookie_from_cache,
     set_jackett_cookie_in_cache,
@@ -201,20 +203,86 @@ async def get_configured_indexers(jackett_cookie: str | None = None) -> list[str
     return configured_indexers
 
 
-async def get_detailed_configured_indexers(jackett_cookie: str | None = None) -> list[dict[str, str]]:
+TORZNAB_PARENT_GROUPS: dict[int, str] = {
+    1000: "Console",
+    2000: "Movies",
+    3000: "Audio",
+    4000: "PC",
+    5000: "TV",
+    6000: "XXX",
+    7000: "Books",
+    8000: "Other",
+}
+
+
+def _parse_indexer_categories(caps: Any) -> list[IndexerCategory]:
+    """Normalize Jackett indexer `caps` entries into deduplicated, sorted categories."""
+    if not isinstance(caps, list):
+        return []
+
+    seen_ids: set[str] = set()
+    categories: list[IndexerCategory] = []
+
+    for item in caps:
+        if not isinstance(item, dict):
+            continue
+
+        raw_id = item.get("ID", item.get("id"))
+        raw_name = item.get("Name", item.get("name"))
+        if (
+            not isinstance(raw_id, (int, str))
+            or isinstance(raw_id, bool)
+            or not isinstance(raw_name, str)
+        ):
+            continue
+
+        id_str = str(raw_id).strip()
+        name_str = raw_name.strip()
+        if not id_str or not name_str or id_str in seen_ids:
+            continue
+
+        seen_ids.add(id_str)
+
+        group = "Other"
+        try:
+            num_id = int(id_str)
+        except ValueError:
+            num_id = None
+
+        if num_id is not None and 1000 <= num_id <= 8999:
+            group = TORZNAB_PARENT_GROUPS.get((num_id // 1000) * 1000, "Other")
+
+        categories.append({
+            "id": id_str,
+            "name": name_str,
+            "group": group,
+        })
+
+    def _sort_key(cat: IndexerCategory) -> tuple[int, int, str]:
+        if cat["id"].isdigit():
+            return (0, int(cat["id"]), cat["id"])
+        return (1, 0, cat["id"])
+
+    categories.sort(key=_sort_key)
+    return categories
+
+
+async def get_detailed_configured_indexers(jackett_cookie: str | None = None) -> list[DetailedIndexer]:
     """
-    Get detailed information about configured indexers including id and site_link.
-    Returns a list of dictionaries with 'id' and 'site_link' fields.
+    Get detailed information about configured indexers including id, site_link, and categories.
+    Returns a list of dictionaries with 'id', 'site_link', and 'categories' fields.
     """
     indexers_data = await fetch_indexers_data(jackett_cookie)
-    detailed_indexers = []
+    detailed_indexers: list[DetailedIndexer] = []
     for indexer in indexers_data:
         if (isinstance(indexer, dict) and
             indexer.get("configured", False) and
             indexer.get("id")):
+            site_link = indexer.get("site_link", "")
             detailed_indexers.append({
-                "id": indexer["id"],
-                "site_link": indexer.get("site_link", "")
+                "id": str(indexer["id"]),
+                "site_link": str(site_link) if site_link is not None else "",
+                "categories": _parse_indexer_categories(indexer.get("caps")),
             })
     if not detailed_indexers:
         logger.warning(NO_CONFIGURED_INDEXERS)
