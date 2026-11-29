@@ -86,7 +86,7 @@ def test_get_indexers_returns_cached_categories():
         {
             "id": "1337x",
             "site_link": "https://1337x.to/",
-            "categories": [{"id": "2000", "name": "Movies", "group": "Movies"}],
+            "categories": ["Movies"],
         }
     ]
 
@@ -102,7 +102,7 @@ def test_get_indexers_refresh_bypasses_cache():
         {
             "id": "yts",
             "site_link": "https://yts.mx/",
-            "categories": [{"id": "2000", "name": "Movies", "group": "Movies"}],
+            "categories": ["Movies"],
         }
     ]
 

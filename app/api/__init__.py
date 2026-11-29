@@ -297,7 +297,7 @@ async def get_indexers(refresh: bool = False):
             {
                 "id": "indexer_id",
                 "site_link": "https://example.com",
-                "categories": [{"id": "2000", "name": "Movies", "group": "Movies"}]
+                "categories": ["Movies", "TV"]
             },
             ...
         ],
@@ -447,7 +447,7 @@ async def root():
         },
         "enhancements": {
             "multiple_indexer_search": "New POST endpoint at /search/multiple accepts array of indexer IDs",
-            "indexers_endpoint": "Returns [{'id': 'indexer_id', 'site_link': 'https://...', 'categories': [...]}] instead of just IDs",
+            "indexers_endpoint": "Returns [{'id': 'indexer_id', 'site_link': 'https://...', 'categories': ['Movies', ...]}] instead of just IDs",
             "backward_compatibility": "All existing search functions remain unchanged",
             "caching": "Enhanced caching with detailed indexer information",
         },

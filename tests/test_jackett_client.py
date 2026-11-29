@@ -224,16 +224,7 @@ def test_parse_indexer_categories_normalizes_sorts_and_deduplicates():
 
     result = _parse_indexer_categories(caps)
 
-    assert result == [
-        {"id": "500", "name": "Low Range", "group": "Other"},
-        {"id": "2000", "name": "Movies", "group": "Movies"},
-        {"id": "2040", "name": "Movies/HD", "group": "Movies"},
-        {"id": "3010", "name": "Audio/MP3", "group": "Audio"},
-        {"id": "5070", "name": "Anime", "group": "TV"},
-        {"id": "9500", "name": "High Range", "group": "Other"},
-        {"id": "100001", "name": "Custom - 1080p", "group": "Other"},
-        {"id": "abc", "name": "Non Numeric", "group": "Other"},
-    ]
+    assert result == ["Audio", "Movies", "TV", "Other"]
 
 
 def test_parse_indexer_categories_handles_invalid_caps():
@@ -269,9 +260,6 @@ async def test_get_detailed_configured_indexers_includes_categories():
         {
             "id": "1337x",
             "site_link": "https://1337x.to/",
-            "categories": [
-                {"id": "2000", "name": "Movies", "group": "Movies"},
-                {"id": "5000", "name": "TV", "group": "TV"},
-            ],
+            "categories": ["Movies", "TV"],
         }
     ]
