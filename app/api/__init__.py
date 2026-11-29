@@ -289,22 +289,30 @@ async def search(query: str):
 
 
 @app.get("/indexers")
-async def get_indexers():
+async def get_indexers(refresh: bool = False):
     """
-    Get configured indexers with detailed information including id and site_link.
+    Get configured indexers with detailed information including id, site_link, and categories.
     Returns: {
-        "indexers": [{"id": "indexer_id", "site_link": "https://example.com"}, ...],
+        "indexers": [
+            {
+                "id": "indexer_id",
+                "site_link": "https://example.com",
+                "categories": [{"id": "2000", "name": "Movies", "group": "Movies"}]
+            },
+            ...
+        ],
         "total": 5
     }
     """
     try:
-        # Try to get detailed indexers from cache first
-        detailed_indexers = get_detailed_configured_indexers_from_cache()
-        if detailed_indexers:
-            return JSONResponse(content={
-                "indexers": detailed_indexers,
-                "total": len(detailed_indexers),
-            })
+        # Try to get detailed indexers from cache first unless refresh is requested
+        if not refresh:
+            detailed_indexers = get_detailed_configured_indexers_from_cache()
+            if detailed_indexers:
+                return JSONResponse(content={
+                    "indexers": detailed_indexers,
+                    "total": len(detailed_indexers),
+                })
 
         # If not in cache, fetch from Jackett API
         jackett_cookie = await get_jackett_cookie_cached()
@@ -435,11 +443,11 @@ async def root():
             "/search": "Search all configured indexers",
             "/search/{indexer_id}": "Search a specific indexer",
             "/search/multiple": "Search multiple specific indexers (POST with JSON body)",
-            "/indexers": "Get detailed list of configured indexers with site links",
+            "/indexers": "Get detailed list of configured indexers with site links and supported categories",
         },
         "enhancements": {
             "multiple_indexer_search": "New POST endpoint at /search/multiple accepts array of indexer IDs",
-            "indexers_endpoint": "Returns [{'id': 'indexer_id', 'site_link': 'https://...'}] instead of just IDs",
+            "indexers_endpoint": "Returns [{'id': 'indexer_id', 'site_link': 'https://...', 'categories': [...]}] instead of just IDs",
             "backward_compatibility": "All existing search functions remain unchanged",
             "caching": "Enhanced caching with detailed indexer information",
         },
