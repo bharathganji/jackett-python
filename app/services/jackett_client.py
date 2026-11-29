@@ -11,7 +11,6 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.services.cache import (
     DetailedIndexer,
-    IndexerCategory,
     clear_jackett_cookie_cache,
     get_jackett_cookie_from_cache,
     set_jackett_cookie_in_cache,
@@ -215,13 +214,12 @@ TORZNAB_PARENT_GROUPS: dict[int, str] = {
 }
 
 
-def _parse_indexer_categories(caps: Any) -> list[IndexerCategory]:
-    """Normalize Jackett indexer `caps` entries into deduplicated, sorted categories."""
+def _parse_indexer_categories(caps: Any) -> list[str]:
+    """Normalize Jackett indexer `caps` entries into unique, sorted top-level category groups."""
     if not isinstance(caps, list):
         return []
 
-    seen_ids: set[str] = set()
-    categories: list[IndexerCategory] = []
+    groups: set[str] = set()
 
     for item in caps:
         if not isinstance(item, dict):
@@ -238,10 +236,8 @@ def _parse_indexer_categories(caps: Any) -> list[IndexerCategory]:
 
         id_str = str(raw_id).strip()
         name_str = raw_name.strip()
-        if not id_str or not name_str or id_str in seen_ids:
+        if not id_str or not name_str:
             continue
-
-        seen_ids.add(id_str)
 
         group = "Other"
         try:
@@ -252,19 +248,9 @@ def _parse_indexer_categories(caps: Any) -> list[IndexerCategory]:
         if num_id is not None and 1000 <= num_id <= 8999:
             group = TORZNAB_PARENT_GROUPS.get((num_id // 1000) * 1000, "Other")
 
-        categories.append({
-            "id": id_str,
-            "name": name_str,
-            "group": group,
-        })
+        groups.add(group)
 
-    def _sort_key(cat: IndexerCategory) -> tuple[int, int, str]:
-        if cat["id"].isdigit():
-            return (0, int(cat["id"]), cat["id"])
-        return (1, 0, cat["id"])
-
-    categories.sort(key=_sort_key)
-    return categories
+    return sorted(groups, key=lambda g: (g == "Other", g))
 
 
 async def get_detailed_configured_indexers(jackett_cookie: str | None = None) -> list[DetailedIndexer]:

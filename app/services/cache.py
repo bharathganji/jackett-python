@@ -7,21 +7,15 @@ from diskcache import Cache
 logger = logging.getLogger(__name__)
 
 
-class IndexerCategory(TypedDict):
-    id: str
-    name: str
-    group: str
-
-
 class DetailedIndexer(TypedDict):
     id: str
     site_link: str
-    categories: list[IndexerCategory]
+    categories: list[str]
 
 
 CACHE_DIR = os.path.join(os.getcwd(), "cache_dir")
 CACHE_KEY = "configured_indexers"
-CACHE_KEY_DETAILED = "configured_indexers_detailed_v2"
+CACHE_KEY_DETAILED = "configured_indexers_detailed_v3"
 CACHE_KEY_COOKIE = "jackett_cookie"
 CACHE_DURATION = 86400  # seconds (24 hours)
 CACHE_COOKIE_DURATION = 1209600  # seconds (14 days)
@@ -133,6 +127,7 @@ def set_detailed_configured_indexers_in_cache(indexers: list[DetailedIndexer]) -
         and "site_link" in item
         and "categories" in item
         and isinstance(item["categories"], list)
+        and all(isinstance(cat, str) for cat in item["categories"])
         for item in indexers
     ):
         logger.error("Invalid detailed indexers structure for cache")
