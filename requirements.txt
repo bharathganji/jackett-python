@@ -1,8 +1,0 @@
-fastapi
-uvicorn
-python-dotenv
-httpx
-orjson
-diskcache
-aiofiles
-pydantic_settings

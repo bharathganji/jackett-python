@@ -29,6 +29,39 @@ def test_create_magnet_link_none_when_empty():
     assert create_magnet_link({}) is None
 
 
+def test_create_magnet_link_handles_empty_whitespace_and_non_string_fields():
+    assert (
+        create_magnet_link(
+            {
+                "MagnetUri": "",
+                "Link": "https://example.com/file.torrent",
+                "InfoHash": "ABCDEF1234",
+            }
+        )
+        == "magnet:?xt=urn:btih:abcdef1234"
+    )
+    assert (
+        create_magnet_link(
+            {
+                "MagnetUri": "   ",
+                "Link": "https://example.com/file.torrent",
+                "InfoHash": 12345,
+            }
+        )
+        == "https://example.com/file.torrent"
+    )
+    assert (
+        create_magnet_link(
+            {
+                "MagnetUri": 999,
+                "Link": "https://example.com/file.torrent",
+                "InfoHash": "   ",
+            }
+        )
+        == "https://example.com/file.torrent"
+    )
+
+
 def test_trimmed_result_formats_keys():
     raw = {
         "Title": "Linux ISO 24.04",
@@ -50,7 +83,8 @@ def test_trimmed_result_formats_keys():
     assert trimmed["Leechers"] == 5
     assert trimmed["InfoHash"] == "hash123"
     assert trimmed["IndexerId"] == "ubuntu_tracker"
-    assert trimmed["year"] == 2024
+    assert trimmed["Year"] == 2024
+    assert "year" not in trimmed
     assert trimmed["Details"] == "https://example.com/details/1"
 
 
@@ -60,13 +94,19 @@ def test_result_deduplicator():
     res1 = {"InfoHash": "unique_hash_1"}
     res2 = {"InfoHash": "unique_hash_2"}
     res1_dup = {"InfoHash": "unique_hash_1"}
+    res1_upper_dup = {"InfoHash": "UNIQUE_HASH_1"}
+    res1_padded_dup = {"InfoHash": "  Unique_Hash_1  "}
     no_hash = {"Title": "No Hash Torrent"}
+    int_hash = {"InfoHash": 123456}
 
     assert not dedup.is_duplicate(res1)
     assert not dedup.is_duplicate(res2)
     assert dedup.is_duplicate(res1_dup)
-    # Result without infohash is not treated as duplicate
+    assert dedup.is_duplicate(res1_upper_dup)
+    assert dedup.is_duplicate(res1_padded_dup)
+    # Result without string infohash is not treated as duplicate
     assert not dedup.is_duplicate(no_hash)
+    assert not dedup.is_duplicate(int_hash)
 
     # Test reset
     dedup.reset()

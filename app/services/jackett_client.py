@@ -2,6 +2,10 @@ import asyncio
 import ipaddress
 import json
 import logging
+import random
+import re
+import time
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
 
@@ -22,8 +26,17 @@ logger = logging.getLogger(__name__)
 # Constants for error messages
 INVALID_RESPONSE_FORMAT = "Invalid response format from Jackett API"
 NO_CONFIGURED_INDEXERS = "No configured indexers found"
+TRANSIENT_HTTP_STATUSES = frozenset({502, 503, 504})
 
+_APIKEY_PARAM_RE = re.compile(r"(?i)(apikey=)([^&\s'\"]+)")
 _cookie_lock = asyncio.Lock()
+_http_client: httpx.AsyncClient | None = None
+_indexer_semaphore: asyncio.Semaphore | None = None
+_indexer_semaphore_limit: int = 0
+
+
+class JackettAuthError(Exception):
+    """Raised when Jackett authentication or cookie refresh fails."""
 
 
 class Settings(BaseSettings):
@@ -31,23 +44,172 @@ class Settings(BaseSettings):
     JACKETT_API_URL: str = ""
     API_KEY: str = ""
     PORT: int = 8000
+    APP_AUTH_TOKEN: str = ""
+    CORS_ALLOWED_ORIGINS: str = ""
+    CORS_ALLOW_CREDENTIALS: bool = False
+    MAX_CONCURRENT_INDEXERS: int = 10
+    MAX_INDEXER_IDS: int = 100
+    MAX_QUERY_LENGTH: int = 500
+    SEARCH_DEADLINE_SECONDS: float = 120.0
+    REFRESH_COOLDOWN_SECONDS: float = 5.0
+    CIRCUIT_BREAKER_FAILURE_THRESHOLD: int = 5
+    CIRCUIT_BREAKER_COOLDOWN_SECONDS: float = 60.0
+    HTTP_MAX_CONNECTIONS: int = 100
+    HTTP_MAX_KEEPALIVE_CONNECTIONS: int = 20
+    RETRY_MAX_ATTEMPTS: int = 2
+    RETRY_BASE_DELAY_SECONDS: float = 0.25
 
 
-settings = Settings()
-JACKETT_API_URL = settings.JACKETT_API_URL
-API_KEY = settings.API_KEY
+def get_settings() -> Settings:
+    """Return current settings read lazily from environment / .env."""
+    return Settings()
+
+
+def redact_url(url: str | httpx.URL) -> str:
+    """Return only the URL path, stripping scheme, host, port, and query parameters (including apikey)."""
+    parsed = urlparse(str(url))
+    return parsed.path or "/"
+
+
+def sanitize_error_text(text: str, api_key: str = "", base_url: str = "") -> str:
+    """Scrub API keys, apikey query parameters, internal base URLs, and line breaks from error text."""
+    sanitized = _APIKEY_PARAM_RE.sub(r"\1[REDACTED]", text)
+    if api_key:
+        sanitized = sanitized.replace(api_key, "[REDACTED]")
+    if base_url:
+        sanitized = sanitized.replace(base_url, "[REDACTED_URL]")
+    sanitized = sanitized.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    return sanitized.strip()
+
+
+def init_http_client() -> httpx.AsyncClient:
+    """Initialize the shared pooled httpx.AsyncClient for the FastAPI lifespan."""
+    global _http_client
+    if _http_client is not None and not _http_client.is_closed:
+        return _http_client
+
+    current_settings = get_settings()
+    limits = httpx.Limits(
+        max_connections=current_settings.HTTP_MAX_CONNECTIONS,
+        max_keepalive_connections=current_settings.HTTP_MAX_KEEPALIVE_CONNECTIONS,
+    )
+    _http_client = httpx.AsyncClient(
+        verify=True,
+        follow_redirects=True,
+        limits=limits,
+    )
+    return _http_client
+
+
+async def close_http_client() -> None:
+    """Close and clear the shared httpx.AsyncClient."""
+    global _http_client
+    if _http_client is not None:
+        if not _http_client.is_closed:
+            await _http_client.aclose()
+        _http_client = None
+
+
+def get_http_client() -> httpx.AsyncClient | None:
+    """Return the active shared httpx.AsyncClient if initialized and open."""
+    if _http_client is not None and not _http_client.is_closed:
+        return _http_client
+    return None
+
+
+def get_indexer_semaphore() -> asyncio.Semaphore:
+    """Return a bounded asyncio.Semaphore capping concurrent upstream indexer requests."""
+    global _indexer_semaphore, _indexer_semaphore_limit
+    limit = max(1, get_settings().MAX_CONCURRENT_INDEXERS)
+    if _indexer_semaphore is None or _indexer_semaphore_limit != limit:
+        _indexer_semaphore = asyncio.Semaphore(limit)
+        _indexer_semaphore_limit = limit
+    return _indexer_semaphore
+
+
+def reset_indexer_semaphore() -> None:
+    """Reset the concurrency semaphore (useful in tests)."""
+    global _indexer_semaphore, _indexer_semaphore_limit
+    _indexer_semaphore = None
+    _indexer_semaphore_limit = 0
+
+
+@dataclass
+class _CircuitState:
+    consecutive_failures: int = 0
+    opened_at: float | None = None
+    state: str = "closed"  # "closed" | "open" | "half_open"
+
+
+class CircuitBreaker:
+    """In-memory per-indexer circuit breaker with closed, open, and half-open states."""
+
+    def __init__(self) -> None:
+        self._states: dict[str, _CircuitState] = {}
+
+    def _get_or_create(self, indexer_id: str) -> _CircuitState:
+        state = self._states.get(indexer_id)
+        if state is None:
+            state = _CircuitState()
+            self._states[indexer_id] = state
+        return state
+
+    def allow_request(self, indexer_id: str) -> bool:
+        state = self._states.get(indexer_id)
+        if state is None or state.state == "closed":
+            return True
+
+        if state.state == "open":
+            cooldown = get_settings().CIRCUIT_BREAKER_COOLDOWN_SECONDS
+            if state.opened_at is not None and (time.monotonic() - state.opened_at) >= cooldown:
+                state.state = "half_open"
+                return True
+            return False
+
+        # half_open: allow probe request
+        return True
+
+    def record_success(self, indexer_id: str) -> None:
+        state = self._get_or_create(indexer_id)
+        state.consecutive_failures = 0
+        state.opened_at = None
+        state.state = "closed"
+
+    def record_failure(self, indexer_id: str) -> None:
+        state = self._get_or_create(indexer_id)
+        threshold = max(1, get_settings().CIRCUIT_BREAKER_FAILURE_THRESHOLD)
+        state.consecutive_failures += 1
+        if state.state == "half_open" or state.consecutive_failures >= threshold:
+            state.state = "open"
+            state.opened_at = time.monotonic()
+
+    def get_state(self, indexer_id: str) -> str:
+        state = self._states.get(indexer_id)
+        if state is None:
+            return "closed"
+        if state.state == "open" and state.opened_at is not None:
+            cooldown = get_settings().CIRCUIT_BREAKER_COOLDOWN_SECONDS
+            if (time.monotonic() - state.opened_at) >= cooldown:
+                return "half_open"
+        return state.state
+
+    def reset(self) -> None:
+        self._states.clear()
+
+
+circuit_breaker = CircuitBreaker()
 
 
 def is_secure_url(url: str) -> bool:
     parsed = urlparse(url)
-    if parsed.scheme == 'https':
+    if parsed.scheme == "https":
         return True
 
     hostname = parsed.hostname
     if not hostname:
         return False
 
-    if hostname in ('localhost', '127.0.0.1', '::1'):
+    if hostname in ("localhost", "127.0.0.1", "::1"):
         return True
 
     try:
@@ -59,7 +221,7 @@ def is_secure_url(url: str) -> bool:
         pass
 
     # Allow dotless hostnames (e.g. docker service names like 'jackett')
-    if '.' not in hostname:
+    if "." not in hostname:
         return True
 
     return False
@@ -69,29 +231,24 @@ def _is_auth_failure_response(response: httpx.Response) -> bool:
     """
     Check if response indicates an authentication failure (redirect to login, 401/403, or HTML page).
     """
-    # Explicit auth status codes
     if response.status_code in (401, 403):
         return True
 
-    # Redirect to Login
     if response.status_code in (301, 302, 303, 307, 308):
         location = response.headers.get("Location", "")
         if "/UI/Login" in location or "login" in location.lower():
             return True
 
-    # Check redirect history if follow_redirects=True followed redirects to login/dashboard
     if response.history:
         for history_resp in response.history:
             loc = history_resp.headers.get("Location", "")
             if "/UI/Login" in loc or "login" in loc.lower():
                 return True
 
-    # If final URL is login or dashboard
     url_str = str(response.url)
     if any(path in url_str for path in ("/UI/Login", "/UI/Dashboard")):
         return True
 
-    # If content-type is HTML and URL is not the API endpoint
     content_type = response.headers.get("content-type", "")
     if "text/html" in content_type:
         return True
@@ -99,80 +256,100 @@ def _is_auth_failure_response(response: httpx.Response) -> bool:
     return False
 
 
-async def fetch_indexers_data(jackett_cookie: str | None = None) -> list[dict[str, Any]]:
+async def _get_with_auth_retry(
+    client: httpx.AsyncClient,
+    url: str,
+    params: dict[str, str],
+    headers: dict[str, str],
+    current_cookie: str,
+    timeout: float,
+) -> httpx.Response:
+    """
+    Perform an authenticated GET request with coalesced single-retry cookie refresh on auth failure.
+    Raises JackettAuthError if re-authentication fails or auth still fails after retry.
+    """
+    response = await client.get(url, params=params, headers=headers, timeout=timeout)
+
+    if _is_auth_failure_response(response):
+        logger.warning(
+            f"Jackett cookie invalid or expired (status={response.status_code}, path={redact_url(response.url)}). "
+            "Refreshing cookie and retrying..."
+        )
+        new_cookie = await get_jackett_cookie_cached(force_refresh=True, failed_cookie=current_cookie)
+        if not new_cookie:
+            raise JackettAuthError("Failed to re-authenticate with Jackett")
+
+        retry_headers = dict(headers)
+        retry_headers["Cookie"] = f"Jackett={new_cookie.strip()}"
+        response = await client.get(url, params=params, headers=retry_headers, timeout=timeout)
+
+        if _is_auth_failure_response(response):
+            logger.error(f"Authentication failed even after refreshing cookie: status={response.status_code}")
+            raise JackettAuthError("Authentication failed with Jackett API after cookie refresh")
+
+    return response
+
+
+async def fetch_indexers_data(
+    jackett_cookie: str | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> list[dict[str, Any]]:
     """
     Fetch raw indexer data from Jackett API.
     Common function used by get_configured_indexers and get_detailed_configured_indexers.
     If the provided or cached cookie is expired/invalid, automatically refreshes the cookie and retries once.
     """
-    if not is_secure_url(JACKETT_API_URL):
-        raise HTTPException(status_code=400, detail="Insecure JACKETT_API_URL: HTTPS or localhost is required to transmit credentials securely")
+    current_settings = get_settings()
+    base_url = current_settings.JACKETT_API_URL.rstrip("/")
+    api_key = current_settings.API_KEY
 
-    cookie = jackett_cookie.strip() if jackett_cookie else ""
-    if not cookie:
-        cookie = await get_jackett_cookie_cached()
-        if not cookie:
-            raise HTTPException(status_code=400, detail="Jackett cookie is required")
+    if not is_secure_url(base_url):
+        raise HTTPException(
+            status_code=400,
+            detail="Insecure JACKETT_API_URL: HTTPS or localhost is required to transmit credentials securely",
+        )
 
-    params = {"apikey": API_KEY, "configured": 'true'}
+    resolved_cookie: str | None = jackett_cookie.strip() if jackett_cookie else None
+    if not resolved_cookie:
+        resolved_cookie = await get_jackett_cookie_cached()
+    if not resolved_cookie:
+        raise HTTPException(status_code=400, detail="Jackett cookie is required")
+
+    cookie = resolved_cookie.strip()
+    params = {"apikey": api_key, "configured": "true"}
     headers = {
-        'Cookie': f'Jackett={cookie.strip()}',
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36',
-        'Accept': 'application/json, text/plain, */*',
-        'Accept-Language': 'en-US,en;q=0.9'
+        "Cookie": f"Jackett={cookie}",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
     }
-    url = f"{JACKETT_API_URL}/api/v2.0/indexers"
+    url = f"{base_url}/api/v2.0/indexers"
 
     try:
-        async with httpx.AsyncClient(timeout=30.0, follow_redirects=True, verify=True) as client:
-            response = await client.get(url, params=params, headers=headers)
+        active_client = client or get_http_client()
+        if active_client is not None:
+            response = await _get_with_auth_retry(active_client, url, params, headers, cookie, timeout=30.0)
+        else:
+            async with httpx.AsyncClient(timeout=30.0, follow_redirects=True, verify=True) as fallback_client:
+                response = await _get_with_auth_retry(fallback_client, url, params, headers, cookie, timeout=30.0)
 
-            # Check if auth failure occurred (e.g. redirected to login/dashboard or HTML response)
-            if _is_auth_failure_response(response):
-                logger.warning(
-                    f"Jackett cookie invalid or expired (status={response.status_code}, url={response.url}). "
-                    "Clearing cookie cache, refreshing, and retrying..."
-                )
-                clear_jackett_cookie_cache()
-                new_cookie = await get_jackett_cookie_cached(force_refresh=True)
-                if not new_cookie:
-                    raise HTTPException(status_code=401, detail="Failed to re-authenticate with Jackett")
+        response.raise_for_status()
 
-                headers['Cookie'] = f'Jackett={new_cookie.strip()}'
-                response = await client.get(url, params=params, headers=headers)
+        try:
+            indexers_data = response.json()
+        except (ValueError, json.JSONDecodeError) as e:
+            logger.error(f"Failed to parse indexers JSON response ({type(e).__name__})")
+            raise HTTPException(status_code=500, detail=INVALID_RESPONSE_FORMAT) from e
 
-                if _is_auth_failure_response(response):
-                    logger.error(f"Authentication failed even after refreshing cookie: {response.status_code}")
-                    raise HTTPException(
-                        status_code=401,
-                        detail="Authentication failed with Jackett API after cookie refresh"
-                    )
+        if not isinstance(indexers_data, list):
+            raise HTTPException(status_code=500, detail=INVALID_RESPONSE_FORMAT)
 
-            # Check for redirect responses that weren't auth-related (manual follow if needed)
-            if response.is_redirect:
-                logger.warning(f"Redirect detected when fetching indexers: {response.status_code}")
-                # Follow the redirect manually
-                redirect_url = response.headers.get('Location')
-                if redirect_url:
-                    logger.info(f"Following redirect to: {redirect_url}")
-                    response = await client.get(redirect_url, params=params, headers=headers)
-
-            # Ensure we have a successful response
-            response.raise_for_status()
-
-            try:
-                indexers_data = response.json()
-            except (ValueError, json.JSONDecodeError) as e:
-                logger.error(f"Failed to parse indexers JSON response: {e}")
-                raise HTTPException(status_code=500, detail=INVALID_RESPONSE_FORMAT) from e
-
-            if not isinstance(indexers_data, list):
-                raise HTTPException(status_code=500, detail=INVALID_RESPONSE_FORMAT)
-
-            return indexers_data
+        return indexers_data
 
     except HTTPException:
         raise
+    except JackettAuthError as e:
+        raise HTTPException(status_code=401, detail=str(e)) from e
     except httpx.HTTPStatusError as e:
         error_message = f"Jackett API HTTP error: {e.response.status_code}"
         logger.error(error_message)
@@ -182,19 +359,21 @@ async def fetch_indexers_data(jackett_cookie: str | None = None) -> list[dict[st
         logger.error(error_message)
         raise HTTPException(status_code=504, detail=error_message) from e
     except httpx.HTTPError as e:
-        error_message = f"Error connecting to Jackett API: {str(e)}"
-        logger.error(error_message)
-        raise HTTPException(status_code=500, detail=error_message) from e
-    except Exception as e:
-        error_message = f"Unexpected error fetching indexers: {str(e)}"
-        logger.error(error_message)
-        raise HTTPException(status_code=500, detail=error_message) from e
+        logger.error(f"Error connecting to Jackett API ({type(e).__name__})")
+        raise HTTPException(status_code=500, detail="Error connecting to Jackett API") from e
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"Unexpected error fetching indexers ({type(e).__name__})")
+        raise HTTPException(status_code=500, detail="Unexpected error fetching indexers") from e
 
 
-async def get_configured_indexers(jackett_cookie: str | None = None) -> list[str]:
-    indexers_data = await fetch_indexers_data(jackett_cookie)
+async def get_configured_indexers(
+    jackett_cookie: str | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> list[str]:
+    indexers_data = await fetch_indexers_data(jackett_cookie, client=client)
     configured_indexers = [
-        indexer["id"] for indexer in indexers_data
+        indexer["id"]
+        for indexer in indexers_data
         if isinstance(indexer, dict) and indexer.get("configured", False) and indexer.get("id")
     ]
     if not configured_indexers:
@@ -253,33 +432,65 @@ def _parse_indexer_categories(caps: Any) -> list[str]:
     return sorted(groups, key=lambda g: (g == "Other", g))
 
 
-async def get_detailed_configured_indexers(jackett_cookie: str | None = None) -> list[DetailedIndexer]:
+async def get_detailed_configured_indexers(
+    jackett_cookie: str | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> list[DetailedIndexer]:
     """
     Get detailed information about configured indexers including id, site_link, and categories.
     Returns a list of dictionaries with 'id', 'site_link', and 'categories' fields.
     """
-    indexers_data = await fetch_indexers_data(jackett_cookie)
+    indexers_data = await fetch_indexers_data(jackett_cookie, client=client)
     detailed_indexers: list[DetailedIndexer] = []
     for indexer in indexers_data:
-        if (isinstance(indexer, dict) and
-            indexer.get("configured", False) and
-            indexer.get("id")):
+        if isinstance(indexer, dict) and indexer.get("configured", False) and indexer.get("id"):
             site_link = indexer.get("site_link", "")
-            detailed_indexers.append({
-                "id": str(indexer["id"]),
-                "site_link": str(site_link) if site_link is not None else "",
-                "categories": _parse_indexer_categories(indexer.get("caps")),
-            })
+            detailed_indexers.append(
+                {
+                    "id": str(indexer["id"]),
+                    "site_link": str(site_link) if site_link is not None else "",
+                    "categories": _parse_indexer_categories(indexer.get("caps")),
+                }
+            )
     if not detailed_indexers:
         logger.warning(NO_CONFIGURED_INDEXERS)
     return detailed_indexers
 
 
-async def _fetch_results_from_jackett(indexer_id: str, query: str, jackett_cookie: str) -> list[dict[str, Any]]:
+async def _fetch_results_once(
+    client: httpx.AsyncClient,
+    url: str,
+    params: dict[str, str],
+    headers: dict[str, str],
+    cookie: str,
+) -> list[dict[str, Any]]:
+    response = await _get_with_auth_retry(client, url, params, headers, cookie, timeout=60.0)
+    response.raise_for_status()
+
+    try:
+        data = response.json()
+    except (ValueError, json.JSONDecodeError) as e:
+        raise ValueError(INVALID_RESPONSE_FORMAT) from e
+
+    if not isinstance(data, dict):
+        raise ValueError(INVALID_RESPONSE_FORMAT)
+
+    results = data.get("Results", [])
+    if not isinstance(results, list):
+        raise ValueError("Invalid results format from Jackett API")
+
+    return results
+
+
+async def _fetch_results_from_jackett(
+    indexer_id: str,
+    query: str,
+    jackett_cookie: str,
+    client: httpx.AsyncClient | None = None,
+) -> list[dict[str, Any]]:
     """
-    Helper function to fetch results from the Jackett API.
-    Raises ValueError or httpx exceptions on failure.
-    Returns a list of results on success.
+    Fetch results from the Jackett API for a single indexer with bounded retries on transient errors.
+    Raises ValueError, JackettAuthError, or httpx exceptions on failure.
     """
     if not indexer_id or not indexer_id.strip():
         raise ValueError("Invalid indexer_id provided")
@@ -290,135 +501,205 @@ async def _fetch_results_from_jackett(indexer_id: str, query: str, jackett_cooki
     if not jackett_cookie or not jackett_cookie.strip():
         raise ValueError("Invalid jackett_cookie provided")
 
-    url = f"{JACKETT_API_URL}/api/v2.0/indexers/{indexer_id.strip()}/results"
-    params = {"apikey": API_KEY, "Query": query.strip()}
+    current_settings = get_settings()
+    base_url = current_settings.JACKETT_API_URL.rstrip("/")
+    api_key = current_settings.API_KEY
+    max_retries = max(0, current_settings.RETRY_MAX_ATTEMPTS)
+    base_delay = max(0.0, current_settings.RETRY_BASE_DELAY_SECONDS)
+
+    cookie = jackett_cookie.strip()
+    url = f"{base_url}/api/v2.0/indexers/{indexer_id.strip()}/results"
+    params = {"apikey": api_key, "Query": query.strip()}
     headers = {
-        'Cookie': f'Jackett={jackett_cookie.strip()}',
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36',
-        'Accept': 'application/json, text/plain, */*',
-        'Accept-Language': 'en-US,en;q=0.9'
+        "Cookie": f"Jackett={cookie}",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
     }
 
-    async with httpx.AsyncClient(timeout=60, follow_redirects=True, verify=True) as client:
-        response = await client.get(url, params=params, headers=headers)
+    async def _run_with_retries(active_client: httpx.AsyncClient) -> list[dict[str, Any]]:
+        attempt = 0
+        while True:
+            try:
+                return await _fetch_results_once(active_client, url, params, headers, cookie)
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code in TRANSIENT_HTTP_STATUSES and attempt < max_retries:
+                    attempt += 1
+                    delay = base_delay * (2 ** (attempt - 1)) + random.uniform(0, base_delay * 0.5)
+                    logger.warning(
+                        f"Transient HTTP {e.response.status_code} for indexer {indexer_id!r}, "
+                        f"retrying ({attempt}/{max_retries})..."
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                raise
+            except (httpx.TimeoutException, httpx.TransportError) as e:
+                if attempt < max_retries:
+                    attempt += 1
+                    delay = base_delay * (2 ** (attempt - 1)) + random.uniform(0, base_delay * 0.5)
+                    logger.warning(
+                        f"Transient {type(e).__name__} for indexer {indexer_id!r}, "
+                        f"retrying ({attempt}/{max_retries})..."
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                raise
 
-        # Handle auth expiration / invalid session
-        if _is_auth_failure_response(response):
-            logger.warning(f"Auth failure fetching results for {indexer_id}, refreshing cookie and retrying...")
-            clear_jackett_cookie_cache()
-            new_cookie = await get_jackett_cookie_cached(force_refresh=True)
-            if new_cookie:
-                headers['Cookie'] = f'Jackett={new_cookie.strip()}'
-                response = await client.get(url, params=params, headers=headers)
+    shared_client = client or get_http_client()
+    if shared_client is not None:
+        return await _run_with_retries(shared_client)
 
-        response.raise_for_status()
-
-        try:
-            data = response.json()
-        except (ValueError, json.JSONDecodeError) as e:
-            raise ValueError(f"Invalid response format from Jackett API (expected JSON): {e}") from e
-
-        if not isinstance(data, dict):
-            raise ValueError("Invalid response format from Jackett API")
-
-        results = data.get("Results", [])
-        if not isinstance(results, list):
-            raise ValueError("Invalid results format from Jackett API")
-
-        return results
+    async with httpx.AsyncClient(timeout=60.0, follow_redirects=True, verify=True) as fallback_client:
+        return await _run_with_retries(fallback_client)
 
 
-async def _enqueue_message(result_queue, indexer_id: str, message_type: str, data=None):
+async def _enqueue_message(
+    result_queue: asyncio.Queue[dict[str, Any]],
+    indexer_id: str,
+    message_type: str,
+    data: Any = None,
+) -> None:
     """
     Helper function to enqueue a message for stream_jackett_results_for_indexer.
     """
     try:
-        await result_queue.put({
-            "type": message_type,
-            "indexer_id": indexer_id,
-            "data": data
-        })
-    except Exception as queue_error:
-        logger.error(f"Failed to put {message_type} in queue for {indexer_id}: {str(queue_error)}")
+        await result_queue.put(
+            {
+                "type": message_type,
+                "indexer_id": indexer_id,
+                "data": data,
+            }
+        )
+    except Exception as queue_error:  # noqa: BLE001
+        logger.error(f"Failed to put {message_type} in queue for {indexer_id!r}: {type(queue_error).__name__}")
 
 
-async def fetch_jackett_results_for_indexer(indexer_id: str, query: str, jackett_cookie: str) -> list[dict[str, Any]]:
-    """
-    Fetch results from a single indexer.
-    Returns a list of results or empty list on error.
-    """
-    if not is_secure_url(JACKETT_API_URL):
-        logger.error("Insecure JACKETT_API_URL: HTTPS or localhost is required")
-        return []
-
-    try:
-        return await _fetch_results_from_jackett(indexer_id, query, jackett_cookie)
-    except ValueError as e:
-        logger.error(str(e))
-        return []
-    except httpx.HTTPStatusError as e:
-        logger.error(f"HTTP error fetching from indexer {indexer_id}: {e.response.status_code}")
-        return []
-    except httpx.TimeoutException:
-        logger.error(f"Timeout fetching from indexer {indexer_id}")
-        return []
-    except Exception as e:
-        logger.error(f"Unexpected error fetching from indexer {indexer_id}: {str(e)}")
-        return []
-
-
-async def stream_jackett_results_for_indexer(indexer_id: str, query: str, result_queue, jackett_cookie: str):
+async def stream_jackett_results_for_indexer(
+    indexer_id: str,
+    query: str,
+    result_queue: asyncio.Queue[dict[str, Any]],
+    jackett_cookie: str,
+    client: httpx.AsyncClient | None = None,
+) -> None:
     """
     Fetch results from a single indexer and put them in the queue as they arrive.
-    This allows for immediate streaming of individual results.
+    Always enqueues a terminal indexer_complete or indexer_error event (except on cancellation).
     """
-    if not is_secure_url(JACKETT_API_URL):
-        logger.error("Insecure JACKETT_API_URL: HTTPS or localhost is required")
+    current_settings = get_settings()
+    base_url = current_settings.JACKETT_API_URL.rstrip("/")
+    api_key = current_settings.API_KEY
+
+    if not is_secure_url(base_url):
+        error_msg = "Insecure JACKETT_API_URL: HTTPS or localhost is required"
+        logger.error(error_msg)
+        await _enqueue_message(result_queue, indexer_id, "indexer_error", {"error": error_msg})
+        return
+
+    if not circuit_breaker.allow_request(indexer_id):
+        logger.warning(f"Circuit breaker open for indexer {indexer_id!r}; skipping upstream call")
+        await _enqueue_message(
+            result_queue,
+            indexer_id,
+            "indexer_error",
+            {"error": "Indexer temporarily unavailable (circuit open)"},
+        )
         return
 
     try:
-        results = await _fetch_results_from_jackett(indexer_id, query, jackett_cookie)
+        async with get_indexer_semaphore():
+            results = await _fetch_results_from_jackett(indexer_id, query, jackett_cookie, client=client)
 
-        # Put each result in the queue immediately
+        circuit_breaker.record_success(indexer_id)
+
         for result in results:
             if isinstance(result, dict):
                 await _enqueue_message(result_queue, indexer_id, "result", result)
 
-        # Signal that this indexer is complete
         await _enqueue_message(result_queue, indexer_id, "indexer_complete", None)
 
+    except asyncio.CancelledError:
+        raise
+    except JackettAuthError:
+        circuit_breaker.record_failure(indexer_id)
+        logger.warning(f"Authentication failed fetching from indexer {indexer_id!r}")
+        await _enqueue_message(
+            result_queue,
+            indexer_id,
+            "indexer_error",
+            {"error": "Authentication failed with Jackett API"},
+        )
+    except httpx.HTTPStatusError as e:
+        circuit_breaker.record_failure(indexer_id)
+        logger.error(f"HTTP error fetching from indexer {indexer_id!r}: status={e.response.status_code}")
+        await _enqueue_message(
+            result_queue,
+            indexer_id,
+            "indexer_error",
+            {"error": f"Upstream indexer error (HTTP {e.response.status_code})"},
+        )
+    except httpx.TimeoutException:
+        circuit_breaker.record_failure(indexer_id)
+        logger.warning(f"Timeout fetching from indexer {indexer_id!r}")
+        await _enqueue_message(
+            result_queue,
+            indexer_id,
+            "indexer_error",
+            {"error": "Timeout fetching from upstream indexer"},
+        )
+    except httpx.HTTPError as e:
+        circuit_breaker.record_failure(indexer_id)
+        logger.error(f"Transport error fetching from indexer {indexer_id!r} ({type(e).__name__})")
+        await _enqueue_message(
+            result_queue,
+            indexer_id,
+            "indexer_error",
+            {"error": "Error connecting to upstream indexer"},
+        )
     except ValueError as e:
-        logger.error(str(e))
-        # Logged as error, let's treat it as fetch error
-        await _enqueue_message(result_queue, indexer_id, "indexer_error", {"error": str(e)})
-    except Exception as e:
-        logger.error(f"Failed to fetch from indexer {indexer_id}: {str(e)}")
-        # Put error in queue
-        await _enqueue_message(result_queue, indexer_id, "indexer_error", {"error": str(e)})
+        circuit_breaker.record_failure(indexer_id)
+        safe_msg = sanitize_error_text(str(e), api_key=api_key, base_url=base_url) or INVALID_RESPONSE_FORMAT
+        logger.error(f"Invalid response from indexer {indexer_id!r}: {safe_msg}")
+        await _enqueue_message(result_queue, indexer_id, "indexer_error", {"error": safe_msg})
+    except Exception as e:  # noqa: BLE001
+        circuit_breaker.record_failure(indexer_id)
+        logger.error(f"Unexpected error fetching from indexer {indexer_id!r} ({type(e).__name__})")
+        await _enqueue_message(
+            result_queue,
+            indexer_id,
+            "indexer_error",
+            {"error": "Unexpected error fetching from upstream indexer"},
+        )
 
 
-async def get_jackett_cookie_cached(force_refresh: bool = False) -> str | None:
+async def get_jackett_cookie_cached(
+    force_refresh: bool = False,
+    failed_cookie: str | None = None,
+) -> str | None:
     """
-    Retrieves the 'Jackett' cookie from cache first, and if not available or force_refresh is True,
-    fetches it using the authentication flow and caches it for future use.
-    
-    The cookie is cached for 14 days to match Jackett's cookie expiry period.
-    
-    Returns:
-      The value of the 'Jackett' cookie, or None if the login fails or the cookie is not found.
+    Retrieves the 'Jackett' cookie from in-memory cache first, and if not available or refresh is requested,
+    fetches it using the authentication flow and caches it in memory.
+
+    When `failed_cookie` is supplied, concurrent refresh requests are coalesced inside `_cookie_lock`:
+    if another task already replaced `failed_cookie`, the newly cached cookie is returned immediately
+    without running another login flow.
     """
-    if not force_refresh:
+    if not force_refresh and failed_cookie is None:
         cached_cookie = get_jackett_cookie_from_cache()
         if cached_cookie:
             logger.info("Using cached Jackett cookie")
             return cached_cookie
 
     async with _cookie_lock:
-        if not force_refresh:
-            cached_cookie = get_jackett_cookie_from_cache()
-            if cached_cookie:
-                logger.info("Using cached Jackett cookie")
+        cached_cookie = get_jackett_cookie_from_cache()
+
+        if failed_cookie is not None:
+            if cached_cookie and cached_cookie != failed_cookie:
+                logger.info("Reusing freshly refreshed Jackett cookie from another task")
                 return cached_cookie
+            clear_jackett_cookie_cache()
+        elif not force_refresh and cached_cookie:
+            logger.info("Using cached Jackett cookie")
+            return cached_cookie
 
         logger.info(f"Fetching new Jackett cookie (force_refresh={force_refresh})")
         cookie = await get_jackett_cookie()
@@ -430,50 +711,40 @@ async def get_jackett_cookie_cached(force_refresh: bool = False) -> str | None:
 
 async def _perform_jackett_login_flow(dashboard_url: str, login_url: str) -> str | None:
     """
-    Executes the multi-step login flow to obtain the Jackett cookie.
+    Executes the multi-step login flow to obtain the Jackett cookie using an isolated cookie jar.
     """
     async with httpx.AsyncClient(follow_redirects=True, verify=True) as client:
-        # Step 1: Request to Dashboard (will redirect to Login)
         logger.info("Step 1: Requesting Dashboard (expecting redirect to Login)")
         response = await client.get(dashboard_url)
         logger.debug(f"Dashboard response status: {response.status_code}")
 
-        # Step 2: Request to Login with TestCookie
         logger.info("Step 2: Requesting Login with TestCookie")
         response = await client.get(login_url, cookies={"TestCookie": "1"})
         logger.debug(f"Login with TestCookie response status: {response.status_code}")
 
-        # Step 3: Request to Login with cookiesChecked
         logger.info("Step 3: Requesting Login with cookiesChecked")
         response = await client.get(f"{login_url}?cookiesChecked=1")
         logger.debug(f"Login with cookiesChecked response status: {response.status_code}")
 
-        # Step 4: Final request to Dashboard with Jackett cookie
         logger.info("Step 4: Final request to Dashboard with Jackett cookie")
         response = await client.get(dashboard_url)
         logger.debug(f"Final Dashboard response status: {response.status_code}")
 
-        # Check for Jackett cookie in the client's cookie jar
-        return client.cookies.get('Jackett')
+        return client.cookies.get("Jackett")
 
 
 async def get_jackett_cookie() -> str | None:
     """
-    Retrieves the 'Jackett' cookie by following the authentication flow:
-    1. Request to Dashboard (follows redirect to Login)
-    2. Request to Login with TestCookie
-    3. Request to Login with cookiesChecked
-    4. Final request to Dashboard with Jackett cookie
-    
-    Returns:
-      The value of the 'Jackett' cookie, or None if the login fails or the cookie is not found.
+    Retrieves the 'Jackett' cookie by following the authentication flow.
+    Returns the value of the 'Jackett' cookie, or None if the login fails.
     """
-    if not is_secure_url(JACKETT_API_URL):
+    base_url = get_settings().JACKETT_API_URL.rstrip("/")
+    if not is_secure_url(base_url):
         logger.error("Insecure JACKETT_API_URL: HTTPS or localhost is required for authentication")
         return None
 
-    dashboard_url = f"{JACKETT_API_URL}/UI/Dashboard"
-    login_url = f"{JACKETT_API_URL}/UI/Login"
+    dashboard_url = f"{base_url}/UI/Dashboard"
+    login_url = f"{base_url}/UI/Login"
 
     try:
         jackett_cookie = await _perform_jackett_login_flow(dashboard_url, login_url)
@@ -481,15 +752,15 @@ async def get_jackett_cookie() -> str | None:
         if not jackett_cookie:
             logger.warning("Jackett cookie not found after authentication flow")
             return None
-            
+
         logger.info("Successfully obtained Jackett cookie")
         return jackett_cookie
     except httpx.HTTPStatusError as e:
-        logger.error(f"HTTP error during Jackett authentication: {e.response.status_code}")
+        logger.error(f"HTTP error during Jackett authentication: status={e.response.status_code}")
         return None
     except httpx.TimeoutException:
         logger.error("Timeout during Jackett authentication")
         return None
-    except Exception as e:
-        logger.error(f"Unexpected error during Jackett authentication: {str(e)}")
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"Unexpected error during Jackett authentication ({type(e).__name__})")
         return None

@@ -1,6 +1,8 @@
 import logging
 import os
-from typing import TypedDict
+import threading
+import time
+from typing import Any, TypedDict
 
 from diskcache import Cache
 
@@ -20,52 +22,132 @@ CACHE_KEY_COOKIE = "jackett_cookie"
 CACHE_DURATION = 86400  # seconds (24 hours)
 CACHE_COOKIE_DURATION = 1209600  # seconds (14 days)
 
-# In-memory cache for cookie to work with multiprocessing
-_memory_cache: dict[str, str] = {}
+_UNSET: Any = object()
+cache: Any = _UNSET
 
-# Ensure cache directory exists
-try:
-    os.makedirs(CACHE_DIR, exist_ok=True)
-    cache: Cache | None = Cache(CACHE_DIR)
-    # Test cache with a simple operation
-    cache.set('test_key', 'test_value', expire=10)
-    test_result = cache.get('test_key')
-    if test_result == 'test_value':
-        logger.info(f"Cache initialized and tested successfully at {CACHE_DIR}")
-    else:
-        logger.warning(f"Cache initialized but test failed at {CACHE_DIR}")
-        cache = None
-except Exception as e:  # noqa: BLE001
-    logger.error(f"Failed to initialize cache: {e!s}")
-    cache = None
+_cache_lock = threading.Lock()
+# In-memory-only cookie cache: key -> (cookie_value, expires_at_monotonic)
+_memory_cache: dict[str, tuple[str, float]] = {}
+# In-memory TTL cache for indexers: key -> (payload, expires_at_monotonic)
+_indexer_memory_cache: dict[str, tuple[Any, float]] = {}
+# Stale fallback copy of detailed indexers for transient upstream failures
+_stale_detailed_indexers: list[DetailedIndexer] | None = None
+
+
+def _tighten_path_permissions(path: str, mode: int) -> None:
+    """Restrict filesystem permissions where supported by the OS."""
+    try:
+        os.chmod(path, mode)
+    except OSError as e:
+        logger.warning(f"Could not set permissions {oct(mode)} on {path}: {type(e).__name__}")
+
+
+def _tighten_cache_files_permissions(cache_dir: str) -> None:
+    """Restrict SQLite cache files inside cache_dir to owner-only (0o600)."""
+    try:
+        for entry in os.listdir(cache_dir):
+            full_path = os.path.join(cache_dir, entry)
+            if os.path.isfile(full_path):
+                _tighten_path_permissions(full_path, 0o600)
+    except OSError as e:
+        logger.warning(f"Could not inspect cache directory permissions: {type(e).__name__}")
+
+
+def _get_disk_cache() -> Any | None:
+    """
+    Lazily initialize diskcache.Cache on first use with owner-only permissions.
+    Respects explicit test overrides (including None) on the module-level `cache` attribute.
+    """
+    global cache
+
+    if cache is not _UNSET:
+        return cache
+
+    with _cache_lock:
+        if cache is not _UNSET:
+            return cache
+
+        try:
+            os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
+            _tighten_path_permissions(CACHE_DIR, 0o700)
+            disk_cache = Cache(CACHE_DIR)
+            # Remove any legacy plaintext cookie persisted by older versions
+            disk_cache.delete(CACHE_KEY_COOKIE)
+            # Smoke-test the cache
+            disk_cache.set("test_key", "test_value", expire=10)
+            test_result = disk_cache.get("test_key")
+            disk_cache.delete("test_key")
+            _tighten_cache_files_permissions(CACHE_DIR)
+            if test_result == "test_value":
+                logger.info(f"Cache initialized and tested successfully at {CACHE_DIR}")
+                cache = disk_cache
+            else:
+                logger.warning(f"Cache initialized but test failed at {CACHE_DIR}")
+                disk_cache.close()
+                cache = None
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"Failed to initialize cache: {type(e).__name__}")
+            cache = None
+
+        return cache
+
+
+def reset_cache_state(reset_disk_cache: bool = False) -> None:
+    """Clear in-memory caches and optionally close/reset the lazy diskcache handle (for tests)."""
+    global cache, _stale_detailed_indexers
+
+    with _cache_lock:
+        _memory_cache.clear()
+        _indexer_memory_cache.clear()
+        _stale_detailed_indexers = None
+        if reset_disk_cache:
+            if cache is not _UNSET and cache is not None and hasattr(cache, "close"):
+                try:
+                    cache.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            cache = _UNSET
 
 
 def get_configured_indexers_from_cache() -> list[str] | None:
     """
-    Loads configured indexers from diskcache.
+    Loads configured indexers from in-memory TTL cache or diskcache.
     Returns None if cache is unavailable or key doesn't exist.
     """
-    if not cache:
+    disk_cache = _get_disk_cache()
+    if disk_cache is None:
         logger.debug("Cache not available")
         return None
 
+    now = time.monotonic()
+    with _cache_lock:
+        mem_entry = _indexer_memory_cache.get(CACHE_KEY)
+        if mem_entry is not None:
+            cached_val, expires_at = mem_entry
+            if now < expires_at and isinstance(cached_val, list):
+                return list(cached_val)
+            _indexer_memory_cache.pop(CACHE_KEY, None)
+
     try:
-        result = cache.get(CACHE_KEY)
+        result = disk_cache.get(CACHE_KEY)
         if result and isinstance(result, list):
+            with _cache_lock:
+                _indexer_memory_cache[CACHE_KEY] = (list(result), time.monotonic() + CACHE_DURATION)
             logger.debug(f"Retrieved {len(result)} indexers from cache")
             return result
         return None
     except Exception as e:  # noqa: BLE001
-        logger.error(f"Error reading from cache: {e!s}")
+        logger.error(f"Error reading from cache: {type(e).__name__}")
         return None
 
 
 def set_configured_indexers_in_cache(indexers: list[str]) -> bool:
     """
-    Saves configured indexers to diskcache.
+    Saves configured indexers to diskcache and in-memory TTL cache.
     Returns True if successful, False otherwise.
     """
-    if not cache:
+    disk_cache = _get_disk_cache()
+    if disk_cache is None:
         logger.debug("Cache not available for writing")
         return False
 
@@ -74,45 +156,65 @@ def set_configured_indexers_in_cache(indexers: list[str]) -> bool:
         return False
 
     try:
-        cache.set(CACHE_KEY, indexers, expire=CACHE_DURATION)
+        disk_cache.set(CACHE_KEY, indexers, expire=CACHE_DURATION)
+        with _cache_lock:
+            _indexer_memory_cache[CACHE_KEY] = (list(indexers), time.monotonic() + CACHE_DURATION)
         logger.debug(f"Cached {len(indexers)} indexers")
         return True
     except Exception as e:  # noqa: BLE001
-        logger.error(f"Error writing to cache: {e!s}")
+        logger.error(f"Error writing to cache: {type(e).__name__}")
         return False
 
 
 def get_detailed_configured_indexers_from_cache() -> list[DetailedIndexer] | None:
     """
-    Loads detailed configured indexers from diskcache.
+    Loads detailed configured indexers from in-memory TTL cache or diskcache.
     Returns None if cache is unavailable or key doesn't exist.
     """
-    if not cache:
+    global _stale_detailed_indexers
+
+    disk_cache = _get_disk_cache()
+    if disk_cache is None:
         logger.warning("Cache not available for detailed indexers")
         return None
 
+    now = time.monotonic()
+    with _cache_lock:
+        mem_entry = _indexer_memory_cache.get(CACHE_KEY_DETAILED)
+        if mem_entry is not None:
+            cached_val, expires_at = mem_entry
+            if now < expires_at and isinstance(cached_val, list):
+                return list(cached_val)
+            _indexer_memory_cache.pop(CACHE_KEY_DETAILED, None)
+
     try:
         logger.info(f"Attempting to read detailed indexers from cache key: {CACHE_KEY_DETAILED}")
-        result = cache.get(CACHE_KEY_DETAILED)
+        result = disk_cache.get(CACHE_KEY_DETAILED)
         logger.info(f"Cache get result: {type(result)}, length: {len(result) if isinstance(result, list) else 'N/A'}")
 
         if result and isinstance(result, list):
+            with _cache_lock:
+                _indexer_memory_cache[CACHE_KEY_DETAILED] = (list(result), time.monotonic() + CACHE_DURATION)
+                _stale_detailed_indexers = list(result)
             logger.info(f"Retrieved {len(result)} detailed indexers from cache")
             return result
         else:
             logger.info("No valid detailed indexers found in cache")
         return None
     except Exception as e:  # noqa: BLE001
-        logger.error(f"Error reading detailed indexers from cache: {e!s}")
+        logger.error(f"Error reading detailed indexers from cache: {type(e).__name__}")
         return None
 
 
 def set_detailed_configured_indexers_in_cache(indexers: list[DetailedIndexer]) -> bool:
     """
-    Saves detailed configured indexers to diskcache.
+    Saves detailed configured indexers to diskcache and in-memory TTL cache.
     Returns True if successful, False otherwise.
     """
-    if not cache:
+    global _stale_detailed_indexers
+
+    disk_cache = _get_disk_cache()
+    if disk_cache is None:
         logger.warning("Cache not available for writing detailed indexers")
         return False
 
@@ -135,73 +237,66 @@ def set_detailed_configured_indexers_in_cache(indexers: list[DetailedIndexer]) -
 
     try:
         logger.info(f"Attempting to cache {len(indexers)} detailed indexers with key: {CACHE_KEY_DETAILED}")
-        cache.set(CACHE_KEY_DETAILED, indexers, expire=CACHE_DURATION)
-
-        # Verify the write was successful
-        verify_result = cache.get(CACHE_KEY_DETAILED)
-        if isinstance(verify_result, list) and len(verify_result) == len(indexers):
-            logger.info(f"Successfully cached {len(indexers)} detailed indexers")
-            return True
-        else:
-            logger.error("Cache write verification failed")
-            return False
+        disk_cache.set(CACHE_KEY_DETAILED, indexers, expire=CACHE_DURATION)
+        with _cache_lock:
+            _indexer_memory_cache[CACHE_KEY_DETAILED] = (list(indexers), time.monotonic() + CACHE_DURATION)
+            if indexers:
+                _stale_detailed_indexers = list(indexers)
+        logger.info(f"Successfully cached {len(indexers)} detailed indexers")
+        return True
     except Exception as e:  # noqa: BLE001
-        logger.error(f"Error writing detailed indexers to cache: {e!s}")
+        logger.error(f"Error writing detailed indexers to cache: {type(e).__name__}")
         return False
+
+
+def get_stale_detailed_indexers_from_cache() -> list[DetailedIndexer] | None:
+    """Return the last known detailed indexers for stale fallback during upstream failures."""
+    with _cache_lock:
+        if _stale_detailed_indexers:
+            return list(_stale_detailed_indexers)
+    return None
 
 
 def get_jackett_cookie_from_cache() -> str | None:
     """
-    Loads Jackett cookie from in-memory cache or diskcache fallback.
-    Returns None if not found.
+    Loads Jackett cookie from in-memory TTL cache only (never persisted to disk).
+    Returns None if not found or expired.
     """
-    result = _memory_cache.get(CACHE_KEY_COOKIE)
-    if result and isinstance(result, str):
-        logger.info("Retrieved Jackett cookie from in-memory cache")
-        return result
+    now = time.monotonic()
+    with _cache_lock:
+        entry = _memory_cache.get(CACHE_KEY_COOKIE)
+        if entry is not None:
+            cookie, expires_at = entry
+            if now < expires_at and isinstance(cookie, str):
+                logger.info("Retrieved Jackett cookie from in-memory cache")
+                return cookie
+            _memory_cache.pop(CACHE_KEY_COOKIE, None)
+            logger.info("Cached Jackett cookie expired and was evicted")
 
-    if cache:
-        try:
-            disk_result = cache.get(CACHE_KEY_COOKIE)
-            if disk_result and isinstance(disk_result, str):
-                _memory_cache[CACHE_KEY_COOKIE] = disk_result
-                logger.info("Retrieved Jackett cookie from diskcache")
-                return disk_result
-        except Exception as e:  # noqa: BLE001
-            logger.error(f"Error reading cookie from diskcache: {e!s}")
-
-    logger.info("No cached cookie found in memory or diskcache")
+    logger.info("No cached cookie found in memory")
     return None
 
 
 def set_jackett_cookie_in_cache(cookie: str) -> bool:
     """
-    Saves Jackett cookie to in-memory cache and diskcache.
+    Saves Jackett cookie to in-memory TTL cache only (never persisted to disk).
     Returns True if successful, False otherwise.
     """
-    if not isinstance(cookie, str):
+    if not isinstance(cookie, str) or not cookie.strip():
         logger.error("Invalid cookie data type for cache")
         return False
 
-    _memory_cache[CACHE_KEY_COOKIE] = cookie
-    if cache:
-        try:
-            cache.set(CACHE_KEY_COOKIE, cookie, expire=CACHE_COOKIE_DURATION)
-        except Exception as e:  # noqa: BLE001
-            logger.error(f"Error writing cookie to diskcache: {e!s}")
+    with _cache_lock:
+        _memory_cache[CACHE_KEY_COOKIE] = (cookie, time.monotonic() + CACHE_COOKIE_DURATION)
 
-    logger.info("Successfully cached Jackett cookie in memory and diskcache")
+    logger.info("Successfully cached Jackett cookie in memory")
     return True
 
 
 def clear_jackett_cookie_cache() -> None:
     """
-    Clears Jackett cookie from in-memory cache and diskcache.
+    Clears Jackett cookie from in-memory cache.
     """
-    _memory_cache.pop(CACHE_KEY_COOKIE, None)
-    if cache:
-        try:
-            cache.delete(CACHE_KEY_COOKIE)
-        except Exception as e:  # noqa: BLE001
-            logger.error(f"Error deleting cookie from diskcache: {e!s}")
-    logger.info("Cleared Jackett cookie from cache")
+    with _cache_lock:
+        _memory_cache.pop(CACHE_KEY_COOKIE, None)
+    logger.info("Cleared Jackett cookie from in-memory cache")
