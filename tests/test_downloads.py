@@ -1,5 +1,7 @@
+import asyncio
 import base64
 import json
+import time
 from collections.abc import Iterator
 from typing import Any
 from unittest.mock import patch
@@ -7,18 +9,24 @@ from unittest.mock import patch
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from app.api import app
-from app.config import reset_settings_cache
+from app.config import Settings, reset_settings_cache
+from app.services.http_client import close_http_client, get_http_client, init_http_client
 from app.services.torrent_proxy import (
+    TorrentFetchError,
+    TorrentTimeoutError,
     TorrentUrlValidationError,
+    fetch_jackett_torrent,
     sanitize_torrent_filename,
+    validate_bencoded_torrent,
     validate_jackett_torrent_url,
 )
 from tests.conftest import TEST_APP_AUTH_TOKEN, TEST_JACKETT_URL
 
 AUTH_HEADERS = {"Authorization": f"Bearer {TEST_APP_AUTH_TOKEN}"}
-SAMPLE_TORRENT_BYTES = b"d8:announce24:https://tracker.test/ann4:infod4:name4:teste"
+SAMPLE_TORRENT_BYTES = b"d8:announce24:https://tracker.test/ann4:infod4:name4:testee"
 SAMPLE_MAGNET = "magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01"
 
 
@@ -245,7 +253,7 @@ def test_proxy_torrent_success_and_headers(client: TestClient) -> None:
         assert str(request.url) == f"{TEST_JACKETT_URL}/dl/tracker/?file=release"
         return httpx.Response(200, content=SAMPLE_TORRENT_BYTES)
 
-    with patch("app.services.torrent_proxy.get_http_client", return_value=_mock_async_client(handler)):
+    with patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(handler)):
         response = client.get(
             "/downloads/torrent",
             params={"url": f"{TEST_JACKETT_URL}/dl/tracker/?file=release", "filename": "My Release (2024)"},
@@ -273,7 +281,9 @@ def test_proxy_torrent_rejects_ssrf_and_cross_origin_redirect(client: TestClient
     def redirect_handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(302, headers={"Location": "https://evil.test/malicious.torrent"})
 
-    with patch("app.services.torrent_proxy.get_http_client", return_value=_mock_async_client(redirect_handler)):
+    with patch(
+        "app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(redirect_handler)
+    ):
         resp_redirect = client.get(
             "/downloads/torrent",
             params={"url": f"{TEST_JACKETT_URL}/dl/redirect"},
@@ -288,7 +298,9 @@ def test_proxy_torrent_allows_same_origin_redirect(client: TestClient) -> None:
             return httpx.Response(302, headers={"Location": "/dl/step2"})
         return httpx.Response(200, content=SAMPLE_TORRENT_BYTES)
 
-    with patch("app.services.torrent_proxy.get_http_client", return_value=_mock_async_client(redirect_handler)):
+    with patch(
+        "app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(redirect_handler)
+    ):
         response = client.get(
             "/downloads/torrent",
             params={"url": f"{TEST_JACKETT_URL}/dl/step1"},
@@ -308,7 +320,7 @@ def test_proxy_torrent_enforces_max_size_and_timeout(
     def large_handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=b"x" * 64)
 
-    with patch("app.services.torrent_proxy.get_http_client", return_value=_mock_async_client(large_handler)):
+    with patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(large_handler)):
         resp_large = client.get(
             "/downloads/torrent",
             params={"url": f"{TEST_JACKETT_URL}/dl/big"},
@@ -319,7 +331,7 @@ def test_proxy_torrent_enforces_max_size_and_timeout(
     def timeout_handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("read timed out")
 
-    with patch("app.services.torrent_proxy.get_http_client", return_value=_mock_async_client(timeout_handler)):
+    with patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(timeout_handler)):
         resp_timeout = client.get(
             "/downloads/torrent",
             params={"url": f"{TEST_JACKETT_URL}/dl/slow"},
@@ -361,7 +373,7 @@ def test_send_downloads_qbittorrent_magnet_and_torrent_upload(
             "app.services.download_clients._create_download_http_client",
             side_effect=lambda timeout: _mock_async_client(qb_handler),
         ),
-        patch("app.services.torrent_proxy.get_http_client", return_value=_mock_async_client(jackett_handler)),
+        patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(jackett_handler)),
     ):
         response = client.post(
             "/downloads/send",
@@ -437,7 +449,7 @@ def test_send_downloads_transmission_handshake_and_partial_failure(
             "app.services.download_clients._create_download_http_client",
             side_effect=lambda timeout: _mock_async_client(tr_handler),
         ),
-        patch("app.services.torrent_proxy.get_http_client", return_value=_mock_async_client(jackett_handler)),
+        patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(jackett_handler)),
     ):
         response = client.post(
             "/downloads/send",
@@ -536,3 +548,517 @@ def test_send_downloads_validation_and_unconfigured_errors(
         json={"items": [{"magnet_uri": SAMPLE_MAGNET} for _ in range(51)]},
     )
     assert resp_too_many.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# Path scoping, traversal rejection & same-origin redirect enforcement
+# ---------------------------------------------------------------------------
+
+
+def test_validate_jackett_torrent_url_supports_subpath_base_urls() -> None:
+    assert (
+        validate_jackett_torrent_url(
+            "https://jackett.test/jackett/dl/tracker/sample.torrent?file=test",
+            "https://jackett.test/jackett",
+        )
+        == "https://jackett.test/jackett/dl/tracker/sample.torrent?file=test"
+    )
+    assert (
+        validate_jackett_torrent_url(
+            "https://jackett.test/jackett/dl/tracker/sample.torrent",
+            "https://jackett.test/jackett/",
+        )
+        == "https://jackett.test/jackett/dl/tracker/sample.torrent"
+    )
+    assert (
+        validate_jackett_torrent_url(
+            "https://jackett.test/a/b/dl/tracker/sample.torrent",
+            "https://jackett.test/a/b///",
+        )
+        == "https://jackett.test/a/b/dl/tracker/sample.torrent"
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_url,jackett_url",
+    [
+        ("https://jackett.test/api/v2.0/server/config", "https://jackett.test"),
+        ("https://jackett.test/UI/Dashboard", "https://jackett.test"),
+        ("https://jackett.test/dl", "https://jackett.test"),
+        ("https://jackett.test/dl2/file.torrent", "https://jackett.test"),
+        ("https://jackett.test/other-service/internal-canary", "https://jackett.test/jackett"),
+        ("https://jackett.test/jackett/api/v2.0/server/config", "https://jackett.test/jackett"),
+        ("https://jackett.test/dl/tracker/sample.torrent", "https://jackett.test/jackett"),
+        ("https://jackett.test/dl/../api/v2.0/server/config", "https://jackett.test"),
+        ("https://jackett.test/jackett/dl/../../other-service/canary", "https://jackett.test/jackett"),
+        ("https://jackett.test/dl/%2e%2e/admin", "https://jackett.test"),
+        ("https://jackett.test/dl/%2E%2E/admin", "https://jackett.test"),
+        ("https://jackett.test/dl/tracker%2f..%2fadmin", "https://jackett.test"),
+        ("https://jackett.test/dl/tracker%5cadmin", "https://jackett.test"),
+        ("https://jackett.test/dl/tracker\\admin", "https://jackett.test"),
+        ("https://jackett.test/dl/tracker%00.torrent", "https://jackett.test"),
+        ("https://jackett.test/dl/tracker%0a.torrent", "https://jackett.test"),
+    ],
+)
+def test_validate_jackett_torrent_url_rejects_non_dl_and_traversal_paths(
+    bad_url: str,
+    jackett_url: str,
+) -> None:
+    with pytest.raises(TorrentUrlValidationError):
+        validate_jackett_torrent_url(bad_url, jackett_url)
+
+
+@pytest.mark.parametrize(
+    "redirect_location",
+    [
+        "/api/v2.0/server/config",
+        "../api/v2.0/server/config",
+        "/UI/Dashboard",
+        "/other-service/internal-canary",
+        "/jackett/api/v2.0/server/config",
+        "/jackett/dl/%2e%2e/api/v2.0/server/config",
+    ],
+)
+def test_proxy_torrent_rejects_same_origin_redirect_escaping_dl_prefix(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    redirect_location: str,
+) -> None:
+    monkeypatch.setenv("JACKETT_API_URL", "https://jackett.test/jackett")
+    reset_settings_cache()
+
+    def redirect_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": redirect_location})
+
+    with patch(
+        "app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(redirect_handler)
+    ):
+        response = client.get(
+            "/downloads/torrent",
+            params={"url": "https://jackett.test/jackett/dl/step1"},
+            headers=AUTH_HEADERS,
+        )
+    assert response.status_code == 400
+
+
+def test_proxy_torrent_allows_subpath_dl_download_and_redirect(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("JACKETT_API_URL", "https://jackett.test/jackett/")
+    reset_settings_cache()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/jackett/dl/step1":
+            return httpx.Response(302, headers={"Location": "/jackett/dl/step2"})
+        assert request.url.path == "/jackett/dl/step2"
+        return httpx.Response(200, content=SAMPLE_TORRENT_BYTES)
+
+    with patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(handler)):
+        response = client.get(
+            "/downloads/torrent",
+            params={"url": "https://jackett.test/jackett/dl/step1"},
+            headers=AUTH_HEADERS,
+        )
+    assert response.status_code == 200
+    assert response.content == SAMPLE_TORRENT_BYTES
+
+
+# ---------------------------------------------------------------------------
+# Cookie isolation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_shared_http_client_does_not_persist_cookies_and_proxy_sends_no_cookie() -> None:
+    shared_client = init_http_client()
+    try:
+        assert get_http_client() is shared_client
+
+        def jackett_api_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json=[],
+                headers={"Set-Cookie": "Jackett=super-secret-ui-cookie; Path=/; HttpOnly"},
+            )
+
+        # Simulate a Set-Cookie response passing through the shared Jackett client
+        shared_with_mock = httpx.AsyncClient(
+            transport=httpx.MockTransport(jackett_api_handler),
+            cookies=shared_client.cookies.jar,
+        )
+        async with shared_with_mock:
+            await shared_with_mock.get(f"{TEST_JACKETT_URL}/api/v2.0/indexers")
+
+        assert dict(shared_client.cookies) == {}
+
+        # Even if someone manually mutates a cookie on the shared client, fetch_jackett_torrent
+        # uses its isolated cookieless client and never sends a Cookie header.
+        captured_cookie_headers: list[str | None] = []
+
+        def proxy_handler(request: httpx.Request) -> httpx.Response:
+            captured_cookie_headers.append(request.headers.get("cookie"))
+            return httpx.Response(
+                200,
+                content=SAMPLE_TORRENT_BYTES,
+                headers={"Set-Cookie": "TrackerCookie=should-not-persist; Path=/"},
+            )
+
+        mock_proxy = httpx.AsyncClient(
+            transport=httpx.MockTransport(proxy_handler),
+            follow_redirects=False,
+            cookies=init_http_client().cookies.jar,
+        )
+        async with mock_proxy:
+            with patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=mock_proxy):
+                first = await fetch_jackett_torrent(f"{TEST_JACKETT_URL}/dl/tracker/1")
+                second = await fetch_jackett_torrent(f"{TEST_JACKETT_URL}/dl/tracker/2")
+
+        assert first == SAMPLE_TORRENT_BYTES
+        assert second == SAMPLE_TORRENT_BYTES
+        assert captured_cookie_headers == [None, None]
+    finally:
+        await close_http_client()
+
+
+# ---------------------------------------------------------------------------
+# Content-Type & bencoded .torrent payload validation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_payload",
+    [
+        b"",
+        b"<html><body>Login</body></html>",
+        b'{"error": "unauthorized"}',
+        b"l4:infoe",  # top-level list, not dict
+        b"i42e",  # top-level int
+        b"d8:announce24:https://tracker.test/anne",  # dict missing info
+        b"d4:info4:notae",  # info is bytes, not dict
+        b"d4:infod4:name4:teste",  # truncated (missing outer e)
+        b"d4:infod4:name4:testeeEXTRA",  # trailing bytes
+        b"d4:infod3:numi01eee",  # leading zero int
+        b"d4:infod3:numi-0eee",  # negative zero int
+        b"d4:infod1:a" + b"l" * 80 + b"e" * 80 + b"ee",  # excessive nesting depth
+    ],
+)
+def test_validate_bencoded_torrent_rejects_invalid_payloads(bad_payload: bytes) -> None:
+    with pytest.raises(TorrentFetchError):
+        validate_bencoded_torrent(bad_payload)
+
+
+def test_validate_bencoded_torrent_accepts_complex_valid_torrent() -> None:
+    payload = (
+        b"d8:announce24:https://tracker.test/ann"
+        b"13:announce-listll24:https://tracker.test/annee"
+        b"13:creation datei1700000000e"
+        b"4:infod6:lengthi1024e4:name10:sample.iso12:piece lengthi16384e6:pieces20:\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13ee"
+    )
+    validate_bencoded_torrent(payload)
+
+
+@pytest.mark.parametrize(
+    "content_type,body",
+    [
+        ("text/html; charset=utf-8", SAMPLE_TORRENT_BYTES),
+        ("application/json", b'{"secret":"value"}'),
+        ("application/xml", b"<error>bad</error>"),
+        ("text/plain", b"Not a torrent"),
+        ("application/x-bittorrent", b"<html>login page</html>"),
+        ("application/octet-stream", b"d8:announce4:testee"),  # missing info dict
+    ],
+)
+def test_proxy_torrent_rejects_non_torrent_payloads_with_502(
+    client: TestClient,
+    content_type: str,
+    body: bytes,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, headers={"Content-Type": content_type})
+
+    with patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(handler)):
+        response = client.get(
+            "/downloads/torrent",
+            params={"url": f"{TEST_JACKETT_URL}/dl/tracker/bad"},
+            headers=AUTH_HEADERS,
+        )
+    assert response.status_code == 502
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Content-Type": "application/x-bittorrent"},
+        {"Content-Type": "application/octet-stream"},
+        {},
+    ],
+)
+def test_proxy_torrent_accepts_valid_torrent_with_allowed_or_omitted_content_type(
+    client: TestClient,
+    headers: dict[str, str],
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=SAMPLE_TORRENT_BYTES, headers=headers)
+
+    with patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(handler)):
+        response = client.get(
+            "/downloads/torrent",
+            params={"url": f"{TEST_JACKETT_URL}/dl/tracker/valid"},
+            headers=AUTH_HEADERS,
+        )
+    assert response.status_code == 200
+    assert response.content == SAMPLE_TORRENT_BYTES
+
+
+def test_send_downloads_records_item_failure_on_non_torrent_upstream_payload(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("QBITTORRENT_URL", "http://qb.internal:8080")
+    reset_settings_cache()
+
+    def qb_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v2/torrents/add":
+            return httpx.Response(200, text="Ok.")
+        return httpx.Response(404)
+
+    def jackett_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/dl/html":
+            return httpx.Response(200, text="<html>Login</html>", headers={"Content-Type": "text/html"})
+        return httpx.Response(200, content=SAMPLE_TORRENT_BYTES)
+
+    with (
+        patch(
+            "app.services.download_clients._create_download_http_client",
+            side_effect=lambda timeout: _mock_async_client(qb_handler),
+        ),
+        patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(jackett_handler)),
+    ):
+        response = client.post(
+            "/downloads/send",
+            headers=AUTH_HEADERS,
+            json={
+                "items": [
+                    {"id": "1", "title": "HTML Error", "download_url": f"{TEST_JACKETT_URL}/dl/html"},
+                    {"id": "2", "title": "Valid Torrent", "download_url": f"{TEST_JACKETT_URL}/dl/good"},
+                ]
+            },
+        )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["queued"] == 1
+    assert data["failed"] == 1
+    assert data["results"][0]["status"] == "failed"
+    assert data["results"][1]["status"] == "queued"
+
+
+# ---------------------------------------------------------------------------
+# Monotonic deadline across multi-hop redirects
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_proxy_torrent_enforces_single_monotonic_deadline_across_redirects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TORRENT_PROXY_TIMEOUT_SECONDS", "0.18")
+    reset_settings_cache()
+
+    observed_timeouts: list[float] = []
+
+    async def slow_redirect_handler(request: httpx.Request) -> httpx.Response:
+        timeout_ext = request.extensions.get("timeout", {})
+        if isinstance(timeout_ext, dict) and isinstance(timeout_ext.get("read"), (int, float)):
+            observed_timeouts.append(float(timeout_ext["read"]))
+        await asyncio.sleep(0.08)
+        if request.url.path == "/dl/hop1":
+            return httpx.Response(302, headers={"Location": "/dl/hop2"})
+        if request.url.path == "/dl/hop2":
+            return httpx.Response(302, headers={"Location": "/dl/hop3"})
+        return httpx.Response(200, content=SAMPLE_TORRENT_BYTES)
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(slow_redirect_handler), follow_redirects=False)
+    async with mock_client:
+        with pytest.raises(TorrentTimeoutError):
+            await fetch_jackett_torrent(f"{TEST_JACKETT_URL}/dl/hop1", http_client=mock_client)
+
+    assert len(observed_timeouts) >= 2
+    assert observed_timeouts[1] < observed_timeouts[0]
+
+
+def test_proxy_torrent_route_returns_504_on_redirect_chain_deadline_exceeded(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TORRENT_PROXY_TIMEOUT_SECONDS", "0.12")
+    reset_settings_cache()
+
+    async def slow_redirect_handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.07)
+        if request.url.path == "/dl/hop1":
+            return httpx.Response(302, headers={"Location": "/dl/hop2"})
+        return httpx.Response(200, content=SAMPLE_TORRENT_BYTES)
+
+    with patch(
+        "app.services.torrent_proxy.get_torrent_proxy_client",
+        return_value=_mock_async_client(slow_redirect_handler),
+    ):
+        response = client.get(
+            "/downloads/torrent",
+            params={"url": f"{TEST_JACKETT_URL}/dl/hop1"},
+            headers=AUTH_HEADERS,
+        )
+    assert response.status_code == 504
+
+
+# ---------------------------------------------------------------------------
+# Bounded asyncio concurrency for batch download submissions
+# ---------------------------------------------------------------------------
+
+
+def test_download_batch_concurrency_setting_defaults_and_bounds() -> None:
+    assert Settings().DOWNLOAD_BATCH_CONCURRENCY == 5
+    assert Settings(DOWNLOAD_BATCH_CONCURRENCY=1).DOWNLOAD_BATCH_CONCURRENCY == 1
+    with pytest.raises(ValidationError):
+        Settings(DOWNLOAD_BATCH_CONCURRENCY=0)
+
+
+def test_send_downloads_qbittorrent_runs_concurrently_with_semaphore_bound_and_order(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("QBITTORRENT_URL", "http://qb.internal:8080")
+    monkeypatch.setenv("QBITTORRENT_USERNAME", "admin")
+    monkeypatch.setenv("QBITTORRENT_PASSWORD", "secret")
+    monkeypatch.setenv("DOWNLOAD_BATCH_CONCURRENCY", "4")
+    reset_settings_cache()
+
+    login_calls = 0
+    active_fetches = 0
+    max_active_fetches = 0
+
+    async def qb_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal login_calls
+        if request.url.path == "/api/v2/auth/login":
+            login_calls += 1
+            return httpx.Response(200, text="Ok.")
+        if request.url.path == "/api/v2/torrents/add":
+            await asyncio.sleep(0.02)
+            if b"item-3.torrent" in request.content:
+                return httpx.Response(200, text="Fails.")
+            return httpx.Response(200, text="Ok.")
+        return httpx.Response(404)
+
+    async def jackett_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal active_fetches, max_active_fetches
+        active_fetches += 1
+        max_active_fetches = max(max_active_fetches, active_fetches)
+        try:
+            await asyncio.sleep(0.05)
+            if request.url.path.endswith("/fail"):
+                return httpx.Response(502, text="Upstream error")
+            return httpx.Response(200, content=SAMPLE_TORRENT_BYTES)
+        finally:
+            active_fetches -= 1
+
+    items = [
+        {
+            "id": f"id-{i}",
+            "title": f"item-{i}",
+            "download_url": f"{TEST_JACKETT_URL}/dl/tracker/{'fail' if i == 6 else i}",
+        }
+        for i in range(12)
+    ]
+
+    with (
+        patch(
+            "app.services.download_clients._create_download_http_client",
+            side_effect=lambda timeout: _mock_async_client(qb_handler),
+        ),
+        patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(jackett_handler)),
+    ):
+        started = time.monotonic()
+        response = client.post("/downloads/send", headers=AUTH_HEADERS, json={"items": items})
+        elapsed = time.monotonic() - started
+
+    assert response.status_code == 200
+    assert login_calls == 1
+    assert max_active_fetches >= 2, "Expected concurrent execution across qBittorrent batch items"
+    assert max_active_fetches <= 4, f"Exceeded DOWNLOAD_BATCH_CONCURRENCY=4 (saw {max_active_fetches})"
+    # Serial time for 12 items would be >= 12 * 0.05 = 0.60s; concurrent (4 workers) completes ~0.21s
+    assert elapsed < 0.45, f"Batch took {elapsed:.3f}s; expected concurrent speedup"
+
+    data = response.json()
+    assert data["queued"] == 10
+    assert data["failed"] == 2
+    assert [r["index"] for r in data["results"]] == list(range(12))
+    assert [r["id"] for r in data["results"]] == [f"id-{i}" for i in range(12)]
+    assert data["results"][3]["status"] == "failed"
+    assert data["results"][6]["status"] == "failed"
+
+
+def test_send_downloads_transmission_runs_concurrently_with_single_409_handshake(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TRANSMISSION_URL", "http://tr.internal:9091/transmission/rpc")
+    monkeypatch.setenv("DOWNLOAD_BATCH_CONCURRENCY", "4")
+    reset_settings_cache()
+
+    handshake_409_count = 0
+    active_fetches = 0
+    max_active_fetches = 0
+
+    async def tr_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal handshake_409_count
+        session_id = request.headers.get("X-Transmission-Session-Id")
+        if session_id != "tr-concurrent-session":
+            handshake_409_count += 1
+            return httpx.Response(409, headers={"X-Transmission-Session-Id": "tr-concurrent-session"})
+        await asyncio.sleep(0.02)
+        return httpx.Response(200, json={"result": "success", "arguments": {"torrent-added": {"id": 1}}})
+
+    async def jackett_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal active_fetches, max_active_fetches
+        active_fetches += 1
+        max_active_fetches = max(max_active_fetches, active_fetches)
+        try:
+            await asyncio.sleep(0.05)
+            # Item 0 fails before reaching Transmission to verify lock handles non-zero first RPC caller
+            if request.url.path.endswith("/0") or request.url.path.endswith("/7"):
+                return httpx.Response(502, text="Upstream error")
+            return httpx.Response(200, content=SAMPLE_TORRENT_BYTES)
+        finally:
+            active_fetches -= 1
+
+    items = [
+        {"id": f"tr-{i}", "title": f"Torrent {i}", "download_url": f"{TEST_JACKETT_URL}/dl/tracker/{i}"}
+        for i in range(12)
+    ]
+
+    with (
+        patch(
+            "app.services.download_clients._create_download_http_client",
+            side_effect=lambda timeout: _mock_async_client(tr_handler),
+        ),
+        patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(jackett_handler)),
+    ):
+        started = time.monotonic()
+        response = client.post("/downloads/send", headers=AUTH_HEADERS, json={"items": items})
+        elapsed = time.monotonic() - started
+
+    assert response.status_code == 200
+    assert handshake_409_count == 1, f"Expected single 409 session handshake, saw {handshake_409_count}"
+    assert max_active_fetches >= 2, "Expected concurrent execution across Transmission batch items"
+    assert max_active_fetches <= 4, f"Exceeded DOWNLOAD_BATCH_CONCURRENCY=4 (saw {max_active_fetches})"
+    assert elapsed < 0.45, f"Batch took {elapsed:.3f}s; expected concurrent speedup"
+
+    data = response.json()
+    assert data["queued"] == 10
+    assert data["failed"] == 2
+    assert [r["index"] for r in data["results"]] == list(range(12))
+    assert [r["id"] for r in data["results"]] == [f"tr-{i}" for i in range(12)]
+    assert data["results"][0]["status"] == "failed"
+    assert data["results"][7]["status"] == "failed"

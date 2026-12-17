@@ -408,6 +408,13 @@ async def _send_batch_qbittorrent(
     paused: bool,
     settings: Settings,
 ) -> list[DownloadItemResult]:
+    concurrency = max(1, settings.DOWNLOAD_BATCH_CONCURRENCY)
+    semaphore = asyncio.Semaphore(concurrency)
+
+    async def _submit_with_limit(client: httpx.AsyncClient, item: _ValidatedItem) -> DownloadItemResult:
+        async with semaphore:
+            return await _qb_submit_item(client, cfg, item, category, tags, paused, settings)
+
     try:
         async with _create_download_http_client(settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS) as client:
             if not await _qb_login(client, cfg):
@@ -421,7 +428,8 @@ async def _send_batch_qbittorrent(
                     )
                     for item in items
                 ]
-            return [await _qb_submit_item(client, cfg, item, category, tags, paused, settings) for item in items]
+            results = await asyncio.gather(*(_submit_with_limit(client, item) for item in items))
+            return list(results)
     except Exception as exc:  # noqa: BLE001
         logger.warning("qBittorrent batch connection failed (%s)", type(exc).__name__)
         return [
@@ -436,14 +444,65 @@ async def _send_batch_qbittorrent(
         ]
 
 
+class _TransmissionSessionState:
+    """Shared Transmission session ID state coordinated across concurrent batch workers."""
+
+    def __init__(self) -> None:
+        self.session_id: str | None = None
+        self.lock = asyncio.Lock()
+
+
+async def _transmission_rpc_call_shared(
+    client: httpx.AsyncClient,
+    cfg: _ConfiguredClient,
+    payload: dict[str, Any],
+    state: _TransmissionSessionState,
+) -> httpx.Response:
+    """Execute a Transmission RPC call while coordinating initial/rotated 409 session handshakes."""
+    current_session_id = state.session_id
+    if current_session_id is None:
+        async with state.lock:
+            if state.session_id is None:
+                response, new_session_id = await _transmission_rpc_call(client, cfg, payload, None)
+                state.session_id = new_session_id
+                return response
+            current_session_id = state.session_id
+
+    auth = _transmission_auth(cfg)
+    response = await client.post(
+        cfg.url,
+        json=payload,
+        headers={"X-Transmission-Session-Id": current_session_id},
+        auth=auth,
+    )
+    if response.status_code != 409:
+        return response
+
+    async with state.lock:
+        if state.session_id == current_session_id:
+            refreshed = response.headers.get("X-Transmission-Session-Id")
+            if refreshed:
+                state.session_id = refreshed
+        retry_session_id = state.session_id
+
+    if not retry_session_id:
+        return response
+    return await client.post(
+        cfg.url,
+        json=payload,
+        headers={"X-Transmission-Session-Id": retry_session_id},
+        auth=auth,
+    )
+
+
 async def _transmission_submit_item(
     client: httpx.AsyncClient,
     cfg: _ConfiguredClient,
     item: _ValidatedItem,
     paused: bool,
-    session_id: str | None,
+    state: _TransmissionSessionState,
     settings: Settings,
-) -> tuple[DownloadItemResult, str | None]:
+) -> DownloadItemResult:
     arguments: dict[str, Any] = {"paused": paused}
     try:
         if item.magnet_uri is not None:
@@ -453,56 +512,41 @@ async def _transmission_submit_item(
             torrent_bytes = await fetch_jackett_torrent(item.download_url, settings=settings)
             arguments["metainfo"] = base64.b64encode(torrent_bytes).decode("ascii")
 
-        response, session_id = await _transmission_rpc_call(
+        response = await _transmission_rpc_call_shared(
             client,
             cfg,
             {"method": "torrent-add", "arguments": arguments},
-            session_id,
+            state,
         )
         if response.status_code == 200:
             body = response.json()
             if isinstance(body, dict) and body.get("result") == "success":
-                return (
-                    DownloadItemResult(index=item.index, id=item.id, title=item.title, status="queued"),
-                    session_id,
-                )
+                return DownloadItemResult(index=item.index, id=item.id, title=item.title, status="queued")
             rpc_err = body.get("result") if isinstance(body, dict) else None
-            return (
-                DownloadItemResult(
-                    index=item.index,
-                    id=item.id,
-                    title=item.title,
-                    status="failed",
-                    error=str(rpc_err) if rpc_err else "Transmission rejected torrent",
-                ),
-                session_id,
-            )
-        return (
-            DownloadItemResult(
+            return DownloadItemResult(
                 index=item.index,
                 id=item.id,
                 title=item.title,
                 status="failed",
-                error=f"Transmission RPC error (HTTP {response.status_code})",
-            ),
-            session_id,
+                error=str(rpc_err) if rpc_err else "Transmission rejected torrent",
+            )
+        return DownloadItemResult(
+            index=item.index,
+            id=item.id,
+            title=item.title,
+            status="failed",
+            error=f"Transmission RPC error (HTTP {response.status_code})",
         )
     except (TorrentUrlValidationError, TorrentTooLargeError, TorrentTimeoutError, TorrentFetchError) as exc:
-        return (
-            DownloadItemResult(index=item.index, id=item.id, title=item.title, status="failed", error=str(exc)),
-            session_id,
-        )
+        return DownloadItemResult(index=item.index, id=item.id, title=item.title, status="failed", error=str(exc))
     except Exception as exc:  # noqa: BLE001
         logger.warning("Transmission item submission failed (%s)", type(exc).__name__)
-        return (
-            DownloadItemResult(
-                index=item.index,
-                id=item.id,
-                title=item.title,
-                status="failed",
-                error="Failed to submit torrent to Transmission",
-            ),
-            session_id,
+        return DownloadItemResult(
+            index=item.index,
+            id=item.id,
+            title=item.title,
+            status="failed",
+            error="Failed to submit torrent to Transmission",
         )
 
 
@@ -512,13 +556,17 @@ async def _send_batch_transmission(
     paused: bool,
     settings: Settings,
 ) -> list[DownloadItemResult]:
-    results: list[DownloadItemResult] = []
-    session_id: str | None = None
+    concurrency = max(1, settings.DOWNLOAD_BATCH_CONCURRENCY)
+    semaphore = asyncio.Semaphore(concurrency)
+    state = _TransmissionSessionState()
+
+    async def _submit_with_limit(client: httpx.AsyncClient, item: _ValidatedItem) -> DownloadItemResult:
+        async with semaphore:
+            return await _transmission_submit_item(client, cfg, item, paused, state, settings)
+
     async with _create_download_http_client(settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS) as client:
-        for item in items:
-            result, session_id = await _transmission_submit_item(client, cfg, item, paused, session_id, settings)
-            results.append(result)
-    return results
+        results = await asyncio.gather(*(_submit_with_limit(client, item) for item in items))
+        return list(results)
 
 
 async def send_to_download_client(
