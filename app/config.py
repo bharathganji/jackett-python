@@ -1,5 +1,6 @@
 import functools
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -41,6 +42,7 @@ class Settings(BaseSettings):
     TRANSMISSION_DEFAULT_PAUSED: bool = False
     DOWNLOAD_CLIENT_DEFAULT: str = ""
     DOWNLOAD_CLIENT_TIMEOUT_SECONDS: float = 15.0
+    DOWNLOAD_BATCH_CONCURRENCY: int = Field(default=5, ge=1)
     TORRENT_PROXY_TIMEOUT_SECONDS: float = 15.0
     TORRENT_PROXY_MAX_BYTES: int = 10 * 1024 * 1024
 
