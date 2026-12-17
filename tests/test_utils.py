@@ -214,6 +214,61 @@ def test_trimmed_result_leechers_peers_fallback_and_sanitization() -> None:
     assert res_unsafe["Link"] is None
 
 
+def test_trimmed_result_additive_metadata_and_poster_sanitization() -> None:
+    raw = {
+        "Title": "Example Movie 2024 2160p",
+        "Link": "https://jackett.test/dl/1",
+        "Tracker": "private_tracker",
+        "Imdb": 1234567,
+        "TMDb": 98765,
+        "TVDBId": 54321,
+        "Poster": "https://image.tmdb.org/t/p/w500/poster.jpg",
+        "Files": 12,
+        "MinimumRatio": 1.0,
+        "MinimumSeedTime": 259200,
+        "TrackerType": "private",
+        "Description": "Full release description",
+    }
+    trimmed = trimmed_result(raw)
+
+    assert len(trimmed) == 26
+    assert trimmed["Imdb"] == 1234567
+    assert trimmed["TMDb"] == 98765
+    assert trimmed["TVDBId"] == 54321
+    assert trimmed["Poster"] == "https://image.tmdb.org/t/p/w500/poster.jpg"
+    assert trimmed["Files"] == 12
+    assert trimmed["MinimumRatio"] == 1.0
+    assert trimmed["MinimumSeedTime"] == 259200
+    assert trimmed["TrackerType"] == "private"
+    assert trimmed["Description"] == "Full release description"
+
+    # Nullable defaults when omitted
+    minimal = trimmed_result({"Title": "Minimal"})
+    for key in (
+        "Imdb",
+        "TMDb",
+        "TVDBId",
+        "Poster",
+        "Files",
+        "MinimumRatio",
+        "MinimumSeedTime",
+        "TrackerType",
+        "Description",
+    ):
+        assert key in minimal
+        assert minimal[key] is None
+
+    # Poster URL sanitization rejects unsafe schemes and control characters
+    for unsafe_poster in (
+        "javascript:alert(1)",
+        "data:image/png;base64,AAAA",
+        "ftp://example.com/poster.jpg",
+        "https://example.com/poster\n.jpg",
+        12345,
+    ):
+        assert trimmed_result({"Title": "Bad Poster", "Poster": unsafe_poster})["Poster"] is None
+
+
 def test_result_deduplicator() -> None:
     dedup = ResultDeduplicator()
 

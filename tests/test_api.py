@@ -852,3 +852,108 @@ def test_api_sanitizes_unsafe_urls_and_infohash_injection_end_to_end(client: Tes
     assert result_payloads[1]["Leechers"] == 12
     assert result_payloads[1]["Category"] == [2000]
     assert result_payloads[1]["CategoryDesc"] == "Movies"
+
+
+def test_search_include_mirrors_streams_duplicate_infohash_offers(client: TestClient) -> None:
+    shared_hash = "abcdef0123456789abcdef0123456789abcdef01"
+
+    async def mock_stream(
+        indexer_id: str,
+        query: str,
+        queue: asyncio.Queue[dict[str, Any]],
+        cookie: str,
+        **kwargs: Any,
+    ) -> None:
+        await queue.put(
+            {
+                "type": "result",
+                "indexer_id": indexer_id,
+                "data": {
+                    "Title": "Shared Release 2160p",
+                    "InfoHash": shared_hash,
+                    "Seeders": 100 if indexer_id == "idx_fast" else 250,
+                    "DownloadVolumeFactor": 1.0 if indexer_id == "idx_fast" else 0.0,
+                    "Link": f"https://jackett.test/dl/{indexer_id}/1",
+                },
+            }
+        )
+        await queue.put({"type": "indexer_complete", "indexer_id": indexer_id, "data": None})
+
+    with (
+        patch(
+            "app.api.streaming.ensure_jackett_auth_and_indexers",
+            new_callable=AsyncMock,
+            return_value=("cookie", {"idx_fast", "idx_private"}),
+        ),
+        patch("app.api.streaming.stream_jackett_results_for_indexer", side_effect=mock_stream),
+    ):
+        # Default (include_mirrors omitted / False) deduplicates by InfoHash
+        resp_dedup = client.get("/search?query=shared", headers=AUTH_HEADERS)
+        assert resp_dedup.status_code == 200
+        dedup_events = _parse_sse_response_text(resp_dedup.text)
+        dedup_results = [json.loads(data) for name, data in dedup_events if name is None]
+        assert len(dedup_results) == 1
+
+        # Opt-in include_mirrors=true streams both tracker offers
+        resp_mirrors = client.get("/search?query=shared&include_mirrors=true", headers=AUTH_HEADERS)
+        assert resp_mirrors.status_code == 200
+        mirror_events = _parse_sse_response_text(resp_mirrors.text)
+        mirror_results = [json.loads(data) for name, data in mirror_events if name is None]
+        assert len(mirror_results) == 2
+        assert {r["IndexerId"] for r in mirror_results} == {"idx_fast", "idx_private"}
+
+
+def test_search_multiple_include_mirrors_streams_duplicate_infohash_offers(client: TestClient) -> None:
+    shared_hash = "0123456789abcdef0123456789abcdef01234567"
+
+    async def mock_stream(
+        indexer_id: str,
+        query: str,
+        queue: asyncio.Queue[dict[str, Any]],
+        cookie: str,
+        **kwargs: Any,
+    ) -> None:
+        await queue.put(
+            {
+                "type": "result",
+                "indexer_id": indexer_id,
+                "data": {
+                    "Title": "Multi Shared Release",
+                    "InfoHash": shared_hash,
+                    "Seeders": 42,
+                    "Link": f"https://jackett.test/dl/{indexer_id}/2",
+                },
+            }
+        )
+        await queue.put({"type": "indexer_complete", "indexer_id": indexer_id, "data": None})
+
+    with (
+        patch(
+            "app.api.streaming.ensure_jackett_auth_and_indexers",
+            new_callable=AsyncMock,
+            return_value=("cookie", {"idx1", "idx2"}),
+        ),
+        patch("app.api.streaming.stream_jackett_results_for_indexer", side_effect=mock_stream),
+    ):
+        resp_default = client.post(
+            "/search/multiple?query=shared",
+            headers=AUTH_HEADERS,
+            json={"indexer_ids": ["idx1", "idx2"]},
+        )
+        assert resp_default.status_code == 200
+        default_results = [
+            json.loads(data) for name, data in _parse_sse_response_text(resp_default.text) if name is None
+        ]
+        assert len(default_results) == 1
+
+        resp_mirrors = client.post(
+            "/search/multiple?query=shared&include_mirrors=true",
+            headers=AUTH_HEADERS,
+            json={"indexer_ids": ["idx1", "idx2"]},
+        )
+        assert resp_mirrors.status_code == 200
+        mirror_results = [
+            json.loads(data) for name, data in _parse_sse_response_text(resp_mirrors.text) if name is None
+        ]
+        assert len(mirror_results) == 2
+        assert {r["IndexerId"] for r in mirror_results} == {"idx1", "idx2"}
