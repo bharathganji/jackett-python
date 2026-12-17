@@ -1,21 +1,34 @@
 import asyncio
+import hmac
 import logging
+import re
+import time
+from collections.abc import AsyncIterator, Iterable
+from contextlib import asynccontextmanager
+from typing import Any
 
 import orjson
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
 from app.services.cache import (
+    DetailedIndexer,
+    get_configured_indexers_from_cache,
     get_detailed_configured_indexers_from_cache,
+    get_stale_detailed_indexers_from_cache,
     set_configured_indexers_in_cache,
     set_detailed_configured_indexers_in_cache,
 )
 from app.services.jackett_client import (
-    get_configured_indexers,
+    close_http_client,
     get_detailed_configured_indexers,
     get_jackett_cookie_cached,
+    get_settings,
+    init_http_client,
+    sanitize_error_text,
     stream_jackett_results_for_indexer,
 )
 from app.services.utils import ResultDeduplicator, trimmed_result
@@ -31,127 +44,344 @@ CRITICAL_ERROR = "Critical error occurred"
 QUERY_REQUIRED_ERROR = "Query parameter is required and cannot be empty"
 STREAM_MEDIA_TYPE = "text/event-stream"
 
+INDEXER_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+DEFAULT_QUEUE_MAXSIZE = 1000
+
+_indexers_lock = asyncio.Lock()
+_last_refresh_time: float = 0.0
+_bearer_scheme = HTTPBearer(auto_error=False)
+
+
+class AuthError(Exception):
+    """Custom exception for authentication/indexer errors in generators."""
+
+
+class MultipleIndexerSearchRequest(BaseModel):
+    indexer_ids: list[str] = Field(
+        ...,
+        min_length=1,
+        max_length=100,
+        description="List of configured indexer IDs to search",
+    )
+
+
+class SearchCompletePayload(BaseModel):
+    completed: list[str]
+    failed: list[str]
+    results_count: int = 0
+    message: str | None = None
+
+
+def format_sse_event(data: str, event: str | None = None) -> str:
+    """
+    Format a Server-Sent Events frame safely, preventing CR/LF frame injection.
+    """
+    if event is not None and ("\r" in event or "\n" in event):
+        raise ValueError("SSE event name cannot contain line breaks")
+
+    lines = data.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    parts: list[str] = []
+    if event is not None:
+        parts.append(f"event: {event}\n")
+    for line in lines:
+        parts.append(f"data: {line}\n")
+    parts.append("\n")
+    return "".join(parts)
+
+
+def _format_single_line_text(text: str) -> str:
+    current_settings = get_settings()
+    return sanitize_error_text(
+        text,
+        api_key=current_settings.API_KEY,
+        base_url=current_settings.JACKETT_API_URL.rstrip("/"),
+    )
+
+
+def _format_search_complete(payload: SearchCompletePayload) -> str:
+    encoded = orjson.dumps(payload.model_dump(exclude_none=True)).decode()
+    return format_sse_event(encoded, event="search_complete")
+
+
+def build_cors_config(allowed_origins_raw: str, allow_credentials: bool = False) -> dict[str, Any]:
+    """
+    Build safe CORSMiddleware configuration from environment settings.
+    Rejects combining wildcard '*' with allow_credentials=True.
+    """
+    origins = [origin.strip() for origin in allowed_origins_raw.split(",") if origin.strip()]
+    has_wildcard = "*" in origins
+
+    if has_wildcard and allow_credentials:
+        raise ValueError("CORS_ALLOW_CREDENTIALS cannot be True when CORS_ALLOWED_ORIGINS contains '*'")
+
+    effective_credentials = False if (not origins or has_wildcard) else allow_credentials
+
+    return {
+        "allow_origins": origins,
+        "allow_credentials": effective_credentials,
+        "allow_methods": ["GET", "POST", "OPTIONS"],
+        "allow_headers": ["Authorization", "Content-Type", "Accept", "Cache-Control"],
+    }
+
+
+def _validate_indexer_id(indexer_id: str) -> str:
+    stripped = indexer_id.strip()
+    if not stripped:
+        raise HTTPException(status_code=400, detail="Indexer ID is required and cannot be empty")
+    if not INDEXER_ID_PATTERN.fullmatch(stripped):
+        raise HTTPException(status_code=400, detail="Invalid indexer ID format")
+    return stripped
+
+
+def _validate_query(query: str) -> str:
+    stripped = query.strip()
+    if not stripped:
+        raise HTTPException(status_code=400, detail=QUERY_REQUIRED_ERROR)
+    max_len = get_settings().MAX_QUERY_LENGTH
+    if len(stripped) > max_len:
+        raise HTTPException(status_code=400, detail=f"Query exceeds maximum length of {max_len} characters")
+    return stripped
+
+
+async def require_api_auth(
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
+) -> None:
+    """
+    Enforce Bearer token authentication against APP_AUTH_TOKEN using constant-time comparison.
+    Fails closed with HTTP 503 when APP_AUTH_TOKEN is unset or empty.
+    """
+    expected_token = get_settings().APP_AUTH_TOKEN.strip()
+    if not expected_token:
+        raise HTTPException(status_code=503, detail="Server authentication is not configured")
+
+    if (
+        credentials is None
+        or credentials.scheme.lower() != "bearer"
+        or not hmac.compare_digest(credentials.credentials, expected_token)
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or missing authentication token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+def reset_refresh_cooldown() -> None:
+    """Reset the indexer refresh cooldown timestamp (for tests)."""
+    global _last_refresh_time
+    _last_refresh_time = 0.0
+
 
 def get_indexer_ids_from_cache() -> set[str] | None:
     """
-    Helper function to get indexer IDs from cache using detailed format.
+    Helper function to get indexer IDs from cache using detailed format, with fallback to simple format.
     Returns a set of indexer IDs or None if not found.
     """
     detailed_indexers = get_detailed_configured_indexers_from_cache()
     if detailed_indexers:
         return {indexer["id"] for indexer in detailed_indexers if "id" in indexer}
 
+    simple_indexers = get_configured_indexers_from_cache()
+    if simple_indexers:
+        return set(simple_indexers)
+
     return None
 
 
-async def ensure_jackett_auth_and_indexers():
+async def load_detailed_indexers(refresh: bool = False) -> list[DetailedIndexer]:
     """
-    Common helper for authentication and indexer fetching/caching.
-    Returns (jackett_cookie, configured_indexers) or raises AuthError with error message.
-    Used by all event generators to avoid duplication.
+    Unified singleflight loader for detailed configured indexers with refresh cooldown and stale fallback.
+    Offloads synchronous diskcache I/O via asyncio.to_thread.
+    """
+    global _last_refresh_time
+
+    cooldown = get_settings().REFRESH_COOLDOWN_SECONDS
+
+    if not refresh:
+        cached = await asyncio.to_thread(get_detailed_configured_indexers_from_cache)
+        if cached:
+            return cached
+    elif _last_refresh_time > 0.0 and (time.monotonic() - _last_refresh_time) < cooldown:
+        cached = await asyncio.to_thread(get_detailed_configured_indexers_from_cache)
+        if cached:
+            logger.info("Returning cached indexers during refresh cooldown window")
+            return cached
+
+    async with _indexers_lock:
+        if not refresh:
+            cached = await asyncio.to_thread(get_detailed_configured_indexers_from_cache)
+            if cached:
+                return cached
+        elif _last_refresh_time > 0.0 and (time.monotonic() - _last_refresh_time) < cooldown:
+            cached = await asyncio.to_thread(get_detailed_configured_indexers_from_cache)
+            if cached:
+                logger.info("Returning cached indexers after coalesced refresh")
+                return cached
+
+        jackett_cookie = await get_jackett_cookie_cached()
+        if not jackett_cookie:
+            stale = await asyncio.to_thread(get_stale_detailed_indexers_from_cache)
+            if stale:
+                logger.warning("Failed to retrieve Jackett cookie; serving stale cached indexers")
+                return stale
+            raise HTTPException(status_code=500, detail="Failed to retrieve Jackett cookie")
+
+        try:
+            detailed_indexers = await get_detailed_configured_indexers(jackett_cookie)
+        except (HTTPException, Exception) as exc:  # noqa: BLE001
+            stale = await asyncio.to_thread(get_stale_detailed_indexers_from_cache)
+            if stale:
+                logger.warning(f"Upstream indexer refresh failed ({type(exc).__name__}); serving stale cached indexers")
+                return stale
+            raise
+
+        await asyncio.to_thread(set_detailed_configured_indexers_in_cache, detailed_indexers)
+        simple_indexers = [indexer["id"] for indexer in detailed_indexers if "id" in indexer]
+        await asyncio.to_thread(set_configured_indexers_in_cache, simple_indexers)
+        _last_refresh_time = time.monotonic()
+
+        return detailed_indexers
+
+
+async def ensure_jackett_auth_and_indexers() -> tuple[str, set[str]]:
+    """
+    Common helper for authentication and unified indexer fetching/caching.
+    Returns (jackett_cookie, configured_indexers) or raises AuthError with a sanitized error message.
     """
     jackett_cookie = await get_jackett_cookie_cached()
     if not jackett_cookie:
         raise AuthError(AUTHENTICATION_ERROR)
 
-    configured_indexers = get_indexer_ids_from_cache()
+    configured_indexers = await asyncio.to_thread(get_indexer_ids_from_cache)
 
     if not configured_indexers:
         try:
-            configured_indexers_list = await get_configured_indexers(jackett_cookie)
-            set_configured_indexers_in_cache(configured_indexers_list)
-            configured_indexers = set(configured_indexers_list)
+            detailed_indexers = await load_detailed_indexers(refresh=False)
+            configured_indexers = {indexer["id"] for indexer in detailed_indexers if "id" in indexer}
         except HTTPException as e:
-            detail = e.detail if isinstance(e.detail, str) else orjson.dumps(e.detail).decode()
-            logger.error(f"Failed to fetch indexers: {detail}")
-            raise AuthError(detail) from e
+            raw_detail = e.detail if isinstance(e.detail, str) else orjson.dumps(e.detail).decode()
+            safe_detail = _format_single_line_text(raw_detail) or INDEXER_FETCH_ERROR
+            logger.error(f"Failed to fetch indexers: {safe_detail}")
+            raise AuthError(safe_detail) from e
         except Exception as e:  # noqa: BLE001
-            logger.error(f"Unexpected error fetching indexers: {e!s}")
+            logger.error(f"Unexpected error fetching indexers ({type(e).__name__})")
             raise AuthError(INDEXER_FETCH_ERROR) from e
 
     return jackett_cookie, configured_indexers
 
 
-class AuthError(Exception):
-    """Custom exception for authentication/indexer errors in generators"""
-    pass
-
-
-# Pydantic models
-class MultipleIndexerSearchRequest(BaseModel):
-    indexer_ids: list[str] = Field(..., min_length=1, description="List of configured indexer IDs to search")
-
-
-app = FastAPI(
-    title="Jackett Python API",
-    version="2.1.0",
-    description="FastAPI streaming wrapper for Jackett API",
-)
-origins = ["*"]
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=origins,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+@asynccontextmanager
+async def managed_indexer_tasks(
+    indexer_ids: Iterable[str],
+    query: str,
+    jackett_cookie: str,
+    max_queue_size: int = DEFAULT_QUEUE_MAXSIZE,
+) -> AsyncIterator[asyncio.Queue[dict[str, Any]]]:
+    """
+    Shared async context manager owning indexer search tasks.
+    Cancels and awaits all unfinished tasks in a finally block on normal exit, timeout,
+    GeneratorExit, or asyncio.CancelledError so zero tasks leak.
+    """
+    result_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=max_queue_size)
+    tasks: list[asyncio.Task[None]] = [
+        asyncio.create_task(
+            stream_jackett_results_for_indexer(indexer_id, query, result_queue, jackett_cookie)
+        )
+        for indexer_id in indexer_ids
+    ]
+    try:
+        yield result_queue
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def process_results_queue(
-    result_queue: asyncio.Queue,
-    valid_indexers: set,
-    deduplicator=None,
+    result_queue: asyncio.Queue[dict[str, Any]],
+    valid_indexers: set[str],
+    deduplicator: ResultDeduplicator | None = None,
     is_single: bool = False,
-):
-    """Common queue polling loop for generators."""
-    completed_indexers = set()
-    failed_indexers = set()
+    deadline_seconds: float | None = None,
+) -> AsyncIterator[str | dict[str, Any]]:
+    """
+    Common queue polling loop for SSE generators with bounded total search deadline
+    and per-item error isolation for malformed upstream results.
+    """
+    completed_indexers: set[str] = set()
+    failed_indexers: set[str] = set()
     total_indexers = len(valid_indexers)
     results_streamed = 0
 
-    # Process results as they arrive in the queue
+    total_timeout = deadline_seconds if deadline_seconds is not None else get_settings().SEARCH_DEADLINE_SECONDS
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.0, total_timeout)
+
     while len(completed_indexers) + len(failed_indexers) < total_indexers:
         try:
-            # Wait for next result with timeout to avoid hanging
-            item = await asyncio.wait_for(result_queue.get(), timeout=120.0)
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise TimeoutError
 
-            if item["type"] == "result":
-                # Check for duplicates before streaming
-                if deduplicator is None or not deduplicator.is_duplicate(item["data"]):
-                    result_data = trimmed_result(item["data"])
-                    result_data["IndexerId"] = item["indexer_id"]
-                    yield f"data: {orjson.dumps(result_data).decode()}\n\n"
-                    results_streamed += 1
+            item = await asyncio.wait_for(result_queue.get(), timeout=remaining)
 
-            elif item["type"] == "indexer_complete":
-                completed_indexers.add(item["indexer_id"])
-                yield f"event: indexer_complete\ndata: {item['indexer_id']}\n\n"
+            item_type = item.get("type")
+            indexer_id = str(item.get("indexer_id", ""))
 
-            elif item["type"] == "indexer_error":
-                failed_indexers.add(item["indexer_id"])
-                yield f"event: indexer_error\ndata: {item['indexer_id']}: {item['data']['error']}\n\n"
+            if item_type == "result":
+                try:
+                    raw_data = item.get("data")
+                    if not isinstance(raw_data, dict):
+                        raise TypeError(f"Expected dict result item, got {type(raw_data).__name__}")
+
+                    if deduplicator is None or not deduplicator.is_duplicate(raw_data):
+                        result_data = trimmed_result(raw_data)
+                        result_data["IndexerId"] = indexer_id
+                        yield format_sse_event(orjson.dumps(result_data).decode())
+                        results_streamed += 1
+                except Exception as item_err:  # noqa: BLE001
+                    logger.warning(
+                        f"Skipping malformed result from indexer {indexer_id!r} ({type(item_err).__name__})"
+                    )
+                    continue
+
+            elif item_type == "indexer_complete":
+                completed_indexers.add(indexer_id)
+                yield format_sse_event(_format_single_line_text(indexer_id), event="indexer_complete")
+
+            elif item_type == "indexer_error":
+                failed_indexers.add(indexer_id)
+                err_payload = item.get("data")
+                raw_error = (
+                    str(err_payload.get("error", "Unknown error"))
+                    if isinstance(err_payload, dict)
+                    else "Unknown error"
+                )
+                safe_error = _format_single_line_text(raw_error) or "Upstream indexer error"
+                yield format_sse_event(f"{indexer_id}: {safe_error}", event="indexer_error")
 
         except TimeoutError:
-            # If we timeout, consider remaining indexers as failed
             remaining_indexers = list(valid_indexers.difference(completed_indexers, failed_indexers))
             for indexer_id in remaining_indexers:
                 failed_indexers.add(indexer_id)
-                yield f"event: indexer_error\ndata: {indexer_id}: Timeout\n\n"
+                yield format_sse_event(f"{indexer_id}: Timeout", event="indexer_error")
             if is_single:
                 logger.warning(
-                    f"Single indexer search timeout: {list(remaining_indexers)[0] if remaining_indexers else 'unknown'}"
+                    f"Single indexer search timeout: {remaining_indexers[0] if remaining_indexers else 'unknown'!r}"
                 )
             else:
                 logger.warning(f"Search timeout: {len(remaining_indexers)} indexers timed out")
             break
         except Exception as e:  # noqa: BLE001
             if is_single:
-                idx = list(valid_indexers)[0] if valid_indexers else 'unknown'
-                logger.error(f"Error processing results from {idx}: {e!s}")
-                yield f"event: indexer_error\ndata: {idx}: Processing error\n\n"
+                idx = next(iter(valid_indexers), "unknown")
+                logger.error(f"Error processing results from {idx!r} ({type(e).__name__})")
+                yield format_sse_event(f"{idx}: Processing error", event="indexer_error")
             else:
-                logger.error(f"Unexpected error during search: {e!s}")
-                yield "event: error\ndata: " + SEARCH_ERROR + "\n\n"
+                logger.error(f"Unexpected error during search ({type(e).__name__})")
+                yield format_sse_event(SEARCH_ERROR, event="error")
             break
 
     yield {
@@ -161,64 +391,48 @@ async def process_results_queue(
     }
 
 
-async def event_generator(query: str):
-    """Stream individual results from all indexers in parallel as they arrive"""
+async def event_generator(query: str) -> AsyncIterator[str]:
+    """Stream individual results from all indexers in parallel as they arrive."""
     try:
         try:
             jackett_cookie, configured_indexers = await ensure_jackett_auth_and_indexers()
         except AuthError as e:
-            yield f"event: error\ndata: {e}\n\n"
+            yield format_sse_event(_format_single_line_text(str(e)), event="error")
             return
 
-        # Initialize result deduplicator
         deduplicator = ResultDeduplicator()
+        stats: dict[str, Any] = {}
 
-        # Create a queue to collect results from all indexers
-        result_queue = asyncio.Queue()
+        async with managed_indexer_tasks(configured_indexers, query, jackett_cookie) as result_queue:
+            async for event in process_results_queue(result_queue, configured_indexers, deduplicator):
+                if isinstance(event, dict):
+                    stats = event
+                    break
+                yield event
 
-        # Launch all indexers in parallel, each streaming to the queue
-        tasks = []
-        for indexer_id in configured_indexers:
-            task = asyncio.create_task(
-                stream_jackett_results_for_indexer(indexer_id, query, result_queue, jackett_cookie)
-            )
-            tasks.append(task)
-
-        stats = {}
-        async for event in process_results_queue(result_queue, configured_indexers, deduplicator):
-            if isinstance(event, dict):
-                stats = event
-                break
-            yield event
-
-        # Cancel any remaining tasks
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-
-        # Final status with results count
-        yield (
-            f"event: search_complete\ndata: "
-            f"{orjson.dumps({'completed': list(stats.get('completed', [])), 'failed': list(stats.get('failed', [])), 'results_count': stats.get('results_streamed', 0)}).decode()}\n\n"
+        payload = SearchCompletePayload(
+            completed=sorted(stats.get("completed", set())),
+            failed=sorted(stats.get("failed", set())),
+            results_count=int(stats.get("results_streamed", 0)),
         )
+        yield _format_search_complete(payload)
 
     except Exception as e:  # noqa: BLE001
-        logger.error(f"Critical error in event generator: {e!s}")
-        yield "event: error\ndata: " + CRITICAL_ERROR + "\n\n"
+        logger.error(f"Critical error in event generator ({type(e).__name__})")
+        yield format_sse_event(CRITICAL_ERROR, event="error")
 
 
-async def multiple_indexers_event_generator(indexer_ids: list[str], query: str):
-    """Stream individual results from specified indexers in parallel as they arrive"""
+async def multiple_indexers_event_generator(indexer_ids: list[str], query: str) -> AsyncIterator[str]:
+    """Stream individual results from specified indexers in parallel as they arrive."""
     try:
         try:
             jackett_cookie, configured_indexers = await ensure_jackett_auth_and_indexers()
         except AuthError as e:
-            yield f"event: error\ndata: {e}\n\n"
+            yield format_sse_event(_format_single_line_text(str(e)), event="error")
             return
 
-        # Validate that all requested indexers exist
-        invalid_indexers = []
-        valid_indexers = []
+        invalid_indexers: list[str] = []
+        valid_indexers: list[str] = []
 
         for indexer_id in indexer_ids:
             if indexer_id in configured_indexers:
@@ -226,239 +440,234 @@ async def multiple_indexers_event_generator(indexer_ids: list[str], query: str):
             else:
                 invalid_indexers.append(indexer_id)
 
-        # Report invalid indexers as errors
         if invalid_indexers:
             for invalid_id in invalid_indexers:
-                yield f"event: indexer_error\ndata: {invalid_id}: Indexer not found or not configured\n\n"
-            logger.warning(f"Invalid indexers requested: {invalid_indexers}")
-
-        # If no valid indexers, stop here
-        if not valid_indexers:
-            yield (
-                f"event: search_complete\ndata: "
-                f"{orjson.dumps({'completed': [], 'failed': invalid_indexers, 'message': 'No valid indexers provided'}).decode()}\n\n"
+                yield format_sse_event(
+                    f"{_format_single_line_text(invalid_id)}: Indexer not found or not configured",
+                    event="indexer_error",
+                )
+            preview = invalid_indexers[:10]
+            logger.warning(
+                f"Invalid indexers requested (count={len(invalid_indexers)}, sample={preview!r})"
             )
+
+        if not valid_indexers:
+            payload = SearchCompletePayload(
+                completed=[],
+                failed=invalid_indexers,
+                results_count=0,
+                message="No valid indexers provided",
+            )
+            yield _format_search_complete(payload)
             return
 
-        # Create a queue to collect results from valid indexers
-        result_queue = asyncio.Queue()
+        deduplicator = ResultDeduplicator()
+        stats: dict[str, Any] = {}
 
-        # Launch valid indexers in parallel, each streaming to the queue
-        tasks = []
-        for indexer_id in valid_indexers:
-            task = asyncio.create_task(
-                stream_jackett_results_for_indexer(indexer_id, query, result_queue, jackett_cookie)
-            )
-            tasks.append(task)
+        async with managed_indexer_tasks(valid_indexers, query, jackett_cookie) as result_queue:
+            async for event in process_results_queue(result_queue, set(valid_indexers), deduplicator):
+                if isinstance(event, dict):
+                    stats = event
+                    break
+                yield event
 
-        stats = {}
-        async for event in process_results_queue(result_queue, set(valid_indexers)):
-            if isinstance(event, dict):
-                stats = event
-                break
-            yield event
-
-        failed_indexers = stats.get('failed', set()).union(set(invalid_indexers))
-
-        # Cancel any remaining tasks
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-
-        # Final status
-        yield (
-            f"event: search_complete\ndata: "
-            f"{orjson.dumps({'completed': list(stats.get('completed', [])), 'failed': list(failed_indexers)}).decode()}\n\n"
+        failed_indexers = set(stats.get("failed", set())).union(set(invalid_indexers))
+        payload = SearchCompletePayload(
+            completed=sorted(stats.get("completed", set())),
+            failed=sorted(failed_indexers),
+            results_count=int(stats.get("results_streamed", 0)),
         )
+        yield _format_search_complete(payload)
 
     except Exception as e:  # noqa: BLE001
-        logger.error(f"Critical error in multiple indexers generator: {e!s}")
-        yield "event: error\ndata: " + CRITICAL_ERROR + "\n\n"
+        logger.error(f"Critical error in multiple indexers generator ({type(e).__name__})")
+        yield format_sse_event(CRITICAL_ERROR, event="error")
 
 
-@app.get("/search")
-async def search(query: str):
-    if not query or not query.strip():
-        raise HTTPException(status_code=400, detail=QUERY_REQUIRED_ERROR)
-
-    try:
-        return StreamingResponse(event_generator(query.strip()), media_type=STREAM_MEDIA_TYPE)
-    except Exception as e:  # noqa: BLE001
-        logger.error(f"Error in search endpoint: {e!s}")
-        raise HTTPException(status_code=500, detail="Internal server error occurred during search") from e
-
-
-@app.get("/indexers")
-async def get_indexers(refresh: bool = False):
-    """
-    Get configured indexers with detailed information including id, site_link, and categories.
-    Returns: {
-        "indexers": [
-            {
-                "id": "indexer_id",
-                "site_link": "https://example.com",
-                "categories": ["Movies", "TV"]
-            },
-            ...
-        ],
-        "total": 5
-    }
-    """
-    try:
-        # Try to get detailed indexers from cache first unless refresh is requested
-        if not refresh:
-            detailed_indexers = get_detailed_configured_indexers_from_cache()
-            if detailed_indexers:
-                return JSONResponse(content={
-                    "indexers": detailed_indexers,
-                    "total": len(detailed_indexers),
-                })
-
-        # If not in cache, fetch from Jackett API
-        jackett_cookie = await get_jackett_cookie_cached()
-        if not jackett_cookie:
-            raise HTTPException(status_code=500, detail="Failed to retrieve Jackett cookie")
-
-        # Get detailed indexer information
-        detailed_indexers = await get_detailed_configured_indexers(jackett_cookie)
-
-        # Cache the detailed information
-        set_detailed_configured_indexers_in_cache(detailed_indexers)
-
-        # Also cache the simple list for backward compatibility with search functions
-        simple_indexers = [indexer["id"] for indexer in detailed_indexers if "id" in indexer]
-        set_configured_indexers_in_cache(simple_indexers)
-
-        return JSONResponse(content={
-            "indexers": detailed_indexers,
-            "total": len(detailed_indexers),
-        })
-
-    except HTTPException:
-        raise
-    except Exception as e:  # noqa: BLE001
-        logger.error(f"Error in indexers endpoint: {e!s}")
-        raise HTTPException(status_code=500, detail="Internal server error occurred while fetching indexers") from e
-
-
-async def single_indexer_event_generator(indexer_id: str, query: str):
-    """Stream results from a single indexer"""
+async def single_indexer_event_generator(indexer_id: str, query: str) -> AsyncIterator[str]:
+    """Stream results from a single indexer."""
     try:
         try:
             jackett_cookie, configured_indexers = await ensure_jackett_auth_and_indexers()
         except AuthError as e:
-            yield f"event: error\ndata: {e}\n\n"
+            yield format_sse_event(_format_single_line_text(str(e)), event="error")
             return
 
         if indexer_id not in configured_indexers:
-            logger.error(f"Indexer not found: {indexer_id}")
-            yield f"event: error\ndata: Indexer '{indexer_id}' not found or not configured\n\n"
+            logger.error(f"Indexer not found: {indexer_id!r}")
+            yield format_sse_event(
+                f"Indexer '{_format_single_line_text(indexer_id)}' not found or not configured",
+                event="error",
+            )
             return
 
-        # Create a queue for this single indexer
-        result_queue = asyncio.Queue()
+        stats: dict[str, Any] = {}
 
-        # Launch the single indexer task
-        task = asyncio.create_task(
-            stream_jackett_results_for_indexer(indexer_id, query, result_queue, jackett_cookie)
+        async with managed_indexer_tasks([indexer_id], query, jackett_cookie) as result_queue:
+            async for event in process_results_queue(result_queue, {indexer_id}, is_single=True):
+                if isinstance(event, dict):
+                    stats = event
+                    break
+                yield event
+
+        payload = SearchCompletePayload(
+            completed=sorted(stats.get("completed", set())),
+            failed=sorted(stats.get("failed", set())),
+            results_count=int(stats.get("results_streamed", 0)),
         )
-
-        stats = {}
-        async for event in process_results_queue(result_queue, {indexer_id}, is_single=True):
-            if isinstance(event, dict):
-                stats = event
-                break
-            yield event
-
-        # Cancel the task if it's still running
-        if not task.done():
-            task.cancel()
-
-        # Final status
-        status = "completed" if indexer_id in stats.get('completed', set()) else "failed"
-        yield (
-            f"event: search_complete\ndata: "
-            f"{orjson.dumps({'indexer': indexer_id, 'status': status, 'results_count': stats.get('results_streamed', 0)}).decode()}\n\n"
-        )
+        yield _format_search_complete(payload)
 
     except Exception as e:  # noqa: BLE001
-        logger.error(f"Critical error in single indexer generator: {e!s}")
-        yield "event: error\ndata: " + CRITICAL_ERROR + "\n\n"
+        logger.error(f"Critical error in single indexer generator ({type(e).__name__})")
+        yield format_sse_event(CRITICAL_ERROR, event="error")
 
 
-@app.get("/search/{indexer_id}")
-async def search_single_indexer(indexer_id: str, query: str):
-    """Search a specific indexer"""
-    if not indexer_id or not indexer_id.strip():
-        raise HTTPException(status_code=400, detail="Indexer ID is required and cannot be empty")
-
-    if not query or not query.strip():
-        raise HTTPException(status_code=400, detail="Query parameter is required and cannot be empty")
-
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Manage shared resources (pooled httpx.AsyncClient) across FastAPI app lifecycle."""
+    init_http_client()
     try:
-        return StreamingResponse(
-            single_indexer_event_generator(indexer_id.strip(), query.strip()),
-            media_type=STREAM_MEDIA_TYPE,
-        )
-    except Exception as e:  # noqa: BLE001
-        logger.error(f"Error in single indexer search endpoint: {e!s}")
-        raise HTTPException(status_code=500, detail="Internal server error occurred during single indexer search") from e
+        yield
+    finally:
+        await close_http_client()
 
 
-@app.post("/search/multiple")
-async def search_multiple_indexers(query: str, request: MultipleIndexerSearchRequest):
-    """Search multiple specific indexers"""
-    # Validate input
-    if not request.indexer_ids or len(request.indexer_ids) == 0:
-        raise HTTPException(status_code=400, detail="At least one indexer ID is required")
+def create_app() -> FastAPI:
+    """Create and configure the FastAPI application."""
+    current_settings = get_settings()
+    cors_config = build_cors_config(
+        current_settings.CORS_ALLOWED_ORIGINS,
+        allow_credentials=current_settings.CORS_ALLOW_CREDENTIALS,
+    )
 
-    if not query or not query.strip():
-        raise HTTPException(status_code=400, detail="Query parameter is required and cannot be empty")
+    fastapi_app = FastAPI(
+        title="Jackett Python API",
+        version="2.1.0",
+        description="FastAPI streaming wrapper for Jackett API",
+        lifespan=lifespan,
+    )
+    fastapi_app.add_middleware(CORSMiddleware, **cors_config)
 
-    # Remove duplicates and empty/whitespace-only IDs
-    unique_indexer_ids = list({idx.strip() for idx in request.indexer_ids if idx and idx.strip()})
+    @fastapi_app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
 
-    if not unique_indexer_ids:
-        raise HTTPException(status_code=400, detail="At least one valid indexer ID is required")
+    @fastapi_app.get("/search", dependencies=[Depends(require_api_auth)])
+    async def search(query: str) -> StreamingResponse:
+        validated_query = _validate_query(query)
+        try:
+            return StreamingResponse(event_generator(validated_query), media_type=STREAM_MEDIA_TYPE)
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"Error in search endpoint ({type(e).__name__})")
+            raise HTTPException(status_code=500, detail="Internal server error occurred during search") from e
 
-    try:
-        return StreamingResponse(
-            multiple_indexers_event_generator(unique_indexer_ids, query.strip()),
-            media_type=STREAM_MEDIA_TYPE,
-        )
-    except Exception as e:  # noqa: BLE001
-        logger.error(f"Error in multiple indexer search endpoint: {e!s}")
-        raise HTTPException(
-            status_code=500,
-            detail="Internal server error occurred during multiple indexer search"
-        ) from e
+    @fastapi_app.get("/indexers", dependencies=[Depends(require_api_auth)])
+    async def get_indexers(refresh: bool = False) -> JSONResponse:
+        """
+        Get configured indexers with detailed information including id, site_link, and categories.
+        """
+        try:
+            detailed_indexers = await load_detailed_indexers(refresh=refresh)
+            return JSONResponse(
+                content={
+                    "indexers": detailed_indexers,
+                    "total": len(detailed_indexers),
+                }
+            )
+        except HTTPException:
+            raise
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"Error in indexers endpoint ({type(e).__name__})")
+            raise HTTPException(status_code=500, detail="Internal server error occurred while fetching indexers") from e
 
+    @fastapi_app.get("/search/{indexer_id}", dependencies=[Depends(require_api_auth)])
+    async def search_single_indexer(indexer_id: str, query: str) -> StreamingResponse:
+        """Search a specific indexer."""
+        validated_indexer_id = _validate_indexer_id(indexer_id)
+        validated_query = _validate_query(query)
 
-@app.get("/")
-async def root():
-    return {
-        "message": "Jackett Python API - Enhanced",
-        "version": "2.1.0",
-        "endpoints": {
-            "/search": "Search all configured indexers",
-            "/search/{indexer_id}": "Search a specific indexer",
-            "/search/multiple": "Search multiple specific indexers (POST with JSON body)",
-            "/indexers": "Get detailed list of configured indexers with site links and supported categories",
-        },
-        "enhancements": {
-            "multiple_indexer_search": "New POST endpoint at /search/multiple accepts array of indexer IDs",
-            "indexers_endpoint": "Returns [{'id': 'indexer_id', 'site_link': 'https://...', 'categories': ['Movies', ...]}] instead of just IDs",
-            "backward_compatibility": "All existing search functions remain unchanged",
-            "caching": "Enhanced caching with detailed indexer information",
-        },
-        "usage_examples": {
-            "multiple_search": {
-                "method": "POST",
-                "url": "/search/multiple?query=your+search+query",
-                "body": {
-                    "indexer_ids": ["indexer1", "indexer2", "indexer3"],
-                },
-                "description": "Search only the specified indexers with query in URL parameter",
+        try:
+            return StreamingResponse(
+                single_indexer_event_generator(validated_indexer_id, validated_query),
+                media_type=STREAM_MEDIA_TYPE,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"Error in single indexer search endpoint ({type(e).__name__})")
+            raise HTTPException(
+                status_code=500,
+                detail="Internal server error occurred during single indexer search",
+            ) from e
+
+    @fastapi_app.post("/search/multiple", dependencies=[Depends(require_api_auth)])
+    async def search_multiple_indexers(query: str, request: MultipleIndexerSearchRequest) -> StreamingResponse:
+        """Search multiple specific indexers."""
+        if not request.indexer_ids:
+            raise HTTPException(status_code=400, detail="At least one indexer ID is required")
+
+        max_ids = get_settings().MAX_INDEXER_IDS
+        if len(request.indexer_ids) > max_ids:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Too many indexer IDs requested (maximum {max_ids})",
+            )
+
+        validated_query = _validate_query(query)
+
+        stripped_ids = [idx.strip() for idx in request.indexer_ids if idx and idx.strip()]
+        if not stripped_ids:
+            raise HTTPException(status_code=400, detail="At least one valid indexer ID is required")
+
+        unique_indexer_ids: list[str] = []
+        seen: set[str] = set()
+        for raw_id in stripped_ids:
+            validated_id = _validate_indexer_id(raw_id)
+            if validated_id not in seen:
+                seen.add(validated_id)
+                unique_indexer_ids.append(validated_id)
+
+        try:
+            return StreamingResponse(
+                multiple_indexers_event_generator(unique_indexer_ids, validated_query),
+                media_type=STREAM_MEDIA_TYPE,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"Error in multiple indexer search endpoint ({type(e).__name__})")
+            raise HTTPException(
+                status_code=500,
+                detail="Internal server error occurred during multiple indexer search",
+            ) from e
+
+    @fastapi_app.get("/")
+    async def root() -> dict[str, Any]:
+        return {
+            "message": "Jackett Python API - Enhanced",
+            "version": "2.1.0",
+            "endpoints": {
+                "/health": "Unauthenticated liveness healthcheck",
+                "/search": "Search all configured indexers",
+                "/search/{indexer_id}": "Search a specific indexer",
+                "/search/multiple": "Search multiple specific indexers (POST with JSON body)",
+                "/indexers": "Get detailed list of configured indexers with site links and supported categories",
             },
-        },
-    }
+            "enhancements": {
+                "multiple_indexer_search": "POST endpoint at /search/multiple accepts array of indexer IDs",
+                "indexers_endpoint": "Returns [{'id': 'indexer_id', 'site_link': 'https://...', 'categories': ['Movies', ...]}] instead of just IDs",
+                "backward_compatibility": "All existing search functions remain unchanged",
+                "caching": "Enhanced caching with detailed indexer information",
+            },
+            "usage_examples": {
+                "multiple_search": {
+                    "method": "POST",
+                    "url": "/search/multiple?query=your+search+query",
+                    "body": {
+                        "indexer_ids": ["indexer1", "indexer2", "indexer3"],
+                    },
+                    "description": "Search only the specified indexers with query in URL parameter",
+                },
+            },
+        }
+
+    return fastapi_app
+
+
+app = create_app()

@@ -4,21 +4,25 @@ from typing import Any
 def create_magnet_link(result: dict[str, Any]) -> str | None:
     """
     Creates a magnet link from a result dictionary.
+    Safely handles empty, whitespace-only, or non-string fields.
     """
     torrenturl = result.get("Link")
     infohash = result.get("InfoHash")
     magneturi = result.get("MagnetUri")
-    if magneturi is not None:
-        return magneturi
-    elif torrenturl is not None and infohash is not None:
-        return f"magnet:?xt=urn:btih:{infohash.lower()}"
-    else:
-        return torrenturl
+
+    if isinstance(magneturi, str) and magneturi.strip():
+        return magneturi.strip()
+
+    if torrenturl is not None and isinstance(infohash, str) and infohash.strip():
+        return f"magnet:?xt=urn:btih:{infohash.strip().lower()}"
+
+    return torrenturl if isinstance(torrenturl, str) else None
 
 
 def trimmed_result(result: dict[str, Any]) -> dict[str, Any]:
     """
     Trims and formats a result dictionary for API response.
+    Emits PascalCase keys aligned with jackett-search-ui (including Year).
     """
     return {
         "Title": result.get("Title"),
@@ -28,14 +32,14 @@ def trimmed_result(result: dict[str, Any]) -> dict[str, Any]:
         "Leechers": result.get("Leechers"),
         "InfoHash": result.get("InfoHash"),
         "IndexerId": result.get("Tracker"),
-        "year": result.get("Year"),
+        "Year": result.get("Year"),
         "Details": result.get("Details"),
     }
 
 
 class ResultDeduplicator:
     """
-    Helper class to deduplicate search results based on InfoHash.
+    Helper class to deduplicate search results based on InfoHash (case-insensitive).
     """
 
     def __init__(self) -> None:
@@ -47,10 +51,12 @@ class ResultDeduplicator:
         Returns True if duplicate, False if unique.
         """
         infohash = result.get("InfoHash")
-        if infohash and isinstance(infohash, str):
-            if infohash in self.seen_infohashes:
-                return True
-            self.seen_infohashes.add(infohash)
+        if isinstance(infohash, str):
+            normalized = infohash.strip().lower()
+            if normalized:
+                if normalized in self.seen_infohashes:
+                    return True
+                self.seen_infohashes.add(normalized)
         return False
 
     def reset(self) -> None:

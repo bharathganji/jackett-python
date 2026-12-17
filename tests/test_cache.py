@@ -1,4 +1,10 @@
+import os
+import stat
+import time
+from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+from diskcache import Cache
 
 from app.services import cache as cache_module
 from app.services.cache import DetailedIndexer
@@ -17,7 +23,6 @@ def test_set_detailed_configured_indexers_validates_categories():
             "categories": ["Movies"],
         }
     ]
-    mock_cache.get.return_value = payload
 
     with patch.object(cache_module, "cache", mock_cache):
         assert cache_module.set_detailed_configured_indexers_in_cache(payload) is True
@@ -26,6 +31,8 @@ def test_set_detailed_configured_indexers_validates_categories():
             payload,
             expire=cache_module.CACHE_DURATION,
         )
+        # No redundant cache.get verification read
+        mock_cache.get.assert_not_called()
 
 
 def test_set_detailed_configured_indexers_rejects_missing_or_invalid_categories():
@@ -37,3 +44,89 @@ def test_set_detailed_configured_indexers_rejects_missing_or_invalid_categories(
         assert cache_module.set_detailed_configured_indexers_in_cache(invalid_missing) is False  # type: ignore[arg-type]
         assert cache_module.set_detailed_configured_indexers_in_cache(invalid_items) is False  # type: ignore[arg-type]
         mock_cache.set.assert_not_called()
+
+
+def test_in_memory_indexer_cache_hit_avoids_diskcache_get_and_falls_back_on_expiry():
+    mock_cache = MagicMock()
+    payload: list[DetailedIndexer] = [
+        {"id": "1337x", "site_link": "https://1337x.to/", "categories": ["Movies"]}
+    ]
+    mock_cache.get.return_value = payload
+
+    with patch.object(cache_module, "cache", mock_cache):
+        assert cache_module.set_detailed_configured_indexers_in_cache(payload) is True
+        # Warm hit served from memory without touching diskcache.get
+        assert cache_module.get_detailed_configured_indexers_from_cache() == payload
+        mock_cache.get.assert_not_called()
+
+        # Simulate expiry of in-memory entry -> falls back to diskcache.get
+        cache_module._indexer_memory_cache[cache_module.CACHE_KEY_DETAILED] = (payload, time.monotonic() - 1)
+        assert cache_module.get_detailed_configured_indexers_from_cache() == payload
+        mock_cache.get.assert_called_once_with(cache_module.CACHE_KEY_DETAILED)
+
+
+def test_empty_diskcache_instance_is_not_treated_as_falsy(tmp_path: Path):
+    real_cache = Cache(str(tmp_path / "empty_diskcache"))
+    try:
+        assert len(real_cache) == 0
+        payload: list[DetailedIndexer] = [
+            {"id": "yts", "site_link": "https://yts.mx/", "categories": ["Movies"]}
+        ]
+        with patch.object(cache_module, "cache", real_cache):
+            assert cache_module.set_detailed_configured_indexers_in_cache(payload) is True
+            assert cache_module.set_configured_indexers_in_cache(["yts"]) is True
+            cache_module._indexer_memory_cache.clear()
+            assert cache_module.get_detailed_configured_indexers_from_cache() == payload
+            assert cache_module.get_configured_indexers_from_cache() == ["yts"]
+    finally:
+        real_cache.close()
+
+
+def test_cookie_stays_in_memory_only_and_cache_permissions_are_restricted(tmp_path: Path):
+    cache_dir = Path(cache_module.CACHE_DIR)
+    # Lazy init: directory does not exist yet
+    assert not cache_dir.exists()
+
+    canary_cookie = "CANARY_JACKETT_SESSION_COOKIE_SECRET"
+    assert cache_module.set_jackett_cookie_in_cache(canary_cookie) is True
+    assert cache_module.get_jackett_cookie_from_cache() == canary_cookie
+    # Setting cookie alone does not even touch diskcache
+    assert not cache_dir.exists()
+
+    # Trigger diskcache initialization via indexer write
+    payload: list[DetailedIndexer] = [
+        {"id": "idx1", "site_link": "https://idx1.example", "categories": ["Movies"]}
+    ]
+    assert cache_module.set_detailed_configured_indexers_in_cache(payload) is True
+    assert cache_dir.exists()
+
+    dir_mode = stat.S_IMODE(os.stat(cache_dir).st_mode)
+    assert (dir_mode & 0o077) == 0, f"cache_dir too permissive: {oct(dir_mode)}"
+
+    for fname in os.listdir(cache_dir):
+        fpath = cache_dir / fname
+        if fpath.is_file():
+            file_mode = stat.S_IMODE(os.stat(fpath).st_mode)
+            assert (file_mode & 0o077) == 0, f"{fname} too permissive: {oct(file_mode)}"
+            assert canary_cookie.encode() not in fpath.read_bytes()
+
+
+def test_cookie_expires_in_memory_after_ttl():
+    assert cache_module.set_jackett_cookie_in_cache("expiring_cookie") is True
+    assert cache_module.get_jackett_cookie_from_cache() == "expiring_cookie"
+
+    # Simulate expiry
+    cache_module._memory_cache[cache_module.CACHE_KEY_COOKIE] = ("expiring_cookie", time.monotonic() - 1)
+    assert cache_module.get_jackett_cookie_from_cache() is None
+
+
+def test_legacy_diskcache_cookie_is_purged_on_startup(tmp_path: Path):
+    cache_dir = Path(cache_module.CACHE_DIR)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    legacy = Cache(str(cache_dir))
+    legacy.set(cache_module.CACHE_KEY_COOKIE, "LEGACY_PLAINTEXT_COOKIE", expire=3600)
+    legacy.close()
+
+    disk_cache = cache_module._get_disk_cache()
+    assert disk_cache is not None
+    assert disk_cache.get(cache_module.CACHE_KEY_COOKIE) is None

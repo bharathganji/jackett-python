@@ -1,25 +1,40 @@
-# Use the official Python image from the Docker Hub
+# Use the official Python image from Docker Hub
 FROM python:3.12-slim
+
+# Copy uv binary for reproducible dependency installation
+COPY --from=ghcr.io/astral-sh/uv:0.6 /uv /usr/local/bin/uv
 
 # Set the working directory in the container
 WORKDIR /app
 
-# Copy the requirements file into the container
-COPY requirements.txt .
+# Runtime configuration is supplied via environment variables at container run time:
+#   JACKETT_API_URL        - Base URL of the upstream Jackett instance
+#   API_KEY                - Upstream Jackett API key
+#   APP_AUTH_TOKEN         - Required bearer token for authenticating API clients
+#   CORS_ALLOWED_ORIGINS   - Comma-separated allowed browser origins (default: none)
+#   CORS_ALLOW_CREDENTIALS - Set to true only with explicit origins (default: false)
+#   PORT                   - Listening port (default: 9889)
 
-# Install the dependencies
-RUN pip install --no-cache-dir -r requirements.txt
+# Install locked production dependencies only
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project
 
-# Copy the rest of the application code into the container
-COPY . .
+# Ensure the virtual environment is on PATH
+ENV PATH="/app/.venv/bin:${PATH}"
 
-# Set environment variables
-ENV JACKETT_API_URL=${JACKETT_API_URL}
-ENV API_KEY=${API_KEY}
-ENV PORT=${PORT}
+# Copy application code
+COPY app ./app
 
-# Expose the port the app runs on
-EXPOSE ${PORT}
+# Create a non-root user and restrict cache directory permissions
+RUN useradd --create-home --shell /bin/sh appuser \
+    && mkdir -p /app/cache_dir \
+    && chmod 700 /app/cache_dir \
+    && chown -R appuser:appuser /app
 
-# Command to run the application
-CMD ["sh", "-c", "uvicorn app:app --host 0.0.0.0 --port ${PORT:-9889} --reload"]
+USER appuser
+
+# Expose the default port
+EXPOSE 9889
+
+# Run uvicorn in production mode without --reload
+CMD ["sh", "-c", "uvicorn app:app --host 0.0.0.0 --port ${PORT:-9889}"]

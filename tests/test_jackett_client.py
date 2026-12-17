@@ -1,4 +1,7 @@
+import asyncio
 import json
+import logging
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -11,18 +14,23 @@ from app.services.cache import (
     set_jackett_cookie_in_cache,
 )
 from app.services.jackett_client import (
+    JackettAuthError,
     _fetch_results_from_jackett,
     _parse_indexer_categories,
+    circuit_breaker,
+    close_http_client,
     fetch_indexers_data,
     get_detailed_configured_indexers,
     get_jackett_cookie,
     get_jackett_cookie_cached,
+    init_http_client,
+    stream_jackett_results_for_indexer,
 )
 
 
 @pytest.mark.asyncio
 async def test_http_client_verify_true():
-    with patch('app.services.jackett_client.httpx.AsyncClient') as mock_client:
+    with patch("app.services.jackett_client.httpx.AsyncClient") as mock_client:
         mock_instance = MagicMock()
         mock_response = MagicMock(status_code=200, is_redirect=False)
         mock_instance.cookies.get.return_value = "dummy_cookie"
@@ -40,7 +48,7 @@ async def test_http_client_verify_true():
 
 @pytest.mark.asyncio
 async def test_async_http_client_verify_true():
-    with patch('app.services.jackett_client.httpx.AsyncClient') as mock_client:
+    with patch("app.services.jackett_client.httpx.AsyncClient") as mock_client:
         mock_instance = MagicMock()
         mock_response = MagicMock(status_code=200, is_redirect=False, is_error=False, history=[])
         mock_response.url = httpx.URL("https://search.pikpak-plus.com/api/v2.0/indexers")
@@ -62,10 +70,9 @@ async def test_async_http_client_verify_true():
 async def test_fetch_indexers_data_expired_cookie_reauth_and_retry():
     """
     Test that when an expired/invalid cookie causes Jackett to redirect to /UI/Dashboard (HTML),
-    fetch_indexers_data detects auth failure, invalidates cookie cache, gets a new cookie,
+    fetch_indexers_data detects auth failure, refreshes the cookie with failed_cookie,
     and retries successfully.
     """
-    # 1. Stale response: followed redirect to /UI/Dashboard with HTML
     history_resp = MagicMock(status_code=302)
     history_resp.url = httpx.URL("https://search.pikpak-plus.com/UI/Login?ReturnUrl=%2Fapi%2Fv2.0%2Findexers")
     history_resp.headers = {"location": "https://search.pikpak-plus.com/UI/Login"}
@@ -77,7 +84,6 @@ async def test_fetch_indexers_data_expired_cookie_reauth_and_retry():
     stale_response.text = "<!DOCTYPE html><html>Dashboard</html>"
     stale_response.json.side_effect = json.JSONDecodeError("Expecting value", "<!DOCTYPE html>", 0)
 
-    # 2. Fresh response on retry: 200 OK JSON
     fresh_response = MagicMock(status_code=200, is_redirect=False, is_error=False)
     fresh_response.url = httpx.URL("https://search.pikpak-plus.com/api/v2.0/indexers")
     fresh_response.headers = {"content-type": "application/json"}
@@ -96,8 +102,10 @@ async def test_fetch_indexers_data_expired_cookie_reauth_and_retry():
     mock_instance = MagicMock()
     mock_instance.get = mock_get
 
-    with patch('app.services.jackett_client.httpx.AsyncClient') as mock_client, \
-         patch('app.services.jackett_client.get_jackett_cookie_cached', new_callable=AsyncMock) as mock_get_cookie:
+    with (
+        patch("app.services.jackett_client.httpx.AsyncClient") as mock_client,
+        patch("app.services.jackett_client.get_jackett_cookie_cached", new_callable=AsyncMock) as mock_get_cookie,
+    ):
         mock_client.return_value.__aenter__.return_value = mock_instance
         mock_get_cookie.return_value = "new_fresh_cookie"
 
@@ -105,15 +113,11 @@ async def test_fetch_indexers_data_expired_cookie_reauth_and_retry():
 
         assert result == [{"id": "0magnet", "configured": True}]
         assert call_count == 2
-        mock_get_cookie.assert_called_with(force_refresh=True)
+        mock_get_cookie.assert_called_with(force_refresh=True, failed_cookie="stale_cookie")
 
 
 @pytest.mark.asyncio
 async def test_fetch_indexers_data_html_decode_error_after_retry():
-    """
-    Test that if the response still cannot be parsed as JSON even after retry,
-    an HTTPException(500) with INVALID_RESPONSE_FORMAT is raised.
-    """
     bad_response = MagicMock(status_code=200, is_redirect=False, is_error=False, history=[])
     bad_response.url = httpx.URL("https://search.pikpak-plus.com/api/v2.0/indexers")
     bad_response.headers = {"content-type": "text/plain"}
@@ -122,7 +126,7 @@ async def test_fetch_indexers_data_html_decode_error_after_retry():
     mock_instance = MagicMock()
     mock_instance.get = AsyncMock(return_value=bad_response)
 
-    with patch('app.services.jackett_client.httpx.AsyncClient') as mock_client:
+    with patch("app.services.jackett_client.httpx.AsyncClient") as mock_client:
         mock_client.return_value.__aenter__.return_value = mock_instance
 
         with pytest.raises(HTTPException) as exc_info:
@@ -134,9 +138,6 @@ async def test_fetch_indexers_data_html_decode_error_after_retry():
 
 @pytest.mark.asyncio
 async def test_clear_jackett_cookie_cache():
-    """
-    Test that set_jackett_cookie_in_cache and clear_jackett_cookie_cache operate correctly.
-    """
     set_jackett_cookie_in_cache("sample_cookie_val")
     assert get_jackett_cookie_from_cache() == "sample_cookie_val"
 
@@ -146,21 +147,15 @@ async def test_clear_jackett_cookie_cache():
 
 @pytest.mark.asyncio
 async def test_get_jackett_cookie_cached_force_refresh():
-    """
-    Test that get_jackett_cookie_cached with force_refresh=True calls get_jackett_cookie
-    even when a cookie is already in cache.
-    """
     set_jackett_cookie_in_cache("existing_cookie")
 
-    with patch('app.services.jackett_client.get_jackett_cookie', new_callable=AsyncMock) as mock_login:
+    with patch("app.services.jackett_client.get_jackett_cookie", new_callable=AsyncMock) as mock_login:
         mock_login.return_value = "refreshed_cookie"
 
-        # Without force_refresh, uses cached cookie
         cached = await get_jackett_cookie_cached(force_refresh=False)
         assert cached == "existing_cookie"
         mock_login.assert_not_called()
 
-        # With force_refresh, fetches new cookie
         refreshed = await get_jackett_cookie_cached(force_refresh=True)
         assert refreshed == "refreshed_cookie"
         mock_login.assert_called_once()
@@ -169,9 +164,6 @@ async def test_get_jackett_cookie_cached_force_refresh():
 
 @pytest.mark.asyncio
 async def test_fetch_results_from_jackett_expired_cookie_retry():
-    """
-    Test that _fetch_results_from_jackett retries when redirected to login.
-    """
     auth_redirect = MagicMock(status_code=302, is_redirect=True, history=[])
     auth_redirect.url = httpx.URL("https://search.pikpak-plus.com/UI/Login")
     auth_redirect.headers = {"location": "https://search.pikpak-plus.com/UI/Login"}
@@ -193,8 +185,10 @@ async def test_fetch_results_from_jackett_expired_cookie_retry():
     mock_instance = MagicMock()
     mock_instance.get = mock_get
 
-    with patch('app.services.jackett_client.httpx.AsyncClient') as mock_client, \
-         patch('app.services.jackett_client.get_jackett_cookie_cached', new_callable=AsyncMock) as mock_get_cookie:
+    with (
+        patch("app.services.jackett_client.httpx.AsyncClient") as mock_client,
+        patch("app.services.jackett_client.get_jackett_cookie_cached", new_callable=AsyncMock) as mock_get_cookie,
+    ):
         mock_client.return_value.__aenter__.return_value = mock_instance
         mock_get_cookie.return_value = "brand_new_cookie"
 
@@ -263,3 +257,247 @@ async def test_get_detailed_configured_indexers_includes_categories():
             "categories": ["Movies", "TV"],
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_errors_redact_api_key_and_internal_url(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture):
+    canary_key = "CANARY_SECRET_KEY_12345"
+    canary_url = "https://internal-jackett.local:9117"
+    monkeypatch.setenv("API_KEY", canary_key)
+    monkeypatch.setenv("JACKETT_API_URL", canary_url)
+
+    req = httpx.Request("GET", f"{canary_url}/api/v2.0/indexers/mockidx/results?apikey={canary_key}&Query=test")
+    resp = httpx.Response(500, request=req)
+    status_err = httpx.HTTPStatusError(
+        f"Server error '500' for url '{req.url}'",
+        request=req,
+        response=resp,
+    )
+
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    with (
+        caplog.at_level(logging.INFO),
+        patch("app.services.jackett_client._fetch_results_from_jackett", new_callable=AsyncMock, side_effect=status_err),
+    ):
+        await stream_jackett_results_for_indexer("mockidx", "test", queue, "cookie")
+
+    event = await queue.get()
+    assert event["type"] == "indexer_error"
+    assert event["data"]["error"] == "Upstream indexer error (HTTP 500)"
+    assert canary_key not in event["data"]["error"]
+    assert canary_url not in event["data"]["error"]
+    assert canary_key not in caplog.text
+    assert "apikey=" not in caplog.text
+    assert canary_url not in caplog.text
+
+    # Also test fetch_indexers_data on ConnectError containing secret URL
+    connect_err = httpx.ConnectError(f"Failed to connect to {canary_url}/api/v2.0/indexers?apikey={canary_key}")
+    mock_instance = MagicMock()
+    mock_instance.get = AsyncMock(side_effect=connect_err)
+
+    caplog.clear()
+    with (
+        caplog.at_level(logging.INFO),
+        patch("app.services.jackett_client.httpx.AsyncClient") as mock_client,
+    ):
+        mock_client.return_value.__aenter__.return_value = mock_instance
+        with pytest.raises(HTTPException) as exc_info:
+            await fetch_indexers_data("cookie")
+
+    assert exc_info.value.status_code == 500
+    assert canary_key not in exc_info.value.detail
+    assert canary_url not in exc_info.value.detail
+    assert canary_key not in caplog.text
+    assert canary_url not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_cookie_refresh_coalescing_under_10_concurrent_auth_failures():
+    set_jackett_cookie_in_cache("expired_cookie")
+    login_calls = 0
+
+    async def slow_login() -> str:
+        nonlocal login_calls
+        login_calls += 1
+        await asyncio.sleep(0.05)
+        return "fresh_coalesced_cookie"
+
+    async def mock_get(url: str, *, params=None, headers=None, timeout=None):
+        cookie_hdr = (headers or {}).get("Cookie", "")
+        if "expired_cookie" in cookie_hdr:
+            resp = MagicMock(status_code=401, is_redirect=False, history=[])
+            resp.url = httpx.URL("https://jackett.test/UI/Login")
+            resp.headers = {"content-type": "text/html"}
+            return resp
+        resp = MagicMock(status_code=200, is_redirect=False, history=[])
+        resp.url = httpx.URL(url)
+        resp.headers = {"content-type": "application/json"}
+        resp.json.return_value = {"Results": [{"Title": "Coalesced Result"}]}
+        return resp
+
+    mock_client = MagicMock(spec=httpx.AsyncClient)
+    mock_client.get = mock_get
+
+    with patch("app.services.jackett_client.get_jackett_cookie", side_effect=slow_login):
+        tasks = [
+            _fetch_results_from_jackett(f"idx{i}", "ubuntu", "expired_cookie", client=mock_client)
+            for i in range(10)
+        ]
+        all_results = await asyncio.gather(*tasks)
+
+    assert login_calls == 1
+    assert len(all_results) == 10
+    assert all(res[0]["Title"] == "Coalesced Result" for res in all_results)
+    assert get_jackett_cookie_from_cache() == "fresh_coalesced_cookie"
+
+    # A late-arriving task failing with the old expired cookie must NOT clear the newly cached cookie
+    late_cookie = await get_jackett_cookie_cached(force_refresh=True, failed_cookie="expired_cookie")
+    assert late_cookie == "fresh_coalesced_cookie"
+    assert get_jackett_cookie_from_cache() == "fresh_coalesced_cookie"
+
+
+@pytest.mark.asyncio
+async def test_fetch_results_raises_auth_error_on_none_cookie_and_post_retry_auth_failure():
+    auth_fail = MagicMock(status_code=200, is_redirect=False, history=[])
+    auth_fail.url = httpx.URL("https://jackett.test/UI/Login")
+    auth_fail.headers = {"content-type": "text/html"}
+
+    mock_client = MagicMock(spec=httpx.AsyncClient)
+    mock_client.get = AsyncMock(return_value=auth_fail)
+
+    # Case 1: cookie refresh returns None
+    with patch("app.services.jackett_client.get_jackett_cookie_cached", new_callable=AsyncMock, return_value=None):
+        with pytest.raises(JackettAuthError):
+            await _fetch_results_from_jackett("idx1", "ubuntu", "old_cookie", client=mock_client)
+
+    # Case 2: retry still returns HTML login page
+    with patch(
+        "app.services.jackett_client.get_jackett_cookie_cached",
+        new_callable=AsyncMock,
+        return_value="still_bad_cookie",
+    ):
+        with pytest.raises(JackettAuthError):
+            await _fetch_results_from_jackett("idx1", "ubuntu", "old_cookie", client=mock_client)
+
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        await stream_jackett_results_for_indexer("idx1", "ubuntu", queue, "old_cookie", client=mock_client)
+        event = await queue.get()
+        assert event["type"] == "indexer_error"
+        assert "Authentication failed" in event["data"]["error"]
+
+
+@pytest.mark.asyncio
+async def test_stream_insecure_url_emits_terminal_indexer_error_immediately(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("JACKETT_API_URL", "http://public.example.com")
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+    await stream_jackett_results_for_indexer("idx1", "ubuntu", queue, "cookie")
+
+    event = queue.get_nowait()
+    assert event["type"] == "indexer_error"
+    assert event["indexer_id"] == "idx1"
+    assert "Insecure JACKETT_API_URL" in event["data"]["error"]
+
+
+@pytest.mark.asyncio
+async def test_shared_http_client_pooling_reuses_client():
+    shared = init_http_client()
+    try:
+        success_resp = MagicMock(status_code=200, is_redirect=False, history=[])
+        success_resp.url = httpx.URL("https://jackett.test/api/v2.0/indexers")
+        success_resp.headers = {"content-type": "application/json"}
+        success_resp.json.return_value = [{"id": "idx1", "configured": True}]
+
+        with (
+            patch.object(shared, "get", new_callable=AsyncMock, return_value=success_resp) as mock_get,
+            patch("app.services.jackett_client.httpx.AsyncClient") as mock_ctor,
+        ):
+            data = await fetch_indexers_data("cookie")
+            assert data == [{"id": "idx1", "configured": True}]
+            mock_get.assert_awaited_once()
+            mock_ctor.assert_not_called()
+    finally:
+        await close_http_client()
+
+
+@pytest.mark.asyncio
+async def test_semaphore_caps_concurrent_indexer_requests(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("MAX_CONCURRENT_INDEXERS", "2")
+    active = 0
+    max_active = 0
+
+    async def tracked_fetch(indexer_id: str, query: str, cookie: str, client=None):
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        await asyncio.sleep(0.03)
+        active -= 1
+        return []
+
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    with patch("app.services.jackett_client._fetch_results_from_jackett", side_effect=tracked_fetch):
+        await asyncio.gather(
+            *[stream_jackett_results_for_indexer(f"idx{i}", "q", queue, "cookie") for i in range(6)]
+        )
+
+    assert max_active <= 2
+
+
+@pytest.mark.asyncio
+async def test_circuit_breaker_opens_skips_and_recovers(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("CIRCUIT_BREAKER_FAILURE_THRESHOLD", "2")
+    monkeypatch.setenv("CIRCUIT_BREAKER_COOLDOWN_SECONDS", "0.05")
+
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    with patch(
+        "app.services.jackett_client._fetch_results_from_jackett",
+        new_callable=AsyncMock,
+        side_effect=httpx.TimeoutException("timeout"),
+    ) as mock_fetch:
+        await stream_jackett_results_for_indexer("flaky", "q", queue, "cookie")
+        await stream_jackett_results_for_indexer("flaky", "q", queue, "cookie")
+        assert circuit_breaker.get_state("flaky") == "open"
+        assert mock_fetch.await_count == 2
+
+        # Third call during cooldown is skipped
+        await stream_jackett_results_for_indexer("flaky", "q", queue, "cookie")
+        assert mock_fetch.await_count == 2
+
+    # Drain 3 error events; the third should indicate circuit open
+    events = [await queue.get() for _ in range(3)]
+    assert "circuit open" in events[2]["data"]["error"]
+
+    # After cooldown, half-open probe succeeds and closes circuit
+    await asyncio.sleep(0.06)
+    with patch("app.services.jackett_client._fetch_results_from_jackett", new_callable=AsyncMock, return_value=[]):
+        await stream_jackett_results_for_indexer("flaky", "q", queue, "cookie")
+    assert circuit_breaker.get_state("flaky") == "closed"
+
+
+@pytest.mark.asyncio
+async def test_transient_retry_retries_503_and_does_not_retry_404(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("RETRY_MAX_ATTEMPTS", "2")
+    monkeypatch.setenv("RETRY_BASE_DELAY_SECONDS", "0.0")
+
+    req = httpx.Request("GET", "https://jackett.test/api/v2.0/indexers/idx1/results")
+    resp_503 = httpx.Response(503, request=req)
+    resp_200 = MagicMock(status_code=200, is_redirect=False, history=[])
+    resp_200.url = httpx.URL("https://jackett.test/api/v2.0/indexers/idx1/results")
+    resp_200.headers = {"content-type": "application/json"}
+    resp_200.json.return_value = {"Results": [{"Title": "Recovered"}]}
+
+    mock_client = MagicMock(spec=httpx.AsyncClient)
+    mock_client.get = AsyncMock(side_effect=[resp_503, resp_200])
+
+    results = await _fetch_results_from_jackett("idx1", "ubuntu", "cookie", client=mock_client)
+    assert results == [{"Title": "Recovered"}]
+    assert mock_client.get.await_count == 2
+
+    # 404 must fail immediately without retry
+    resp_404 = httpx.Response(404, request=req)
+    mock_client_404 = MagicMock(spec=httpx.AsyncClient)
+    mock_client_404.get = AsyncMock(return_value=resp_404)
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await _fetch_results_from_jackett("idx1", "ubuntu", "cookie", client=mock_client_404)
+    assert mock_client_404.get.await_count == 1

@@ -6,10 +6,13 @@ services:
     environment:
       - JACKETT_API_URL=${JACKETT_API_URL}
       - API_KEY=${API_KEY}
+      - APP_AUTH_TOKEN=${APP_AUTH_TOKEN}
+      - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS:-}
+      - CORS_ALLOW_CREDENTIALS=${CORS_ALLOW_CREDENTIALS:-false}
       - PORT=${PORT:-9889}
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "python3 -c 'import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:${PORT:-9889}/\")' || exit 1"]
+      test: ["CMD-SHELL", "python3 -c 'import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:${PORT:-9889}/health\")' || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3
