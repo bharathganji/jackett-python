@@ -37,7 +37,9 @@ CORS_ALLOW_CREDENTIALS=false
 PORT=9889
 ```
 
-- `APP_AUTH_TOKEN` is required to authenticate requests to `GET /indexers`, `GET /search`, `GET /search/{indexer_id}`, and `POST /search/multiple` via the `Authorization: Bearer <APP_AUTH_TOKEN>` header. If unset or empty, protected endpoints fail closed with HTTP `503`. Do not reuse your upstream Jackett `API_KEY`.
+- `APP_AUTH_TOKEN` is required to authenticate requests to `GET /indexers`, `GET /search`, `GET /search/{indexer_id}`, `POST /search/multiple`, `GET /downloads/clients`, `GET /downloads/torrent`, and `POST /downloads/send` via the `Authorization: Bearer <APP_AUTH_TOKEN>` header. If unset or empty, protected endpoints fail closed with HTTP `503`. Do not reuse your upstream Jackett `API_KEY`.
+- `GET /search` and `POST /search/multiple` support an optional `include_mirrors=true` query parameter to bypass cross-indexer `InfoHash` deduplication.
+- `GET /downloads/clients` probes configured qBittorrent and Transmission clients for live reachability and categories; `GET /downloads/torrent` streams validated Jackett `.torrent` files (or returns `302` for validated `magnet:` redirects); `POST /downloads/send` submits single or batch magnet/torrent items to a configured client.
 - `GET /health` remains unauthenticated and returns `{"status": "ok"}` for container healthchecks.
 - `CORS_ALLOWED_ORIGINS` accepts a comma-separated list of explicit origins. `CORS_ALLOW_CREDENTIALS` defaults to `false` and cannot be `true` when `*` is configured.
 
@@ -53,6 +55,7 @@ Optional tuning environment variables (with defaults):
 | `INDEXER_REQUEST_TIMEOUT_SECONDS` | `30.0` | Per-attempt HTTP timeout for an individual indexer search |
 | `INDEXER_TOTAL_TIMEOUT_SECONDS` | `60.0` | Total monotonic timeout budget per indexer across retries |
 | `REFRESH_COOLDOWN_SECONDS` | `5.0` | Minimum interval between explicit `GET /indexers?refresh=true` upstream refreshes |
+| `STALE_FALLBACK_RETRY_SECONDS` | `30.0` | Short in-memory retry TTL for stale indexer fallbacks during transient Jackett outages |
 | `CIRCUIT_BREAKER_FAILURE_THRESHOLD` | `5` | Consecutive failures before opening an indexer's circuit breaker |
 | `CIRCUIT_BREAKER_COOLDOWN_SECONDS` | `60.0` | Open-circuit cooldown duration before admitting a half-open probe |
 | `HTTP_MAX_CONNECTIONS` | `100` | Maximum pooled connections in `httpx.AsyncClient` |
@@ -60,6 +63,22 @@ Optional tuning environment variables (with defaults):
 | `RETRY_MAX_ATTEMPTS` | `2` | Maximum retries on transient HTTP 502/503/504 or transport/timeout errors |
 | `RETRY_BASE_DELAY_SECONDS` | `0.25` | Base delay (seconds) for exponential retry backoff with jitter |
 | `AUTH_FAILURE_COOLDOWN_SECONDS` | `5.0` | Cooldown window after failed Jackett login attempts |
+| `QBITTORRENT_URL` | `""` | Base URL for qBittorrent Web API (must satisfy `is_secure_url`: HTTPS, localhost, private IP, or dotless hostname) |
+| `QBITTORRENT_USERNAME` | `""` | Optional qBittorrent Web API username |
+| `QBITTORRENT_PASSWORD` | `""` | Optional qBittorrent Web API password |
+| `QBITTORRENT_DEFAULT_CATEGORY` | `""` | Default category applied when submitting to qBittorrent |
+| `QBITTORRENT_DEFAULT_TAGS` | `""` | Comma-separated default tags applied when submitting to qBittorrent |
+| `QBITTORRENT_DEFAULT_PAUSED` | `false` | Whether torrents added to qBittorrent start paused by default |
+| `TRANSMISSION_URL` | `""` | Base or RPC URL for Transmission (must satisfy `is_secure_url`) |
+| `TRANSMISSION_USERNAME` | `""` | Optional Transmission RPC username |
+| `TRANSMISSION_PASSWORD` | `""` | Optional Transmission RPC password |
+| `TRANSMISSION_DEFAULT_PAUSED` | `false` | Whether torrents added to Transmission start paused by default |
+| `DOWNLOAD_CLIENT_DEFAULT` | `""` | Preferred default client ID (`qbittorrent` or `transmission`) |
+| `DOWNLOAD_CLIENT_TIMEOUT_SECONDS` | `15.0` | Per-request timeout for download client probes and submissions |
+| `DOWNLOAD_BATCH_CONCURRENCY` | `5` | Maximum concurrent item submissions in `POST /downloads/send` |
+| `DOWNLOAD_BATCH_DEADLINE_SECONDS` | `60.0` | Total monotonic deadline for a `POST /downloads/send` batch |
+| `TORRENT_PROXY_TIMEOUT_SECONDS` | `15.0` | Total monotonic timeout for proxied Jackett `.torrent` fetches |
+| `TORRENT_PROXY_MAX_BYTES` | `10485760` | Maximum allowed `.torrent` payload size in bytes (10 MiB) |
 
 #### 4. Run the API
 
@@ -77,13 +96,15 @@ uv run uvicorn app:app --host 0.0.0.0 --port 9889
 
 #### 5. Local Verification
 
-Run formatting, linting, complexity checks, typechecking, and the hermetic test suite (no live Jackett server required):
+Run formatting, linting, complexity checks, typechecking, dependency audit, and the hermetic test suite (no live Jackett server required):
 
 ```bash
 uv run ruff format --check app tests
 uv run ruff check app tests
 uv run ruff check --select C90 app
 uv run mypy app tests
+uv run pyright
+uv run pip-audit
 uv run pytest --cov=app --cov-fail-under=85
 ```
 
@@ -95,17 +116,20 @@ app/
     config.py               # Frozen Pydantic Settings with cached get_settings()
     api/
         __init__.py         # FastAPI app factory, lifespan, and AppState
+        downloads.py        # /downloads/clients, /downloads/torrent, /downloads/send routes
         indexers.py         # Singleflight indexer catalog loading & cooldown
         middleware.py       # SecurityHeadersMiddleware and CORS configuration
         routes.py           # HTTP & SSE route handlers
-        security.py         # Bearer token auth and input validation
-        streaming.py        # SSE framing, queue draining, and event generators
+        security.py         # Bearer token auth, request settings DI, and input validation
+        streaming.py        # SSE framing, coalesced queue draining, and event generators
     services/
         auth.py             # Jackett cookie login flow & auth-retry wrapper
         cache.py            # In-memory & diskcache-based caching logic
+        download_clients.py # Pooled qBittorrent & Transmission bridge with session caching
         http_client.py      # Pooled httpx.AsyncClient & URL/error sanitization
         jackett_client.py   # Jackett API client & search streaming
         resilience.py       # CircuitBreaker, semaphore, and retry backoff
+        torrent_proxy.py    # SSRF-hardened streaming .torrent proxy & magnet redirect resolver
         utils.py            # Magnet link, result formatting, deduplication
 ```
 

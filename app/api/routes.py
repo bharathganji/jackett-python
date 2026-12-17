@@ -1,8 +1,9 @@
 import logging
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import ORJSONResponse, StreamingResponse
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 
 from app.api.downloads import build_downloads_router
 from app.api.indexers import load_detailed_indexers
@@ -12,6 +13,7 @@ from app.api.security import (
     _validate_categories,
     _validate_indexer_id,
     _validate_query,
+    get_request_settings,
     require_api_auth,
 )
 from app.api.streaming import (
@@ -20,9 +22,33 @@ from app.api.streaming import (
     multiple_indexers_event_generator,
     single_indexer_event_generator,
 )
-from app.services.resilience import circuit_breaker
+from app.config import Settings
+from app.services.resilience import CircuitBreaker, circuit_breaker
 
 logger = logging.getLogger(__name__)
+
+
+class IndexerStatusItem(BaseModel):
+    id: str
+    site_link: str
+    categories: list[str]
+    name: str | None = None
+    type: str | None = None
+    last_error: str | None = None
+    circuit_state: str
+    cooldown_remaining_s: float
+    consecutive_failures: int
+
+
+class IndexersResponse(BaseModel):
+    indexers: list[IndexerStatusItem]
+    total: int
+
+
+def _resolve_circuit_breaker(request: Request) -> CircuitBreaker:
+    app_state = getattr(request.app.state, "app_state", None)
+    cb: CircuitBreaker | None = getattr(app_state, "circuit_breaker", None)
+    return cb if cb is not None else circuit_breaker
 
 
 def build_router() -> APIRouter:
@@ -39,8 +65,9 @@ def build_router() -> APIRouter:
         categories: list[str] | None = Query(default=None),
         force: bool = False,
         include_mirrors: bool = False,
+        settings: Settings = Depends(get_request_settings),
     ) -> StreamingResponse:
-        validated_query = _validate_query(query)
+        validated_query = _validate_query(query, max_length=settings.MAX_QUERY_LENGTH)
         validated_categories = _validate_categories(categories)
         return StreamingResponse(
             event_generator(
@@ -48,30 +75,41 @@ def build_router() -> APIRouter:
                 categories=validated_categories,
                 force=force,
                 include_mirrors=include_mirrors,
+                settings=settings,
             ),
             media_type=STREAM_MEDIA_TYPE,
         )
 
-    @router.get("/indexers", dependencies=[Depends(require_api_auth)])
-    async def get_indexers(refresh: bool = False) -> ORJSONResponse:
+    @router.get(
+        "/indexers",
+        response_model=IndexersResponse,
+        response_model_exclude_none=True,
+        dependencies=[Depends(require_api_auth)],
+    )
+    async def get_indexers(
+        request: Request,
+        refresh: bool = False,
+        settings: Settings = Depends(get_request_settings),
+    ) -> IndexersResponse:
         """
         Get configured indexers with detailed information including id, site_link, categories,
         and live circuit breaker status.
         """
         try:
-            detailed_indexers = await load_detailed_indexers(refresh=refresh)
+            detailed_indexers = await load_detailed_indexers(refresh=refresh, settings=settings)
+            active_cb = _resolve_circuit_breaker(request)
             enriched_indexers = [
-                {
-                    **indexer,
-                    **circuit_breaker.get_status(indexer["id"]),
-                }
+                IndexerStatusItem.model_validate(
+                    {
+                        **indexer,
+                        **active_cb.get_status(indexer["id"]),
+                    }
+                )
                 for indexer in detailed_indexers
             ]
-            return ORJSONResponse(
-                content={
-                    "indexers": enriched_indexers,
-                    "total": len(enriched_indexers),
-                }
+            return IndexersResponse(
+                indexers=enriched_indexers,
+                total=len(enriched_indexers),
             )
         except HTTPException:
             raise
@@ -85,10 +123,11 @@ def build_router() -> APIRouter:
         query: str,
         categories: list[str] | None = Query(default=None),
         force: bool = False,
+        settings: Settings = Depends(get_request_settings),
     ) -> StreamingResponse:
         """Search a specific indexer."""
         validated_indexer_id = _validate_indexer_id(indexer_id)
-        validated_query = _validate_query(query)
+        validated_query = _validate_query(query, max_length=settings.MAX_QUERY_LENGTH)
         validated_categories = _validate_categories(categories)
         return StreamingResponse(
             single_indexer_event_generator(
@@ -96,6 +135,7 @@ def build_router() -> APIRouter:
                 validated_query,
                 categories=validated_categories,
                 force=force,
+                settings=settings,
             ),
             media_type=STREAM_MEDIA_TYPE,
         )
@@ -107,10 +147,14 @@ def build_router() -> APIRouter:
         categories: list[str] | None = Query(default=None),
         force: bool = False,
         include_mirrors: bool = False,
+        settings: Settings = Depends(get_request_settings),
     ) -> StreamingResponse:
         """Search multiple specific indexers."""
-        unique_indexer_ids = _validate_and_deduplicate_indexer_ids(request.indexer_ids)
-        validated_query = _validate_query(query)
+        unique_indexer_ids = _validate_and_deduplicate_indexer_ids(
+            request.indexer_ids,
+            max_ids=settings.MAX_INDEXER_IDS,
+        )
+        validated_query = _validate_query(query, max_length=settings.MAX_QUERY_LENGTH)
         validated_categories = _validate_categories(categories)
         return StreamingResponse(
             multiple_indexers_event_generator(
@@ -119,6 +163,7 @@ def build_router() -> APIRouter:
                 categories=validated_categories,
                 force=force,
                 include_mirrors=include_mirrors,
+                settings=settings,
             ),
             media_type=STREAM_MEDIA_TYPE,
         )

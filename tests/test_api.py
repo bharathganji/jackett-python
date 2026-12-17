@@ -1,8 +1,9 @@
 import asyncio
 import json
+import time
 from collections.abc import Iterator, Sequence
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import orjson
 import pytest
@@ -22,8 +23,9 @@ from app.api import (
     process_results_queue,
     single_indexer_event_generator,
 )
-from app.config import reset_settings_cache
+from app.config import Settings, reset_settings_cache
 from app.services import cache as cache_module
+from app.services.cache import DetailedIndexer
 from app.services.jackett_client import circuit_breaker
 from tests.conftest import TEST_APP_AUTH_TOKEN
 
@@ -428,7 +430,10 @@ async def test_process_results_queue_uses_get_nowait_fast_path_for_buffered_item
 
     assert stats["results_streamed"] == 5
     assert stats["completed"] == {"idx1"}
-    assert sum(1 for e in emitted if isinstance(e, bytes)) == 5
+    byte_chunks = [e for e in emitted if isinstance(e, bytes)]
+    assert len(byte_chunks) == 1
+    parsed = _parse_sse_response_text(b"".join(byte_chunks).decode("utf-8"))
+    assert len(parsed) == 5
 
 
 @pytest.mark.asyncio
@@ -841,10 +846,10 @@ def test_api_sanitizes_unsafe_urls_and_infohash_injection_end_to_end(client: Tes
     result_payloads = [json.loads(data) for name, data in events if name is None]
     assert len(result_payloads) == 2
 
-    assert result_payloads[0]["Link"] is None
-    assert result_payloads[0]["Details"] is None
-    assert result_payloads[0]["MagnetUri"] is None
-    assert result_payloads[0]["DownloadLink"] is None
+    assert "Link" not in result_payloads[0]
+    assert "Details" not in result_payloads[0]
+    assert "MagnetUri" not in result_payloads[0]
+    assert "DownloadLink" not in result_payloads[0]
 
     assert result_payloads[1]["Link"] == "https://example.test/file.torrent"
     assert result_payloads[1]["DownloadLink"] == "https://example.test/file.torrent"
@@ -957,3 +962,181 @@ def test_search_multiple_include_mirrors_streams_duplicate_infohash_offers(clien
         ]
         assert len(mirror_results) == 2
         assert {r["IndexerId"] for r in mirror_results} == {"idx1", "idx2"}
+
+
+@pytest.mark.asyncio
+async def test_process_results_queue_coalesces_100_buffered_results_and_flushes_before_control_events() -> None:
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    for i in range(100):
+        await queue.put({"type": "result", "indexer_id": "idx1", "data": {"Title": f"Item {i}"}})
+    await queue.put({"type": "indexer_complete", "indexer_id": "idx1", "data": None})
+
+    emitted: list[str | bytes] = []
+    stats: dict[str, Any] = {}
+    async for ev in process_results_queue(queue, {"idx1"}, deadline_seconds=5.0):
+        if isinstance(ev, dict):
+            stats = ev
+        else:
+            emitted.append(ev)
+
+    byte_chunks = [e for e in emitted if isinstance(e, bytes)]
+    assert stats["results_streamed"] == 100
+    assert stats["completed"] == {"idx1"}
+    # 100 frames coalesced into <= 10 chunks (default max 50 frames / 64 KiB)
+    assert len(byte_chunks) <= 10
+    parsed = _parse_sse_response_text(b"".join(byte_chunks).decode("utf-8"))
+    assert len(parsed) == 100
+    assert [json.loads(data)["Title"] for _, data in parsed] == [f"Item {i}" for i in range(100)]
+
+
+@pytest.mark.asyncio
+async def test_process_results_queue_flushes_immediately_on_queue_empty() -> None:
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    await queue.put({"type": "result", "indexer_id": "idx1", "data": {"Title": "Burst 1A"}})
+    await queue.put({"type": "result", "indexer_id": "idx1", "data": {"Title": "Burst 1B"}})
+
+    first_chunk_received = asyncio.Event()
+
+    async def delayed_producer() -> None:
+        await first_chunk_received.wait()
+        await queue.put({"type": "result", "indexer_id": "idx1", "data": {"Title": "Burst 2"}})
+        await queue.put({"type": "indexer_complete", "indexer_id": "idx1", "data": None})
+
+    producer = asyncio.create_task(delayed_producer())
+    emitted: list[str | bytes] = []
+    try:
+        async for ev in process_results_queue(queue, {"idx1"}, deadline_seconds=5.0):
+            if isinstance(ev, bytes):
+                emitted.append(ev)
+                if len(emitted) == 1:
+                    first_chunk_received.set()
+    finally:
+        await producer
+
+    assert len(emitted) == 2
+    parsed = _parse_sse_response_text(b"".join(e for e in emitted if isinstance(e, bytes)).decode("utf-8"))
+    assert [json.loads(data)["Title"] for _, data in parsed] == ["Burst 1A", "Burst 1B", "Burst 2"]
+
+
+@pytest.mark.asyncio
+async def test_stale_indexer_fallback_skips_diskcache_and_recovers_after_retry_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("STALE_FALLBACK_RETRY_SECONDS", "0.05")
+    monkeypatch.setenv("REFRESH_COOLDOWN_SECONDS", "60.0")
+    reset_settings_cache()
+
+    stale_sample: list[DetailedIndexer] = [
+        {"id": "stale_idx", "site_link": "https://stale.test", "categories": ["Movies"]}
+    ]
+    fresh_sample: list[DetailedIndexer] = [{"id": "fresh_idx", "site_link": "https://fresh.test", "categories": ["TV"]}]
+
+    # Seed stale fallback snapshot, then clear fresh caches so next load misses
+    cache_module.set_detailed_configured_indexers_in_cache(stale_sample)
+    cache_module._indexer_memory_cache.clear()
+
+    mock_disk_cache = MagicMock()
+    mock_disk_cache.get.return_value = (None, None)
+
+    with (
+        patch.object(cache_module, "cache", mock_disk_cache),
+        patch("app.api.indexers.get_jackett_cookie_cached", new_callable=AsyncMock, return_value="cookie"),
+        patch(
+            "app.api.indexers.get_detailed_configured_indexers",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("Jackett unreachable"),
+        ),
+    ):
+        # 1. Cold load fails -> serves stale fallback without writing 24h diskcache
+        loaded_stale = await load_detailed_indexers(refresh=False)
+        assert loaded_stale == stale_sample
+        mock_disk_cache.set.assert_not_called()
+
+        # 2. Failed refresh=True also serves stale fallback and does NOT arm refresh cooldown
+        loaded_refresh_fail = await load_detailed_indexers(refresh=True)
+        assert loaded_refresh_fail == stale_sample
+        mock_disk_cache.set.assert_not_called()
+
+    # 3. Jackett recovers -> immediate refresh=True succeeds because cooldown was not armed
+    with (
+        patch.object(cache_module, "cache", mock_disk_cache),
+        patch("app.api.indexers.get_jackett_cookie_cached", new_callable=AsyncMock, return_value="cookie"),
+        patch("app.api.indexers.get_detailed_configured_indexers", new_callable=AsyncMock, return_value=fresh_sample),
+    ):
+        recovered = await load_detailed_indexers(refresh=True)
+        assert recovered == fresh_sample
+        assert mock_disk_cache.set.call_count >= 1
+
+    # 4. Also verify non-refresh automatic recovery once STALE_FALLBACK_RETRY_SECONDS expires
+    cache_module._indexer_memory_cache.clear()
+    mock_disk_cache.reset_mock()
+    with (
+        patch.object(cache_module, "cache", mock_disk_cache),
+        patch("app.api.indexers.get_jackett_cookie_cached", new_callable=AsyncMock, return_value="cookie"),
+        patch(
+            "app.api.indexers.get_detailed_configured_indexers",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("Jackett blip"),
+        ),
+    ):
+        assert await load_detailed_indexers(refresh=False) == fresh_sample
+
+    # Expire the short memory-only fallback entry
+    cache_module._indexer_memory_cache[cache_module.CACHE_KEY_DETAILED] = (fresh_sample, time.monotonic() - 1.0)
+    recovered_sample: list[DetailedIndexer] = [
+        {"id": "recovered_idx", "site_link": "https://rec.test", "categories": ["Movies"]}
+    ]
+    with (
+        patch.object(cache_module, "cache", mock_disk_cache),
+        patch("app.api.indexers.get_jackett_cookie_cached", new_callable=AsyncMock, return_value="cookie"),
+        patch(
+            "app.api.indexers.get_detailed_configured_indexers",
+            new_callable=AsyncMock,
+            return_value=recovered_sample,
+        ),
+    ):
+        assert await load_detailed_indexers(refresh=False) == recovered_sample
+
+
+def test_create_app_with_explicit_settings_uses_app_scoped_di_without_env_mutation() -> None:
+    custom_settings = Settings(
+        JACKETT_API_URL="https://custom.jackett.test",
+        API_KEY="custom-api-key",
+        APP_AUTH_TOKEN="custom-di-token",
+        MAX_QUERY_LENGTH=5,
+    )
+    custom_app = create_app(settings=custom_settings)
+
+    with TestClient(custom_app) as tc:
+        # Global env token is rejected; injected app token is accepted
+        assert tc.get("/indexers", headers=AUTH_HEADERS).status_code == 401
+        with patch("app.api.indexers.get_detailed_configured_indexers_from_cache", return_value=[]):
+            ok_resp = tc.get("/indexers", headers={"Authorization": "Bearer custom-di-token"})
+            assert ok_resp.status_code == 200
+
+        # Injected MAX_QUERY_LENGTH=5 is enforced on /search
+        too_long = tc.get("/search?query=123456", headers={"Authorization": "Bearer custom-di-token"})
+        assert too_long.status_code == 400
+
+
+def test_indexers_openapi_schema_exposes_typed_indexers_response() -> None:
+    schema = app.openapi()
+    indexers_get = schema["paths"]["/indexers"]["get"]
+    resp_schema = indexers_get["responses"]["200"]["content"]["application/json"]["schema"]
+    assert resp_schema == {"$ref": "#/components/schemas/IndexersResponse"}
+
+    components = schema["components"]["schemas"]
+    assert "IndexersResponse" in components
+    assert "IndexerStatusItem" in components
+    item_schema = components["IndexerStatusItem"]
+    assert set(item_schema["required"]) == {
+        "id",
+        "site_link",
+        "categories",
+        "circuit_state",
+        "cooldown_remaining_s",
+        "consecutive_failures",
+    }
+    for optional_field in ("name", "type", "last_error"):
+        assert optional_field in item_schema["properties"]
+        assert optional_field not in item_schema["required"]

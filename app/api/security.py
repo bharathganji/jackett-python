@@ -1,11 +1,11 @@
 import hmac
 import re
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
-from app.config import get_settings
+from app.config import Settings, get_settings
 
 QUERY_REQUIRED_ERROR = "Query parameter is required and cannot be empty"
 INDEXER_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
@@ -23,6 +23,12 @@ class MultipleIndexerSearchRequest(BaseModel):
     )
 
 
+def get_request_settings(request: Request) -> Settings:
+    """Return app-scoped Settings override when provided to create_app(), else dynamic get_settings()."""
+    app_settings: Settings | None = getattr(request.app.state, "settings", None)
+    return app_settings if app_settings is not None else get_settings()
+
+
 def _validate_indexer_id(indexer_id: str) -> str:
     stripped = indexer_id.strip()
     if not stripped:
@@ -32,11 +38,11 @@ def _validate_indexer_id(indexer_id: str) -> str:
     return stripped
 
 
-def _validate_query(query: str) -> str:
+def _validate_query(query: str, *, max_length: int | None = None) -> str:
     stripped = query.strip()
     if not stripped:
         raise HTTPException(status_code=400, detail=QUERY_REQUIRED_ERROR)
-    max_len = get_settings().MAX_QUERY_LENGTH
+    max_len = max_length if max_length is not None else get_settings().MAX_QUERY_LENGTH
     if len(stripped) > max_len:
         raise HTTPException(status_code=400, detail=f"Query exceeds maximum length of {max_len} characters")
     return stripped
@@ -72,13 +78,17 @@ def _validate_categories(raw_categories: list[str] | None) -> list[str] | None:
     return validated or None
 
 
-def _validate_and_deduplicate_indexer_ids(raw_indexer_ids: list[str]) -> list[str]:
+def _validate_and_deduplicate_indexer_ids(
+    raw_indexer_ids: list[str],
+    *,
+    max_ids: int | None = None,
+) -> list[str]:
     """Enforce MAX_INDEXER_IDS, strip whitespace, validate each ID, and preserve order while deduplicating."""
-    max_ids = get_settings().MAX_INDEXER_IDS
-    if len(raw_indexer_ids) > max_ids:
+    effective_max_ids = max_ids if max_ids is not None else get_settings().MAX_INDEXER_IDS
+    if len(raw_indexer_ids) > effective_max_ids:
         raise HTTPException(
             status_code=400,
-            detail=f"Too many indexer IDs requested (maximum {max_ids})",
+            detail=f"Too many indexer IDs requested (maximum {effective_max_ids})",
         )
 
     stripped_ids = [idx.strip() for idx in raw_indexer_ids if idx and idx.strip()]
@@ -97,12 +107,13 @@ def _validate_and_deduplicate_indexer_ids(raw_indexer_ids: list[str]) -> list[st
 
 async def require_api_auth(
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
+    settings: Settings = Depends(get_request_settings),
 ) -> None:
     """
     Enforce Bearer token authentication against APP_AUTH_TOKEN using constant-time comparison.
     Fails closed with HTTP 503 when APP_AUTH_TOKEN is unset or empty.
     """
-    expected_token = get_settings().APP_AUTH_TOKEN.strip()
+    expected_token = settings.APP_AUTH_TOKEN.strip()
     if not expected_token:
         raise HTTPException(status_code=503, detail="Server authentication is not configured")
 

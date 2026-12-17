@@ -8,7 +8,7 @@ import orjson
 from pydantic import BaseModel
 
 from app.api.indexers import AuthError, _format_single_line_text, ensure_jackett_auth_and_indexers
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.services.jackett_client import stream_jackett_results_for_indexer
 from app.services.utils import ResultDeduplicator, trimmed_result
 
@@ -18,6 +18,8 @@ SEARCH_ERROR = "Unexpected error occurred during search"
 CRITICAL_ERROR = "Critical error occurred"
 STREAM_MEDIA_TYPE = "text/event-stream"
 DEFAULT_QUEUE_MAXSIZE = 1000
+DEFAULT_SSE_BATCH_MAX_FRAMES = 50
+DEFAULT_SSE_BATCH_MAX_BYTES = 65536
 
 
 class SearchCompletePayload(BaseModel):
@@ -97,8 +99,14 @@ async def _dequeue_next_item(
     result_queue: asyncio.Queue[dict[str, Any]],
     deadline: float,
     loop: asyncio.AbstractEventLoop,
-) -> dict[str, Any]:
-    """Check deadline, drain buffered items via get_nowait(), and fall back to wait_for on QueueEmpty."""
+    *,
+    has_buffered: bool = False,
+) -> dict[str, Any] | None:
+    """
+    Check deadline and drain buffered items via get_nowait().
+    When has_buffered is True and the queue is empty, return None so the caller flushes immediately.
+    Otherwise await the next item up to the remaining deadline.
+    """
     remaining = deadline - loop.time()
     if remaining <= 0:
         raise TimeoutError
@@ -106,6 +114,8 @@ async def _dequeue_next_item(
     try:
         return result_queue.get_nowait()
     except asyncio.QueueEmpty:
+        if has_buffered:
+            return None
         return await asyncio.wait_for(result_queue.get(), timeout=remaining)
 
 
@@ -131,10 +141,15 @@ def _format_result_item(
         return None
 
 
-def _format_indexer_error_event(item: dict[str, Any], indexer_id: str) -> str:
+def _format_indexer_error_event(
+    item: dict[str, Any],
+    indexer_id: str,
+    *,
+    settings: Settings | None = None,
+) -> str:
     err_payload = item.get("data")
     raw_error = str(err_payload.get("error", "Unknown error")) if isinstance(err_payload, dict) else "Unknown error"
-    safe_error = _format_single_line_text(raw_error) or "Upstream indexer error"
+    safe_error = _format_single_line_text(raw_error, settings=settings) or "Upstream indexer error"
     return format_sse_event(f"{indexer_id}: {safe_error}", event="indexer_error")
 
 
@@ -165,51 +180,137 @@ def _build_processing_error_event(valid_indexers: set[str], is_single: bool, exc
     return format_sse_event(SEARCH_ERROR, event="error")
 
 
+def _format_control_event(
+    item: dict[str, Any],
+    item_type: Any,
+    indexer_id: str,
+    completed_indexers: set[str],
+    failed_indexers: set[str],
+    settings: Settings | None,
+) -> str | None:
+    if item_type == "indexer_complete":
+        completed_indexers.add(indexer_id)
+        return format_sse_event(_format_single_line_text(indexer_id, settings=settings), event="indexer_complete")
+    if item_type == "indexer_error":
+        failed_indexers.add(indexer_id)
+        return _format_indexer_error_event(item, indexer_id, settings=settings)
+    return None
+
+
+class _FrameBuffer:
+    """Bounded in-memory accumulator for coalescing SSE result byte frames."""
+
+    def __init__(self, max_frames: int, max_bytes: int) -> None:
+        self._frames: list[bytes] = []
+        self._size = 0
+        self._max_frames = max(1, max_frames)
+        self._max_bytes = max(1, max_bytes)
+
+    def __bool__(self) -> bool:
+        return bool(self._frames)
+
+    def append_and_maybe_flush(self, frame: bytes) -> bytes | None:
+        self._frames.append(frame)
+        self._size += len(frame)
+        if len(self._frames) >= self._max_frames or self._size >= self._max_bytes:
+            return self.flush()
+        return None
+
+    def flush(self) -> bytes | None:
+        if not self._frames:
+            return None
+        chunk = b"".join(self._frames)
+        self._frames.clear()
+        self._size = 0
+        return chunk
+
+
+def _handle_queue_item(
+    item: dict[str, Any] | None,
+    buffer: _FrameBuffer,
+    deduplicator: ResultDeduplicator | None,
+    completed_indexers: set[str],
+    failed_indexers: set[str],
+    settings: Settings | None,
+) -> tuple[list[str | bytes], int]:
+    """Process one dequeued queue item (or None on QueueEmpty) and return (events_to_yield, streamed_delta)."""
+    if item is None:
+        flushed = buffer.flush()
+        return ([flushed] if flushed is not None else []), 0
+
+    item_type = item.get("type")
+    indexer_id = str(item.get("indexer_id", ""))
+    if item_type == "result":
+        frame = _format_result_item(item, indexer_id, deduplicator)
+        if frame is None:
+            return [], 0
+        flushed = buffer.append_and_maybe_flush(frame)
+        return ([flushed] if flushed is not None else []), 1
+
+    control_event = _format_control_event(item, item_type, indexer_id, completed_indexers, failed_indexers, settings)
+    if control_event is None:
+        return [], 0
+
+    events: list[str | bytes] = []
+    flushed = buffer.flush()
+    if flushed is not None:
+        events.append(flushed)
+    events.append(control_event)
+    return events, 0
+
+
 async def process_results_queue(
     result_queue: asyncio.Queue[dict[str, Any]],
     valid_indexers: set[str],
     deduplicator: ResultDeduplicator | None = None,
     is_single: bool = False,
     deadline_seconds: float | None = None,
+    *,
+    max_batch_frames: int = DEFAULT_SSE_BATCH_MAX_FRAMES,
+    max_batch_bytes: int = DEFAULT_SSE_BATCH_MAX_BYTES,
+    settings: Settings | None = None,
 ) -> AsyncIterator[str | bytes | dict[str, Any]]:
     """
     Common queue polling loop for SSE generators with bounded total search deadline,
-    get_nowait() fast path, direct bytes framing for results, and per-item error isolation.
+    get_nowait() fast path, bounded SSE frame coalescing, and per-item error isolation.
     """
     completed_indexers: set[str] = set()
     failed_indexers: set[str] = set()
     total_indexers = len(valid_indexers)
     results_streamed = 0
 
-    total_timeout = deadline_seconds if deadline_seconds is not None else get_settings().SEARCH_DEADLINE_SECONDS
+    current_settings = settings or get_settings()
+    total_timeout = deadline_seconds if deadline_seconds is not None else current_settings.SEARCH_DEADLINE_SECONDS
     loop = asyncio.get_running_loop()
     deadline = loop.time() + max(0.0, total_timeout)
+    buffer = _FrameBuffer(max_batch_frames, max_batch_bytes)
 
     while len(completed_indexers) + len(failed_indexers) < total_indexers:
         try:
-            item = await _dequeue_next_item(result_queue, deadline, loop)
-            item_type = item.get("type")
-            indexer_id = str(item.get("indexer_id", ""))
-
-            if item_type == "result":
-                frame = _format_result_item(item, indexer_id, deduplicator)
-                if frame is not None:
-                    yield frame
-                    results_streamed += 1
-            elif item_type == "indexer_complete":
-                completed_indexers.add(indexer_id)
-                yield format_sse_event(_format_single_line_text(indexer_id), event="indexer_complete")
-            elif item_type == "indexer_error":
-                failed_indexers.add(indexer_id)
-                yield _format_indexer_error_event(item, indexer_id)
-
+            item = await _dequeue_next_item(result_queue, deadline, loop, has_buffered=bool(buffer))
+            events, delta = _handle_queue_item(
+                item, buffer, deduplicator, completed_indexers, failed_indexers, settings
+            )
+            results_streamed += delta
+            for ev in events:
+                yield ev
         except TimeoutError:
+            flushed = buffer.flush()
+            if flushed is not None:
+                yield flushed
             for event in _build_timeout_events(valid_indexers, completed_indexers, failed_indexers, is_single):
                 yield event
             break
         except Exception as e:  # noqa: BLE001
+            flushed = buffer.flush()
+            if flushed is not None:
+                yield flushed
             yield _build_processing_error_event(valid_indexers, is_single, e)
             break
+
+    flushed = buffer.flush()
+    if flushed is not None:
+        yield flushed
 
     yield {
         "completed": completed_indexers,
@@ -223,13 +324,16 @@ async def event_generator(
     categories: list[str] | None = None,
     force: bool = False,
     include_mirrors: bool = False,
+    *,
+    settings: Settings | None = None,
 ) -> AsyncGenerator[str | bytes, None]:
     """Stream individual results from all indexers in parallel as they arrive."""
     try:
         try:
-            jackett_cookie, configured_indexers = await ensure_jackett_auth_and_indexers()
+            auth_kwargs: dict[str, Any] = {"settings": settings} if settings is not None else {}
+            jackett_cookie, configured_indexers = await ensure_jackett_auth_and_indexers(**auth_kwargs)
         except AuthError as e:
-            yield format_sse_event(_format_single_line_text(str(e)), event="error")
+            yield format_sse_event(_format_single_line_text(str(e), settings=settings), event="error")
             return
 
         deduplicator = None if include_mirrors else ResultDeduplicator()
@@ -242,7 +346,9 @@ async def event_generator(
             categories=categories,
             force=force,
         ) as result_queue:
-            async for event in process_results_queue(result_queue, configured_indexers, deduplicator):
+            async for event in process_results_queue(
+                result_queue, configured_indexers, deduplicator, settings=settings
+            ):
                 if isinstance(event, dict):
                     stats = event
                     break
@@ -266,13 +372,16 @@ async def multiple_indexers_event_generator(
     categories: list[str] | None = None,
     force: bool = False,
     include_mirrors: bool = False,
+    *,
+    settings: Settings | None = None,
 ) -> AsyncGenerator[str | bytes, None]:
     """Stream individual results from specified indexers in parallel as they arrive."""
     try:
         try:
-            jackett_cookie, configured_indexers = await ensure_jackett_auth_and_indexers()
+            auth_kwargs: dict[str, Any] = {"settings": settings} if settings is not None else {}
+            jackett_cookie, configured_indexers = await ensure_jackett_auth_and_indexers(**auth_kwargs)
         except AuthError as e:
-            yield format_sse_event(_format_single_line_text(str(e)), event="error")
+            yield format_sse_event(_format_single_line_text(str(e), settings=settings), event="error")
             return
 
         invalid_indexers = [idx for idx in indexer_ids if idx not in configured_indexers]
@@ -281,7 +390,7 @@ async def multiple_indexers_event_generator(
         if invalid_indexers:
             for invalid_id in invalid_indexers:
                 yield format_sse_event(
-                    f"{_format_single_line_text(invalid_id)}: Indexer not found or not configured",
+                    f"{_format_single_line_text(invalid_id, settings=settings)}: Indexer not found or not configured",
                     event="indexer_error",
                 )
             logger.warning(
@@ -308,7 +417,9 @@ async def multiple_indexers_event_generator(
             categories=categories,
             force=force,
         ) as result_queue:
-            async for event in process_results_queue(result_queue, set(valid_indexers), deduplicator):
+            async for event in process_results_queue(
+                result_queue, set(valid_indexers), deduplicator, settings=settings
+            ):
                 if isinstance(event, dict):
                     stats = event
                     break
@@ -332,19 +443,22 @@ async def single_indexer_event_generator(
     query: str,
     categories: list[str] | None = None,
     force: bool = False,
+    *,
+    settings: Settings | None = None,
 ) -> AsyncGenerator[str | bytes, None]:
     """Stream results from a single indexer."""
     try:
         try:
-            jackett_cookie, configured_indexers = await ensure_jackett_auth_and_indexers()
+            auth_kwargs: dict[str, Any] = {"settings": settings} if settings is not None else {}
+            jackett_cookie, configured_indexers = await ensure_jackett_auth_and_indexers(**auth_kwargs)
         except AuthError as e:
-            yield format_sse_event(_format_single_line_text(str(e)), event="error")
+            yield format_sse_event(_format_single_line_text(str(e), settings=settings), event="error")
             return
 
         if indexer_id not in configured_indexers:
             logger.error(f"Indexer not found: {indexer_id!r}")
             yield format_sse_event(
-                f"Indexer '{_format_single_line_text(indexer_id)}' not found or not configured",
+                f"Indexer '{_format_single_line_text(indexer_id, settings=settings)}' not found or not configured",
                 event="error",
             )
             return
@@ -358,7 +472,7 @@ async def single_indexer_event_generator(
             categories=categories,
             force=force,
         ) as result_queue:
-            async for event in process_results_queue(result_queue, {indexer_id}, is_single=True):
+            async for event in process_results_queue(result_queue, {indexer_id}, is_single=True, settings=settings):
                 if isinstance(event, dict):
                     stats = event
                     break

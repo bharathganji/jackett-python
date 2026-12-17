@@ -73,7 +73,7 @@ def test_in_memory_indexer_cache_hit_avoids_diskcache_get_and_falls_back_on_expi
 def test_empty_diskcache_instance_is_not_treated_as_falsy(tmp_path: Path) -> None:
     real_cache = Cache(str(tmp_path / "empty_diskcache"))
     try:
-        assert len(real_cache) == 0
+        assert not real_cache
         payload: list[DetailedIndexer] = [{"id": "yts", "site_link": "https://yts.mx/", "categories": ["Movies"]}]
         with patch.object(cache_module, "cache", real_cache):
             assert cache_module.set_detailed_configured_indexers_in_cache(payload) is True
@@ -225,3 +225,26 @@ def test_close_cache_closes_handle_and_is_idempotent() -> None:
     with patch.object(cache_module, "cache", failing_cache):
         cache_module.close_cache()
         assert cache_module.cache is cache_module._UNSET
+
+
+def test_set_stale_fallback_indexers_in_memory_skips_diskcache_and_uses_short_ttl() -> None:
+    mock_cache = MagicMock()
+    payload: list[DetailedIndexer] = [{"id": "1337x", "site_link": "https://1337x.to/", "categories": ["Movies"]}]
+
+    with patch.object(cache_module, "cache", mock_cache):
+        cache_module.set_stale_fallback_indexers_in_memory(payload, ttl_seconds=15.0)
+        mock_cache.set.assert_not_called()
+
+        assert cache_module.get_detailed_configured_indexers_from_cache() == payload
+        assert cache_module.get_configured_indexers_from_cache() == ["1337x"]
+
+        _, detailed_exp = cache_module._indexer_memory_cache[cache_module.CACHE_KEY_DETAILED]
+        _, simple_exp = cache_module._indexer_memory_cache[cache_module.CACHE_KEY]
+        assert 0.0 < (detailed_exp - time.monotonic()) <= 16.0
+        assert 0.0 < (simple_exp - time.monotonic()) <= 16.0
+
+        # ttl_seconds == 0 does not cache in memory at all
+        cache_module._indexer_memory_cache.clear()
+        cache_module.set_stale_fallback_indexers_in_memory(payload, ttl_seconds=0.0)
+        assert cache_module.CACHE_KEY_DETAILED not in cache_module._indexer_memory_cache
+        assert cache_module.CACHE_KEY not in cache_module._indexer_memory_cache

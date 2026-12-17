@@ -5,7 +5,7 @@ import time
 import orjson
 from fastapi import HTTPException
 
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.services.cache import (
     DetailedIndexer,
     get_configured_indexers_from_cache,
@@ -13,6 +13,7 @@ from app.services.cache import (
     get_stale_detailed_indexers_from_cache,
     set_configured_indexers_in_cache,
     set_detailed_configured_indexers_in_cache,
+    set_stale_fallback_indexers_in_memory,
 )
 from app.services.http_client import sanitize_error_text
 from app.services.jackett_client import (
@@ -40,8 +41,8 @@ def reset_refresh_cooldown() -> None:
     _indexers_lock = asyncio.Lock()
 
 
-def _format_single_line_text(text: str) -> str:
-    current_settings = get_settings()
+def _format_single_line_text(text: str, *, settings: Settings | None = None) -> str:
+    current_settings = settings or get_settings()
     return sanitize_error_text(
         text,
         api_key=current_settings.API_KEY,
@@ -90,35 +91,45 @@ async def _try_cached_detailed_indexers(
     return None
 
 
-async def _fetch_upstream_detailed_indexers_with_stale_fallback() -> list[DetailedIndexer]:
-    """Authenticate and fetch detailed indexers from Jackett, serving stale cache on failure."""
+async def _fetch_upstream_detailed_indexers_with_stale_fallback() -> tuple[list[DetailedIndexer], bool]:
+    """
+    Authenticate and fetch detailed indexers from Jackett, serving stale cache on failure.
+    Returns (indexers, is_stale).
+    """
     jackett_cookie = await get_jackett_cookie_cached()
     if not jackett_cookie:
         stale = await asyncio.to_thread(get_stale_detailed_indexers_from_cache)
         if stale is not None:
             logger.warning("Failed to retrieve Jackett cookie; serving stale cached indexers")
-            return stale
+            return stale, True
         raise HTTPException(status_code=500, detail="Failed to retrieve Jackett cookie")
 
     try:
-        return await get_detailed_configured_indexers(jackett_cookie)
+        fresh = await get_detailed_configured_indexers(jackett_cookie)
+        return fresh, False
     except (HTTPException, Exception) as exc:  # noqa: BLE001
         stale = await asyncio.to_thread(get_stale_detailed_indexers_from_cache)
         if stale is not None:
             logger.warning(f"Upstream indexer refresh failed ({type(exc).__name__}); serving stale cached indexers")
-            return stale
+            return stale, True
         raise
 
 
-async def load_detailed_indexers(refresh: bool = False) -> list[DetailedIndexer]:
+async def load_detailed_indexers(
+    refresh: bool = False,
+    *,
+    settings: Settings | None = None,
+) -> list[DetailedIndexer]:
     """
     Unified singleflight loader for detailed configured indexers with refresh cooldown and stale fallback.
     Offloads synchronous diskcache I/O via asyncio.to_thread.
-    Updates _last_refresh_time ONLY when refresh=True completes an upstream fetch.
+    Writes 24h caches and updates _last_refresh_time ONLY on fresh upstream fetches;
+    stale fallbacks are held in memory only for STALE_FALLBACK_RETRY_SECONDS without locking cooldown.
     """
     global _last_refresh_time
 
-    cooldown = get_settings().REFRESH_COOLDOWN_SECONDS
+    current_settings = settings or get_settings()
+    cooldown = current_settings.REFRESH_COOLDOWN_SECONDS
     cached = await _try_cached_detailed_indexers(refresh, cooldown, coalesced=False)
     if cached is not None:
         return cached
@@ -128,7 +139,16 @@ async def load_detailed_indexers(refresh: bool = False) -> list[DetailedIndexer]
         if cached is not None:
             return cached
 
-        detailed_indexers = await _fetch_upstream_detailed_indexers_with_stale_fallback()
+        detailed_indexers, is_stale = await _fetch_upstream_detailed_indexers_with_stale_fallback()
+
+        if is_stale:
+            retry_ttl = current_settings.STALE_FALLBACK_RETRY_SECONDS
+            logger.warning(
+                "Serving stale indexer fallback in memory only for %.1fs without overwriting 24h cache or cooldown",
+                retry_ttl,
+            )
+            await asyncio.to_thread(set_stale_fallback_indexers_in_memory, detailed_indexers, retry_ttl)
+            return detailed_indexers
 
         await asyncio.to_thread(set_detailed_configured_indexers_in_cache, detailed_indexers)
         simple_indexers = [indexer["id"] for indexer in detailed_indexers if "id" in indexer]
@@ -139,7 +159,10 @@ async def load_detailed_indexers(refresh: bool = False) -> list[DetailedIndexer]
         return detailed_indexers
 
 
-async def ensure_jackett_auth_and_indexers() -> tuple[str, set[str]]:
+async def ensure_jackett_auth_and_indexers(
+    *,
+    settings: Settings | None = None,
+) -> tuple[str, set[str]]:
     """
     Common helper for authentication and unified indexer fetching/caching.
     Returns (jackett_cookie, configured_indexers) or raises AuthError with a sanitized error message.
@@ -152,11 +175,11 @@ async def ensure_jackett_auth_and_indexers() -> tuple[str, set[str]]:
 
     if configured_indexers is None:
         try:
-            detailed_indexers = await load_detailed_indexers(refresh=False)
+            detailed_indexers = await load_detailed_indexers(refresh=False, settings=settings)
             configured_indexers = {indexer["id"] for indexer in detailed_indexers if "id" in indexer}
         except HTTPException as e:
             raw_detail = e.detail if isinstance(e.detail, str) else orjson.dumps(e.detail).decode()
-            safe_detail = _format_single_line_text(raw_detail) or INDEXER_FETCH_ERROR
+            safe_detail = _format_single_line_text(raw_detail, settings=settings) or INDEXER_FETCH_ERROR
             logger.error(f"Failed to fetch indexers: {safe_detail}")
             raise AuthError(safe_detail) from e
         except Exception as e:  # noqa: BLE001

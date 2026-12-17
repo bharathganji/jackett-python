@@ -6,6 +6,7 @@ import pytest
 from app.api import reset_refresh_cooldown
 from app.config import reset_settings_cache
 from app.services import cache as cache_module
+from app.services.download_clients import reset_download_client_state
 from app.services.jackett_client import (
     circuit_breaker,
     reset_auth_failure_cooldown,
@@ -49,6 +50,7 @@ def hermetic_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Ite
     reset_indexer_semaphore()
     reset_auth_failure_cooldown()
     reset_refresh_cooldown()
+    reset_download_client_state()
 
     yield
 
@@ -58,3 +60,4 @@ def hermetic_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Ite
     reset_indexer_semaphore()
     reset_auth_failure_cooldown()
     reset_refresh_cooldown()
+    reset_download_client_state()
