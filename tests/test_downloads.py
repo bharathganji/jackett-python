@@ -978,7 +978,15 @@ def test_send_downloads_qbittorrent_runs_concurrently_with_semaphore_bound_and_o
             await asyncio.sleep(0.05)
             if request.url.path.endswith("/fail"):
                 return httpx.Response(502, text="Upstream error")
-            return httpx.Response(200, content=SAMPLE_TORRENT_BYTES)
+            suffix = request.url.path.rsplit("/", 1)[-1].encode("ascii")
+            unique_torrent = (
+                b"d8:announce24:https://tracker.test/ann4:infod4:name"
+                + str(len(suffix)).encode("ascii")
+                + b":"
+                + suffix
+                + b"12:piece lengthi16384e6:pieces20:12345678901234567890ee"
+            )
+            return httpx.Response(200, content=unique_torrent)
         finally:
             active_fetches -= 1
 
@@ -1399,7 +1407,7 @@ def test_send_downloads_enforces_monotonic_batch_deadline(
         await asyncio.sleep(0.08)
         return httpx.Response(200, text="Ok.")
 
-    items = [{"id": f"d-{i}", "magnet_uri": SAMPLE_MAGNET} for i in range(6)]
+    items = [{"id": f"d-{i}", "magnet_uri": f"magnet:?xt=urn:btih:{i + 1:040x}&dn=item-{i}"} for i in range(6)]
     with patch(
         "app.services.download_clients._create_download_http_client",
         side_effect=lambda timeout: _mock_async_client(slow_qb_handler),
@@ -1493,3 +1501,277 @@ async def test_download_clients_reject_remote_plaintext_http_urls_with_zero_outb
             await _transmission_rpc_call(mock_client, insecure_tr, {"method": "session-get"}, session_id=None)
     assert outbound_requests == []
     reset_download_client_state()
+
+
+@pytest.mark.asyncio
+async def test_torrent_proxy_stream_cleanup_unstarted_error_timeout_and_cancellation() -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.config import get_settings
+    from app.services.torrent_proxy import (
+        ManagedTorrentStream,
+        TorrentTimeoutError,
+        _close_stream_resources,
+        open_jackett_torrent_stream,
+    )
+
+    # 1. _close_stream_resources closes owned_client even when response.aclose() raises
+    bad_response = MagicMock(spec=httpx.Response)
+    bad_response.aclose = AsyncMock(side_effect=RuntimeError("boom"))
+    owned_client = MagicMock(spec=httpx.AsyncClient)
+    owned_client.aclose = AsyncMock()
+    with pytest.raises(RuntimeError, match="boom"):
+        await _close_stream_resources(bad_response, owned_client)
+    owned_client.aclose.assert_awaited_once()
+
+    # 2. Unstarted ManagedTorrentStream.aclose() closes response and owned_client idempotently
+    async def dummy_gen() -> AsyncIterator[bytes]:
+        yield b"chunk"
+
+    resp_mock = MagicMock(spec=httpx.Response)
+    resp_mock.aclose = AsyncMock()
+    client_mock = MagicMock(spec=httpx.AsyncClient)
+    client_mock.aclose = AsyncMock()
+    managed = ManagedTorrentStream(dummy_gen(), response=resp_mock, owned_client=client_mock)  # type: ignore[arg-type]
+    await managed.aclose()
+    await managed.aclose()
+    resp_mock.aclose.assert_awaited_once()
+    client_mock.aclose.assert_awaited_once()
+
+    # 3. Mid-stream TimeoutError converts to TorrentTimeoutError and closes upstream
+    stream_closed = False
+
+    class SlowSecondChunkStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"d8:announce1:a4:infod4:name1:xee" + (b"x" * 100)
+            await asyncio.sleep(5.0)
+            yield b"never"
+
+        async def aclose(self) -> None:
+            nonlocal stream_closed
+            stream_closed = True
+
+    def slow_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=SlowSecondChunkStream(), headers={"Content-Type": "application/x-bittorrent"})
+
+    settings_short = get_settings().model_copy(update={"TORRENT_PROXY_TIMEOUT_SECONDS": 0.15})
+    result = await open_jackett_torrent_stream(
+        f"{TEST_JACKETT_URL}/dl/tracker/slow",
+        settings=settings_short,
+        http_client=_mock_async_client(slow_handler),
+        chunk_size=16,
+    )
+    assert result.stream is not None
+    with pytest.raises(TorrentTimeoutError):
+        async for _ in result.stream:
+            pass
+    assert stream_closed is True
+
+    # 4. Cancellation during _pre_read_first_chunk still closes upstream response
+    cancel_closed = False
+
+    class BlockingFirstChunkStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            await asyncio.sleep(5.0)
+            yield b"never"
+
+        async def aclose(self) -> None:
+            nonlocal cancel_closed
+            cancel_closed = True
+
+    def cancel_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, stream=BlockingFirstChunkStream(), headers={"Content-Type": "application/x-bittorrent"}
+        )
+
+    task = asyncio.create_task(
+        open_jackett_torrent_stream(
+            f"{TEST_JACKETT_URL}/dl/tracker/cancel",
+            http_client=_mock_async_client(cancel_handler),
+        )
+    )
+    await asyncio.sleep(0.03)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cancel_closed is True
+
+
+@pytest.mark.asyncio
+async def test_probe_qbittorrent_runs_concurrently_coalesces_401_and_enforces_shared_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.download_clients import list_download_clients
+
+    monkeypatch.setenv("QBITTORRENT_URL", "http://qbittorrent:8080")
+    monkeypatch.setenv("QBITTORRENT_USERNAME", "admin")
+    monkeypatch.setenv("QBITTORRENT_PASSWORD", "secret")
+    monkeypatch.setenv("DOWNLOAD_CLIENT_TIMEOUT_SECONDS", "5.0")
+    reset_settings_cache()
+
+    login_calls = 0
+    active_meta = 0
+    max_active_meta = 0
+    authed = False
+
+    async def qb_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal login_calls, active_meta, max_active_meta, authed
+        path = request.url.path
+        if path == "/api/v2/auth/login":
+            login_calls += 1
+            authed = True
+            return httpx.Response(200, text="Ok.")
+        if path in ("/api/v2/torrents/categories", "/api/v2/torrents/tags", "/api/v2/app/defaultSavePath"):
+            if not authed:
+                return httpx.Response(403, text="Forbidden")
+            active_meta += 1
+            max_active_meta = max(max_active_meta, active_meta)
+            try:
+                await asyncio.sleep(0.05)
+                if path == "/api/v2/torrents/categories":
+                    return httpx.Response(200, json={"movies": {"name": "movies"}})
+                if path == "/api/v2/torrents/tags":
+                    return httpx.Response(500, text="err")  # best-effort fallback -> []
+                return httpx.Response(200, text="/downloads")
+            finally:
+                active_meta -= 1
+        return httpx.Response(404)
+
+    with patch(
+        "app.services.download_clients._create_download_http_client",
+        side_effect=lambda timeout: _mock_async_client(qb_handler),
+    ):
+        started = time.monotonic()
+        resp = await list_download_clients()
+        elapsed = time.monotonic() - started
+
+    assert len(resp.clients) == 1
+    info = resp.clients[0]
+    assert info.reachable is True
+    assert info.categories == ["movies"]
+    assert info.available_tags == []
+    assert info.default_save_path == "/downloads"
+    assert login_calls == 1
+    assert max_active_meta >= 2
+    assert elapsed < 0.14, f"Expected concurrent ~1 RTT (~50ms), took {elapsed:.3f}s"
+
+    # Slow metadata endpoints stop at the shared deadline
+    monkeypatch.setenv("DOWNLOAD_CLIENT_TIMEOUT_SECONDS", "0.08")
+    reset_settings_cache()
+    reset_download_client_state()
+
+    async def slow_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v2/auth/login":
+            return httpx.Response(200, text="Ok.")
+        await asyncio.sleep(0.5)
+        return httpx.Response(200, json={})
+
+    with patch(
+        "app.services.download_clients._create_download_http_client",
+        side_effect=lambda timeout: _mock_async_client(slow_handler),
+    ):
+        started_slow = time.monotonic()
+        slow_resp = await list_download_clients()
+        slow_elapsed = time.monotonic() - started_slow
+
+    assert slow_resp.clients[0].reachable is False
+    assert slow_elapsed < 0.35
+
+
+def test_qbittorrent_sid_cookie_never_leaks_to_transmission_on_same_host(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("QBITTORRENT_URL", "http://127.0.0.1:8080")
+    monkeypatch.setenv("QBITTORRENT_USERNAME", "admin")
+    monkeypatch.setenv("QBITTORRENT_PASSWORD", "secret")
+    monkeypatch.setenv("TRANSMISSION_URL", "http://127.0.0.1:9091/transmission/rpc")
+    reset_settings_cache()
+
+    transmission_cookies: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.port == 8080:
+            if request.url.path == "/api/v2/auth/login":
+                return httpx.Response(200, text="Ok.", headers={"Set-Cookie": "SID=secret_qb_sid; Path=/"})
+            if request.url.path == "/api/v2/torrents/categories":
+                return httpx.Response(200, json={})
+            if request.url.path == "/api/v2/torrents/tags":
+                return httpx.Response(200, json=[])
+            if request.url.path == "/api/v2/app/defaultSavePath":
+                return httpx.Response(200, text="/downloads")
+            return httpx.Response(200, text="Ok.")
+        # Transmission on same host, different port
+        transmission_cookies.append(request.headers.get("cookie", ""))
+        return httpx.Response(200, json={"result": "success", "arguments": {"rpc-version": 17}})
+
+    with patch(
+        "app.services.download_clients._create_download_http_client",
+        side_effect=lambda timeout: _mock_async_client(handler),
+    ):
+        resp = client.get("/downloads/clients", headers=AUTH_HEADERS)
+
+    assert resp.status_code == 200
+    assert transmission_cookies
+    assert all("SID=" not in cookie_hdr for cookie_hdr in transmission_cookies)
+
+
+def test_qbittorrent_send_uses_filtered_hashes_and_deduplicates_within_batch(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("QBITTORRENT_URL", "http://qbittorrent:8080")
+    monkeypatch.setenv("QBITTORRENT_USERNAME", "admin")
+    monkeypatch.setenv("QBITTORRENT_PASSWORD", "secret")
+    reset_settings_cache()
+
+    info_queries: list[str | None] = []
+    add_count = 0
+
+    def qb_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal add_count
+        if request.url.path == "/api/v2/auth/login":
+            return httpx.Response(200, text="Ok.")
+        if request.url.path == "/api/v2/torrents/info":
+            info_queries.append(request.url.params.get("hashes"))
+            return httpx.Response(200, json=[])
+        if request.url.path == "/api/v2/torrents/add":
+            add_count += 1
+            return httpx.Response(200, text="Ok.")
+        return httpx.Response(404)
+
+    def jackett_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=SAMPLE_TORRENT_BYTES)
+
+    with (
+        patch(
+            "app.services.download_clients._create_download_http_client",
+            side_effect=lambda timeout: _mock_async_client(qb_handler),
+        ),
+        patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(jackett_handler)),
+    ):
+        # Mixed batch with duplicate magnets AND duplicate .torrent URLs
+        resp = client.post(
+            "/downloads/send",
+            headers=AUTH_HEADERS,
+            json={
+                "client_id": "qbittorrent",
+                "items": [
+                    {"id": "m1", "magnet_uri": SAMPLE_MAGNET},
+                    {"id": "m2", "magnet_uri": SAMPLE_MAGNET},
+                    {"id": "t1", "title": "t1", "download_url": f"{TEST_JACKETT_URL}/dl/tracker/t1"},
+                    {"id": "t2", "title": "t2", "download_url": f"{TEST_JACKETT_URL}/dl/tracker/t2"},
+                ],
+            },
+        )
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["queued"] == 2
+    assert data["duplicates"] == 2
+    assert data["failed"] == 0
+    assert [r["status"] for r in data["results"]] == ["queued", "duplicate", "queued", "duplicate"]
+    assert add_count == 2
+    # Never call /api/v2/torrents/info without a non-empty hashes query parameter
+    assert len(info_queries) == 2
+    assert all(q and len(q) >= 40 for q in info_queries)

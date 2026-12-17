@@ -1,6 +1,8 @@
 import re
 from typing import Any
 
+from app.services.torznab import normalize_imdb_id
+
 MAX_DESCRIPTION_LENGTH = 1024
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -143,7 +145,7 @@ def trimmed_result(result: dict[str, Any]) -> dict[str, Any]:
         "UploadVolumeFactor": result.get("UploadVolumeFactor"),
         "MagnetUri": sanitized_magnet,
         "DownloadLink": sanitized_http_link,
-        "Imdb": result.get("Imdb"),
+        "Imdb": normalize_imdb_id(result.get("Imdb")),
         "TMDb": result.get("TMDb"),
         "TVDBId": result.get("TVDBId"),
         "Poster": sanitize_http_url(result.get("Poster")),

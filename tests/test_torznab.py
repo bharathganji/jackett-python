@@ -100,7 +100,7 @@ def test_parse_torznab_xml_maps_all_fields_into_trimmed_result_shape() -> None:
     assert normalized["InfoHash"] == "ABCDEF0123456789ABCDEF0123456789ABCDEF01"
     assert normalized["MagnetUri"].startswith("magnet:?xt=urn:btih:abcdef")
     assert normalized["DownloadLink"] == "https://jackett.test/dl/tracker/?file=tdk.torrent"
-    assert normalized["Imdb"] == 468569
+    assert normalized["Imdb"] == "tt0468569"
     assert normalized["TMDb"] == 155
     assert normalized["Year"] == 2008
     assert normalized["Category"] == [2000, 2045]
@@ -290,7 +290,7 @@ def test_search_id_only_movie_streams_torznab_results_and_normalizes_imdb_id(cli
     result_events = [json.loads(data) for ev, data in events if ev is None]
     assert len(result_events) == 1
     assert result_events[0]["Title"] == "The Dark Knight 2008 2160p BluRay"
-    assert result_events[0]["Imdb"] == 468569
+    assert result_events[0]["Imdb"] == "tt0468569"
     assert len(captured_urls) == 1
     assert captured_urls[0].path == "/api/v2.0/indexers/movie_idx/results/torznab/api"
     assert captured_urls[0].params["t"] == "movie"
@@ -428,3 +428,263 @@ async def test_get_indexers_exposes_cached_search_capabilities(client: TestClien
         "movie_search": ["imdbid", "q", "tmdbid"],
         "tv_search": ["ep", "q", "season", "tvdbid"],
     }
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be"])
+def test_parse_torznab_xml_rejects_dtd_and_entities_across_multibyte_encodings(encoding: str) -> None:
+    xml_text = (
+        '<?xml version="1.0"?>'
+        '<!DOCTYPE rss [<!ENTITY xxe "INERT_MARKER">]>'
+        '<rss version="2.0"><channel><item><title>&xxe;</title></item></channel></rss>'
+    )
+    payload = xml_text.encode(encoding)
+    with pytest.raises(TorznabParseError, match="Unsafe XML declaration rejected from Torznab API"):
+        parse_torznab_xml(payload, "utf_idx")
+
+
+def test_parse_torznab_xml_rejects_utf32_dtd_payload() -> None:
+    xml_text = (
+        '<?xml version="1.0"?>'
+        '<!DOCTYPE rss [<!ENTITY xxe "INERT_MARKER">]>'
+        '<rss version="2.0"><channel><item><title>&xxe;</title></item></channel></rss>'
+    )
+    with pytest.raises(TorznabParseError):
+        parse_torznab_xml(xml_text.encode("utf-32"), "utf32_idx")
+
+
+def test_parse_torznab_xml_maps_malformed_xml_to_parse_error() -> None:
+    with pytest.raises(TorznabParseError, match="Invalid XML response from Torznab API"):
+        parse_torznab_xml(b"<rss><channel><item></rss>", "broken_idx")
+
+
+def test_search_route_rejects_utf16le_dtd_torznab_payload(client: TestClient) -> None:
+    utf16_payload = (
+        '<?xml version="1.0" encoding="UTF-16"?>'
+        '<!DOCTYPE rss [<!ENTITY marker "INERT_ENTITY">]>'
+        '<rss version="2.0"><channel><item><title>&marker;</title></item></channel></rss>'
+    ).encode("utf-16-le")
+    # Prepend UTF-16LE BOM so Expat auto-detects UTF-16LE
+    utf16_with_bom = b"\xff\xfe" + utf16_payload
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=utf16_with_bom, headers={"Content-Type": "application/rss+xml"})
+
+    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    cache_module.set_detailed_configured_indexers_in_cache(
+        [
+            {
+                "id": "utf16_idx",
+                "site_link": "https://utf16.test",
+                "categories": ["Movies"],
+                "search_capabilities": {
+                    "search": ["q"],
+                    "movie_search": ["imdbid", "q", "tmdbid", "year"],
+                    "tv_search": [],
+                },
+            }
+        ]
+    )
+
+    with (
+        patch(
+            "app.api.streaming.ensure_jackett_auth_and_indexers",
+            new_callable=AsyncMock,
+            return_value=("cookie", {"utf16_idx"}),
+        ),
+        patch("app.services.jackett_client.get_http_client", return_value=mock_http),
+    ):
+        response = client.get("/search/utf16_idx?search_type=movie&imdb_id=tt0468569", headers=AUTH_HEADERS)
+
+    assert response.status_code == 200
+    events = _parse_sse_response_text(response.text)
+    error_events = [data for ev, data in events if ev == "indexer_error"]
+    assert len(error_events) == 1
+    assert "Unsafe XML declaration" in error_events[0]
+
+
+def test_inferred_capabilities_include_tmdbid_for_non_potato_movies_and_imdbid_tmdbid_for_tv() -> None:
+    caps = parse_indexer_search_capabilities(
+        {"potatoenabled": False},
+        categories=["Movies", "TV"],
+    )
+    assert caps.get("movie_search") == ["imdbid", "q", "tmdbid", "year"]
+    assert caps.get("tv_search") == ["ep", "imdbid", "q", "season", "tmdbid", "tvdbid"]
+    assert indexer_supports_structured_search(
+        caps,
+        StructuredSearchParams(search_type="movie", tmdb_id="155"),
+        "",
+    )
+    assert indexer_supports_structured_search(
+        caps,
+        StructuredSearchParams(search_type="tvsearch", imdb_id="tt0903747"),
+        "",
+    )
+
+
+def test_synthesize_fallback_text_query_imdb_priority_and_numeric_id_suppression() -> None:
+    # Empty query with IMDb ID puts IMDb ID before year/episode tokens
+    assert (
+        synthesize_fallback_text_query("", StructuredSearchParams(search_type="movie", imdb_id="tt0468569", year=2008))
+        == "tt0468569 2008"
+    )
+    assert (
+        synthesize_fallback_text_query(
+            "", StructuredSearchParams(search_type="tvsearch", imdb_id="tt0903747", season=1, ep=1)
+        )
+        == "tt0903747 S01E01"
+    )
+    # Numeric-only TMDb/TVDB without a text title returns "" to avoid noisy JSON fallback
+    assert (
+        synthesize_fallback_text_query("", StructuredSearchParams(search_type="movie", tmdb_id="155", year=2008)) == ""
+    )
+    assert (
+        synthesize_fallback_text_query("", StructuredSearchParams(search_type="tvsearch", tvdb_id="81189", season=1))
+        == ""
+    )
+    # With a title present, numeric IDs do not block fallback
+    assert (
+        synthesize_fallback_text_query(
+            "Inception", StructuredSearchParams(search_type="movie", tmdb_id="27205", year=2010)
+        )
+        == "Inception 2010"
+    )
+
+
+def test_imdb_normalization_and_search_route_validation(client: TestClient) -> None:
+    from app.services.torznab import normalize_imdb_id
+
+    assert normalize_imdb_id(68646) == "tt0068646"
+    assert normalize_imdb_id("68646") == "tt0068646"
+    assert normalize_imdb_id("TT68646") == "tt0068646"
+    assert normalize_imdb_id("tt0068646") == "tt0068646"
+    assert normalize_imdb_id("tt12345678") == "tt12345678"
+    assert normalize_imdb_id("0000000") is None
+    assert normalize_imdb_id("1234") is None
+    assert normalize_imdb_id("12345678901") is None
+    assert normalize_imdb_id(0) is None
+    assert normalize_imdb_id(True) is None
+
+    assert trimmed_result({"Title": "Godfather", "Imdb": 68646})["Imdb"] == "tt0068646"
+    assert "Imdb" not in trimmed_result({"Title": "Invalid", "Imdb": "0000000"})
+
+    # Reject non-positive, <5 digits, >10 digits with HTTP 400
+    for bad_imdb in ("tt0000000", "00000", "tt1234", "tt12345678901"):
+        resp = client.get(f"/search?search_type=movie&imdb_id={bad_imdb}", headers=AUTH_HEADERS)
+        assert resp.status_code == 400, f"Expected 400 for imdb_id={bad_imdb}"
+
+    # Accept 5-digit IMDb ID and zero-pad to 7 digits in Torznab request
+    captured_urls: list[httpx.URL] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_urls.append(request.url)
+        return httpx.Response(200, content=SAMPLE_TORZNAB_RSS, headers={"Content-Type": "application/rss+xml"})
+
+    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    cache_module.set_detailed_configured_indexers_in_cache(
+        [
+            {
+                "id": "movie_idx",
+                "site_link": "https://movie.test",
+                "categories": ["Movies"],
+                "search_capabilities": {
+                    "search": ["q"],
+                    "movie_search": ["imdbid", "q", "tmdbid", "year"],
+                    "tv_search": [],
+                },
+            }
+        ]
+    )
+    with (
+        patch(
+            "app.api.streaming.ensure_jackett_auth_and_indexers",
+            new_callable=AsyncMock,
+            return_value=("cookie", {"movie_idx"}),
+        ),
+        patch("app.services.jackett_client.get_http_client", return_value=mock_http),
+    ):
+        resp = client.get("/search?search_type=movie&imdb_id=tt68646", headers=AUTH_HEADERS)
+    assert resp.status_code == 200
+    assert captured_urls[0].params["imdbid"] == "tt0068646"
+
+
+@pytest.mark.asyncio
+async def test_negative_torznab_cache_avoids_repeat_unsupported_calls_and_clears_on_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.api.indexers import load_detailed_indexers
+    from app.services.jackett_client import _fetch_structured_with_fallback
+
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path.endswith("/results/torznab/api"):
+            return httpx.Response(
+                200,
+                content=b'<?xml version="1.0"?><error code="201" description="Incorrect parameter"/>',
+                headers={"Content-Type": "application/xml"},
+            )
+        return httpx.Response(
+            200,
+            content=json.dumps({"Results": [{"Title": "Fallback Hit"}]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+
+    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    from app.services.torznab import IndexerSearchCapabilities
+
+    caps_snapshot: dict[str, IndexerSearchCapabilities] = {
+        "neg_idx": {
+            "search": ["q"],
+            "movie_search": ["imdbid", "q", "tmdbid", "year"],
+            "tv_search": [],
+        }
+    }
+    structured = StructuredSearchParams(search_type="movie", imdb_id="tt0468569")
+
+    # First call hits Torznab -> 201 parameter error -> falls back to JSON and records negative cache
+    res1 = await _fetch_structured_with_fallback(
+        "neg_idx", "The Dark Knight", "cookie", structured, client=mock_http, capabilities_snapshot=caps_snapshot
+    )
+    assert res1 == [{"Title": "Fallback Hit"}]
+    assert calls == [
+        "/api/v2.0/indexers/neg_idx/results/torznab/api",
+        "/api/v2.0/indexers/neg_idx/results",
+    ]
+
+    # Second call with same param scope skips Torznab entirely
+    calls.clear()
+    res2 = await _fetch_structured_with_fallback(
+        "neg_idx", "The Dark Knight", "cookie", structured, client=mock_http, capabilities_snapshot=caps_snapshot
+    )
+    assert res2 == [{"Title": "Fallback Hit"}]
+    assert calls == ["/api/v2.0/indexers/neg_idx/results"]
+
+    # Different param scope (tmdbid) is NOT blocked by parameter-level 201 on imdbid
+    calls.clear()
+    res3 = await _fetch_structured_with_fallback(
+        "neg_idx",
+        "The Dark Knight",
+        "cookie",
+        StructuredSearchParams(search_type="movie", tmdb_id="155"),
+        client=mock_http,
+        capabilities_snapshot=caps_snapshot,
+    )
+    assert res3 == [{"Title": "Fallback Hit"}]
+    assert calls[0] == "/api/v2.0/indexers/neg_idx/results/torznab/api"
+
+    # Fresh indexer reload via load_detailed_indexers clears negative cache
+    with (
+        patch("app.api.indexers.get_detailed_configured_indexers_from_cache", return_value=None),
+        patch("app.api.indexers.get_jackett_cookie_cached", new_callable=AsyncMock, return_value="cookie"),
+        patch(
+            "app.api.indexers.get_detailed_configured_indexers",
+            new_callable=AsyncMock,
+            return_value=[{"id": "neg_idx", "site_link": "https://neg.test", "categories": ["Movies"]}],
+        ),
+        patch("app.api.indexers.set_detailed_configured_indexers_in_cache"),
+        patch("app.api.indexers.set_configured_indexers_in_cache"),
+    ):
+        await load_detailed_indexers()
+
+    assert not cache_module.is_torznab_query_unsupported_in_cache("neg_idx", "movie", ("imdbid",))

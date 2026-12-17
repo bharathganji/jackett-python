@@ -1,9 +1,12 @@
 import base64
 import hashlib
+import math
 import posixpath
 import re
 from typing import Any
 from urllib.parse import parse_qs, urlparse
+
+from app.services.bencode import find_bencoded_info_span
 
 _HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _B32_RE = re.compile(r"^[A-Za-z2-7]{32}$")
@@ -117,62 +120,24 @@ def extract_magnet_infohash(magnet_uri: str | None) -> str | None:
     return None
 
 
-def _bencode_skip(data: bytes, idx: int, depth: int = 0) -> int:
-    """Advance past a single bencoded value starting at idx, returning the next index."""
-    if depth > 64 or idx >= len(data):
-        raise ValueError("Invalid bencode")
-    token = data[idx : idx + 1]
-    if token == b"i":
-        end = data.index(b"e", idx + 1)
-        return end + 1
-    if token == b"l":
-        pos = idx + 1
-        while pos < len(data) and data[pos : pos + 1] != b"e":
-            pos = _bencode_skip(data, pos, depth + 1)
-        if pos >= len(data):
-            raise ValueError("Unterminated bencode list")
-        return pos + 1
-    if token == b"d":
-        pos = idx + 1
-        while pos < len(data) and data[pos : pos + 1] != b"e":
-            pos = _bencode_skip(data, pos, depth + 1)
-            pos = _bencode_skip(data, pos, depth + 1)
-        if pos >= len(data):
-            raise ValueError("Unterminated bencode dict")
-        return pos + 1
-    colon = data.index(b":", idx)
-    length = int(data[idx:colon])
-    if length < 0 or colon + 1 + length > len(data):
-        raise ValueError("Invalid bencode string length")
-    return colon + 1 + length
-
-
 def extract_torrent_bytes_infohash(payload: bytes) -> str | None:
     """Compute lowercase BitTorrent v1 SHA-1 info_hash from raw bencoded .torrent bytes."""
-    if not payload or not payload.startswith(b"d"):
-        return None
     try:
-        pos = 1
-        while pos < len(payload) and payload[pos : pos + 1] != b"e":
-            colon = payload.index(b":", pos)
-            key_len = int(payload[pos:colon])
-            key_start = colon + 1
-            key_end = key_start + key_len
-            key = payload[key_start:key_end]
-            val_start = key_end
-            val_end = _bencode_skip(payload, val_start)
-            if key == b"info":
-                return hashlib.sha1(payload[val_start:val_end], usedforsecurity=False).hexdigest().lower()
-            pos = val_end
-    except (ValueError, IndexError):
+        span = find_bencoded_info_span(payload)
+    except ValueError:
         return None
-    return None
+    if span is None:
+        return None
+    start, end = span
+    return hashlib.sha1(payload[start:end], usedforsecurity=False).hexdigest().lower()
 
 
 def _clamp_progress(value: Any) -> float:
     try:
         num = float(value)
     except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(num):
         return 0.0
     if num < 0.0:
         return 0.0

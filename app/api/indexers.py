@@ -1,13 +1,14 @@
 import asyncio
+import json
 import logging
 import time
 
-import orjson
 from fastapi import HTTPException
 
 from app.config import Settings, get_settings
 from app.services.cache import (
     DetailedIndexer,
+    clear_torznab_negative_cache,
     get_configured_indexers_from_cache,
     get_detailed_configured_indexers_from_cache,
     get_stale_detailed_indexers_from_cache,
@@ -153,6 +154,7 @@ async def load_detailed_indexers(
         await asyncio.to_thread(set_detailed_configured_indexers_in_cache, detailed_indexers)
         simple_indexers = [indexer["id"] for indexer in detailed_indexers if "id" in indexer]
         await asyncio.to_thread(set_configured_indexers_in_cache, simple_indexers)
+        clear_torznab_negative_cache()
         if refresh:
             _last_refresh_time = time.monotonic()
 
@@ -178,7 +180,11 @@ async def ensure_jackett_auth_and_indexers(
             detailed_indexers = await load_detailed_indexers(refresh=False, settings=settings)
             configured_indexers = {indexer["id"] for indexer in detailed_indexers if "id" in indexer}
         except HTTPException as e:
-            raw_detail = e.detail if isinstance(e.detail, str) else orjson.dumps(e.detail).decode()
+            raw_detail = (
+                e.detail
+                if isinstance(e.detail, str)
+                else json.dumps(e.detail, separators=(",", ":"), ensure_ascii=False)
+            )
             safe_detail = _format_single_line_text(raw_detail, settings=settings) or INDEXER_FETCH_ERROR
             logger.error(f"Failed to fetch indexers: {safe_detail}")
             raise AuthError(safe_detail) from e

@@ -1,14 +1,15 @@
 import asyncio
+import json
 import logging
 from collections.abc import AsyncGenerator, AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from typing import Any
 
-import orjson
 from pydantic import BaseModel
 
 from app.api.indexers import AuthError, _format_single_line_text, ensure_jackett_auth_and_indexers
 from app.config import Settings, get_settings
+from app.services.cache import get_all_indexer_search_capabilities_from_cache
 from app.services.jackett_client import stream_jackett_results_for_indexer
 from app.services.torznab import StructuredSearchParams
 from app.services.utils import ResultDeduplicator, trimmed_result
@@ -49,14 +50,15 @@ def format_sse_event(data: str, event: str | None = None) -> str:
 
 def format_sse_result_bytes(result_data: dict[str, Any]) -> bytes:
     """
-    Frame a compact JSON result payload directly as UTF-8 SSE bytes without decoding or line-splitting.
-    Compact orjson.dumps output contains zero raw CR or LF bytes, preserving SSE frame safety.
+    Frame a compact JSON result payload directly as UTF-8 SSE bytes without line-splitting.
+    Compact json.dumps output contains zero raw CR or LF bytes, preserving SSE frame safety.
     """
-    return b"data: " + orjson.dumps(result_data) + b"\n\n"
+    encoded = json.dumps(result_data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return b"data: " + encoded + b"\n\n"
 
 
 def _format_search_complete(payload: SearchCompletePayload) -> str:
-    encoded = orjson.dumps(payload.model_dump(exclude_none=True)).decode()
+    encoded = json.dumps(payload.model_dump(exclude_none=True), separators=(",", ":"), ensure_ascii=False)
     return format_sse_event(encoded, event="search_complete")
 
 
@@ -83,6 +85,7 @@ async def managed_indexer_tasks(
         extra_kwargs["force"] = True
     if structured is not None and structured.is_structured:
         extra_kwargs["structured"] = structured
+        extra_kwargs["capabilities_snapshot"] = await asyncio.to_thread(get_all_indexer_search_capabilities_from_cache)
     tasks: list[asyncio.Task[None]] = [
         asyncio.create_task(
             stream_jackett_results_for_indexer(indexer_id, query, result_queue, jackett_cookie, **extra_kwargs)

@@ -2,13 +2,15 @@ import asyncio
 import logging
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
+from typing import Self
 from urllib.parse import unquote, urljoin, urlparse
 
 import httpx
 
 from app.config import Settings, get_settings
+from app.services.bencode import find_bencoded_info_span
 from app.services.http_client import create_cookieless_jar, get_torrent_proxy_client, redact_url
 from app.services.utils import sanitize_http_url, sanitize_magnet_uri
 
@@ -16,7 +18,6 @@ logger = logging.getLogger(__name__)
 
 MAX_REDIRECT_HOPS = 3
 MAX_FILENAME_LENGTH = 180
-MAX_BENCODE_DEPTH = 64
 STREAM_CHUNK_SIZE = 65536
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._ -]+")
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -172,95 +173,14 @@ def _validate_torrent_content_type(response: httpx.Response) -> None:
         raise TorrentFetchError(f"Upstream Jackett returned non-torrent content type: {media_type}")
 
 
-def _parse_bencode_int(data: bytes, pos: int) -> int:
-    end = data.find(b"e", pos + 1)
-    if end == -1:
-        raise ValueError("Unterminated bencode integer")
-    num_bytes = data[pos + 1 : end]
-    if not num_bytes or num_bytes == b"-" or num_bytes == b"-0":
-        raise ValueError("Invalid bencode integer")
-    digits = num_bytes[1:] if num_bytes.startswith(b"-") else num_bytes
-    if not digits.isdigit() or (len(digits) > 1 and digits.startswith(b"0")):
-        raise ValueError("Malformed bencode integer")
-    return end + 1
-
-
-def _parse_bencode_bytes_span(data: bytes, pos: int) -> tuple[int, int, int]:
-    colon = data.find(b":", pos)
-    if colon == -1:
-        raise ValueError("Missing bencode string length delimiter")
-    length_bytes = data[pos:colon]
-    if not length_bytes or not length_bytes.isdigit() or (len(length_bytes) > 1 and length_bytes.startswith(b"0")):
-        raise ValueError("Invalid bencode string length")
-    length = int(length_bytes)
-    start = colon + 1
-    end = start + length
-    if end > len(data):
-        raise ValueError("Truncated bencode byte string")
-    return start, end, end
-
-
-def _parse_bencode_list(data: bytes, pos: int, depth: int) -> int:
-    if depth >= MAX_BENCODE_DEPTH:
-        raise ValueError("Bencode nesting depth exceeded")
-    pos += 1
-    while pos < len(data) and data[pos] != 0x65:  # 'e'
-        pos = _parse_bencode_value(data, pos, depth + 1)
-    if pos >= len(data):
-        raise ValueError("Unterminated bencode list")
-    return pos + 1
-
-
-def _parse_bencode_dict(data: bytes, pos: int, depth: int) -> int:
-    if depth >= MAX_BENCODE_DEPTH:
-        raise ValueError("Bencode nesting depth exceeded")
-    pos += 1
-    while pos < len(data) and data[pos] != 0x65:  # 'e'
-        _, _, pos = _parse_bencode_bytes_span(data, pos)
-        pos = _parse_bencode_value(data, pos, depth + 1)
-    if pos >= len(data):
-        raise ValueError("Unterminated bencode dict")
-    return pos + 1
-
-
-def _parse_bencode_value(data: bytes, pos: int, depth: int) -> int:
-    if pos >= len(data):
-        raise ValueError("Unexpected end of bencode payload")
-    token = data[pos]
-    if token == 0x69:  # 'i'
-        return _parse_bencode_int(data, pos)
-    if token == 0x6C:  # 'l'
-        return _parse_bencode_list(data, pos, depth)
-    if token == 0x64:  # 'd'
-        return _parse_bencode_dict(data, pos, depth)
-    if 0x30 <= token <= 0x39:  # '0'-'9'
-        _, _, next_pos = _parse_bencode_bytes_span(data, pos)
-        return next_pos
-    raise ValueError("Invalid bencode token")
-
-
 def validate_bencoded_torrent(payload: bytes) -> None:
     """Validate that payload is a complete bencoded dictionary containing a top-level 'info' dictionary."""
-    if not payload or payload[0] != 0x64:  # 'd'
-        raise TorrentFetchError("Upstream Jackett response is not a valid .torrent file")
-
-    has_info_dict = False
     try:
-        pos = 1
-        while pos < len(payload) and payload[pos] != 0x65:  # 'e'
-            key_start, key_end, val_pos = _parse_bencode_bytes_span(payload, pos)
-            if val_pos >= len(payload):
-                raise ValueError("Missing value for bencode dict key")
-            if payload[key_start:key_end] == b"info" and payload[val_pos] == 0x64:  # 'd'
-                has_info_dict = True
-            pos = _parse_bencode_value(payload, val_pos, depth=1)
-
-        if pos != len(payload) - 1 or payload[pos] != 0x65:
-            raise ValueError("Unterminated or trailing data in bencode torrent")
+        info_span = find_bencoded_info_span(payload)
     except ValueError as exc:
         raise TorrentFetchError("Upstream Jackett response is not a valid .torrent file") from exc
 
-    if not has_info_dict:
+    if info_span is None:
         raise TorrentFetchError("Upstream Jackett response is missing a valid torrent info dictionary")
 
 
@@ -349,25 +269,24 @@ async def _send_single_hop(
                 raise TorrentFetchError(f"Upstream Jackett returned HTTP {status_code}")
 
             _validate_torrent_content_type(response)
-            return response, None, None
+            result_response = response
+            response = None
+            return result_response, None, None
     except (TorrentUrlValidationError, TorrentTooLargeError, TorrentTimeoutError, TorrentFetchError):
-        if response is not None:
-            await response.aclose()
         raise
     except (httpx.TimeoutException, TimeoutError) as exc:
-        if response is not None:
-            await response.aclose()
         logger.warning("Upstream Jackett torrent fetch timed out for %s", redact_url(current_url))
         raise TorrentTimeoutError("Timed out fetching torrent file from Jackett") from exc
     except httpx.HTTPError as exc:
-        if response is not None:
-            await response.aclose()
         logger.warning(
             "Upstream Jackett torrent fetch failed for %s (%s)",
             redact_url(current_url),
             type(exc).__name__,
         )
         raise TorrentFetchError("Failed to fetch torrent file from Jackett") from exc
+    finally:
+        if response is not None:
+            await response.aclose()
 
 
 async def _send_with_redirects(
@@ -517,7 +436,7 @@ async def _pre_read_first_chunk(
     return initial_bytes, exhausted
 
 
-async def _single_chunk_stream(payload: bytes) -> AsyncIterator[bytes]:
+async def _single_chunk_stream(payload: bytes) -> AsyncGenerator[bytes, None]:
     yield payload
 
 
@@ -525,21 +444,68 @@ async def _close_stream_resources(
     response: httpx.Response | None,
     owned_client: httpx.AsyncClient | None,
 ) -> None:
-    if response is not None:
-        await response.aclose()
-    if owned_client is not None:
-        await owned_client.aclose()
+    try:
+        if response is not None:
+            await response.aclose()
+    finally:
+        if owned_client is not None:
+            await owned_client.aclose()
+
+
+class ManagedTorrentStream(AsyncIterator[bytes]):
+    """Closeable async byte stream that guarantees idempotent cleanup even if never iterated."""
+
+    def __init__(
+        self,
+        generator: AsyncGenerator[bytes, None],
+        response: httpx.Response | None = None,
+        owned_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self._generator = generator
+        self._response = response
+        self._owned_client = owned_client
+        self._closed = False
+
+    def __aiter__(self) -> Self:
+        return self
+
+    async def __anext__(self) -> bytes:
+        try:
+            return await anext(self._generator)
+        except StopAsyncIteration:
+            await self.aclose()
+            raise
+        except BaseException:
+            await self.aclose()
+            raise
+
+    async def _close_resources(self) -> None:
+        response = self._response
+        owned_client = self._owned_client
+        self._response = None
+        self._owned_client = None
+        if response is not None or owned_client is not None:
+            await _close_stream_resources(response, owned_client)
+
+    async def aclose(self) -> None:
+        """Idempotently close the underlying generator, upstream response, and temporary HTTP client."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            await self._generator.aclose()
+        finally:
+            await self._close_resources()
 
 
 async def _stream_remaining_chunks(
     first_chunk: bytes,
     byte_iter: AsyncIterator[bytes],
-    response: httpx.Response,
-    owned_client: httpx.AsyncClient | None,
     max_bytes: int,
     deadline: float,
     redacted_url: str,
-) -> AsyncIterator[bytes]:
+    on_close: Callable[[], Awaitable[None]],
+) -> AsyncGenerator[bytes, None]:
     """Yield pre-read first chunk followed by remaining upstream chunks with size/deadline enforcement."""
     total_bytes = len(first_chunk)
     try:
@@ -554,6 +520,16 @@ async def _stream_remaining_chunks(
                     chunk = await anext(byte_iter)
             except StopAsyncIteration:
                 break
+            except (httpx.TimeoutException, TimeoutError) as exc:
+                logger.warning("Upstream Jackett torrent stream timed out for %s", redacted_url)
+                raise TorrentTimeoutError("Timed out fetching torrent file from Jackett") from exc
+            except httpx.HTTPError as exc:
+                logger.warning(
+                    "Upstream Jackett torrent stream failed for %s (%s)",
+                    redacted_url,
+                    type(exc).__name__,
+                )
+                raise TorrentFetchError("Failed to fetch torrent file from Jackett") from exc
             if not chunk:
                 continue
             total_bytes += len(chunk)
@@ -566,7 +542,7 @@ async def _stream_remaining_chunks(
                 raise TorrentTooLargeError(f"Torrent file exceeds maximum allowed size of {max_bytes} bytes")
             yield chunk
     finally:
-        await _close_stream_resources(response, owned_client)
+        await on_close()
 
 
 async def open_jackett_torrent_stream(
@@ -597,6 +573,7 @@ async def open_jackett_torrent_stream(
         active_client = owned_client
 
     response: httpx.Response | None = None
+    handed_off = False
     try:
         response, magnet_uri = await _send_with_redirects(
             active_client,
@@ -605,7 +582,6 @@ async def open_jackett_torrent_stream(
             deadline,
         )
         if magnet_uri is not None:
-            await _close_stream_resources(None, owned_client)
             return TorrentStreamResult(magnet_uri=magnet_uri)
 
         assert response is not None
@@ -613,31 +589,38 @@ async def open_jackett_torrent_stream(
         byte_iter = response.aiter_bytes(chunk_size=chunk_size)
         first_chunk, exhausted = await _pre_read_first_chunk(byte_iter, max_bytes, chunk_size, deadline)
         if exhausted:
-            await _close_stream_resources(response, owned_client)
-            return TorrentStreamResult(stream=_single_chunk_stream(first_chunk))
+            return TorrentStreamResult(stream=ManagedTorrentStream(_single_chunk_stream(first_chunk)))
 
-        stream = _stream_remaining_chunks(
+        stream_ref: list[ManagedTorrentStream] = []
+
+        async def _close_callback() -> None:
+            if stream_ref:
+                await stream_ref[0]._close_resources()
+
+        generator = _stream_remaining_chunks(
             first_chunk,
             byte_iter,
-            response,
-            owned_client,
             max_bytes,
             deadline,
             redact_url(validated_url),
+            _close_callback,
         )
-        return TorrentStreamResult(stream=stream)
+        managed_stream = ManagedTorrentStream(generator, response=response, owned_client=owned_client)
+        stream_ref.append(managed_stream)
+        handed_off = True
+        return TorrentStreamResult(stream=managed_stream)
     except (TorrentUrlValidationError, TorrentTooLargeError, TorrentTimeoutError, TorrentFetchError):
-        await _close_stream_resources(response, owned_client)
         raise
     except (httpx.TimeoutException, TimeoutError) as exc:
-        await _close_stream_resources(response, owned_client)
         logger.warning("Upstream Jackett torrent stream timed out for %s", redact_url(validated_url))
         raise TorrentTimeoutError("Timed out fetching torrent file from Jackett") from exc
     except httpx.HTTPError as exc:
-        await _close_stream_resources(response, owned_client)
         logger.warning(
             "Upstream Jackett torrent stream failed for %s (%s)",
             redact_url(validated_url),
             type(exc).__name__,
         )
         raise TorrentFetchError("Failed to fetch torrent file from Jackett") from exc
+    finally:
+        if not handed_off:
+            await _close_stream_resources(response, owned_client)

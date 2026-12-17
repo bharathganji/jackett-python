@@ -233,7 +233,7 @@ def test_trimmed_result_additive_metadata_and_poster_sanitization() -> None:
     trimmed = trimmed_result(raw)
 
     assert all(v is not None for v in trimmed.values())
-    assert trimmed["Imdb"] == 1234567
+    assert trimmed["Imdb"] == "tt1234567"
     assert trimmed["TMDb"] == 98765
     assert trimmed["TVDBId"] == 54321
     assert trimmed["Poster"] == "https://image.tmdb.org/t/p/w500/poster.jpg"

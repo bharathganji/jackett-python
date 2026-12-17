@@ -11,7 +11,7 @@ from app.services.torznab import SearchType, StructuredSearchParams
 QUERY_REQUIRED_ERROR = "Query parameter is required and cannot be empty"
 INDEXER_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 CATEGORY_ID_PATTERN = re.compile(r"^[0-9]{1,10}$")
-IMDB_ID_PATTERN = re.compile(r"^(?:tt)?([0-9]{6,10})$", re.IGNORECASE)
+IMDB_ID_PATTERN = re.compile(r"^(?:tt)?([0-9]{5,10})$", re.IGNORECASE)
 POSITIVE_INT_ID_PATTERN = re.compile(r"^[0-9]{1,10}$")
 VALID_SEARCH_TYPES: frozenset[str] = frozenset({"search", "movie", "tvsearch"})
 MIN_YEAR = 1870
@@ -79,9 +79,10 @@ def _validate_imdb_id(raw_imdb_id: str | None) -> str | None:
     if raw_imdb_id is None or not raw_imdb_id.strip():
         return None
     match = IMDB_ID_PATTERN.fullmatch(raw_imdb_id.strip())
-    if match is None:
+    if match is None or int(match.group(1)) <= 0:
         raise HTTPException(status_code=400, detail="Invalid imdb_id format (expected e.g. tt0468569)")
-    return f"tt{match.group(1)}"
+    digits = match.group(1)
+    return f"tt{digits.zfill(7)}"
 
 
 def _validate_positive_numeric_id(raw_value: str | None, field_name: str) -> str | None:

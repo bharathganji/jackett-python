@@ -1,0 +1,220 @@
+import asyncio
+import logging
+from typing import Any
+
+import httpx
+
+from app.config import Settings, get_settings
+from app.services.download_clients.config import (
+    _resolve_target_client,
+    get_configured_clients,
+    resolve_default_client_id,
+)
+from app.services.download_clients.qbittorrent import (
+    _list_qb_torrents,
+    _probe_qbittorrent,
+    _qb_perform_action,
+    _send_batch_qbittorrent,
+)
+from app.services.download_clients.schemas import (
+    DownloadClientConfigError,
+    DownloadClientsResponse,
+    DownloadClientUpstreamError,
+    DownloadItemRequest,
+    DownloadItemValidationError,
+    DownloadSendRequest,
+    DownloadSendResponse,
+    DownloadTorrentActionRequest,
+    DownloadTorrentActionResponse,
+    _ValidatedItem,
+)
+from app.services.download_clients.transmission import (
+    _list_transmission_torrents,
+    _probe_transmission,
+    _send_batch_transmission,
+    _transmission_perform_action,
+)
+from app.services.download_helpers import extract_magnet_infohash, validate_save_path
+from app.services.torrent_proxy import TorrentUrlValidationError, validate_jackett_torrent_url
+from app.services.utils import sanitize_magnet_uri, validate_infohash
+
+logger = logging.getLogger(__name__)
+
+
+async def list_download_clients(settings: Settings | None = None) -> DownloadClientsResponse:
+    """Return configured download clients with live reachability and categories."""
+    current = settings or get_settings()
+    configured = get_configured_clients(current)
+    if not configured:
+        return DownloadClientsResponse(clients=[], default_client_id=None)
+
+    timeout = current.DOWNLOAD_CLIENT_TIMEOUT_SECONDS
+    tasks = [
+        _probe_qbittorrent(cfg, timeout) if cfg.type == "qbittorrent" else _probe_transmission(cfg, timeout)
+        for cfg in configured
+    ]
+    probed = await asyncio.gather(*tasks)
+    return DownloadClientsResponse(
+        clients=list(probed),
+        default_client_id=resolve_default_client_id(configured, current),
+    )
+
+
+def _validate_send_items(
+    items: list[DownloadItemRequest],
+    jackett_api_url: str,
+) -> list[_ValidatedItem]:
+    """Validate every item upfront so invalid magnet URIs or SSRF URLs return HTTP 400."""
+    validated: list[_ValidatedItem] = []
+    for index, item in enumerate(items):
+        magnet_uri: str | None = None
+        if item.magnet_uri is not None and item.magnet_uri.strip() != "":
+            magnet_uri = sanitize_magnet_uri(item.magnet_uri)
+            if magnet_uri is None:
+                raise DownloadItemValidationError(f"Item {index}: invalid magnet_uri")
+
+        download_url: str | None = None
+        if item.download_url is not None and item.download_url.strip() != "":
+            try:
+                download_url = validate_jackett_torrent_url(item.download_url, jackett_api_url)
+            except TorrentUrlValidationError as exc:
+                raise DownloadItemValidationError(f"Item {index}: {exc}") from exc
+
+        if magnet_uri is None and download_url is None:
+            raise DownloadItemValidationError(f"Item {index}: magnet_uri or download_url is required")
+
+        explicit_hash = validate_infohash(item.info_hash) if item.info_hash else None
+        resolved_hash = explicit_hash or extract_magnet_infohash(magnet_uri)
+
+        validated.append(
+            _ValidatedItem(
+                index=index,
+                id=item.id,
+                title=item.title,
+                info_hash=resolved_hash,
+                magnet_uri=magnet_uri,
+                download_url=download_url,
+            )
+        )
+    return validated
+
+
+async def send_to_download_client(
+    request: DownloadSendRequest,
+    settings: Settings | None = None,
+) -> DownloadSendResponse:
+    """Validate and submit a batch of torrent items to the target download client."""
+    current = settings or get_settings()
+    target = _resolve_target_client(request.client_id, current)
+    validated_items = _validate_send_items(request.items, current.JACKETT_API_URL)
+
+    try:
+        validated_save_path = validate_save_path(request.save_path, current.DOWNLOAD_ALLOWED_SAVE_PATHS)
+    except ValueError as exc:
+        raise DownloadItemValidationError(str(exc)) from exc
+
+    effective_category = request.category if request.category is not None else target.default_category
+    effective_tags = request.tags if request.tags is not None else list(target.default_tags)
+    effective_paused = request.paused if request.paused is not None else target.default_paused
+
+    if target.type == "qbittorrent":
+        results = await _send_batch_qbittorrent(
+            target,
+            validated_items,
+            effective_category,
+            effective_tags,
+            effective_paused,
+            validated_save_path,
+            current,
+        )
+    else:
+        results = await _send_batch_transmission(
+            target,
+            validated_items,
+            effective_tags,
+            effective_paused,
+            validated_save_path,
+            current,
+        )
+
+    queued = sum(1 for r in results if r.status == "queued")
+    duplicates = sum(1 for r in results if r.status == "duplicate")
+    failed = sum(1 for r in results if r.status == "failed")
+    return DownloadSendResponse(
+        client_id=target.id,
+        queued=queued,
+        duplicates=duplicates,
+        failed=failed,
+        results=results,
+    )
+
+
+async def list_download_torrents(
+    client_id: str | None = None,
+    *,
+    settings: Settings | None = None,
+) -> dict[str, Any]:
+    """List normalized active torrents from the selected configured download client."""
+    current = settings or get_settings()
+    target = _resolve_target_client(client_id, current)
+    timeout = current.DOWNLOAD_CLIENT_TIMEOUT_SECONDS
+
+    try:
+        if target.type == "qbittorrent":
+            torrents = await _list_qb_torrents(target, timeout)
+        else:
+            torrents = await _list_transmission_torrents(target, timeout)
+        return {"client_id": target.id, "torrents": torrents}
+    except (DownloadClientConfigError, DownloadClientUpstreamError):
+        raise
+    except httpx.TimeoutException as exc:
+        raise DownloadClientUpstreamError(f"Timeout connecting to {target.name}", status_code=504) from exc
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to list torrents from %s (%s)", target.name, type(exc).__name__)
+        raise DownloadClientUpstreamError(f"Failed to connect to {target.name}", status_code=502) from exc
+
+
+def _validate_action_hashes(raw_hashes: list[str]) -> list[str]:
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_hashes:
+        valid = validate_infohash(raw)
+        if valid is None:
+            raise DownloadItemValidationError("Invalid torrent info_hash in hashes list")
+        if valid not in seen:
+            seen.add(valid)
+            normalized.append(valid)
+    if not normalized:
+        raise DownloadItemValidationError("At least one valid torrent info_hash is required")
+    return normalized
+
+
+async def perform_download_torrent_action(
+    request: DownloadTorrentActionRequest,
+    *,
+    settings: Settings | None = None,
+) -> DownloadTorrentActionResponse:
+    """Pause, resume, or remove one or more torrents in the target download client."""
+    current = settings or get_settings()
+    target = _resolve_target_client(request.client_id, current)
+    validated_hashes = _validate_action_hashes(request.hashes)
+    timeout = current.DOWNLOAD_CLIENT_TIMEOUT_SECONDS
+
+    try:
+        if target.type == "qbittorrent":
+            await _qb_perform_action(target, request.action, validated_hashes, request.delete_files, timeout)
+        else:
+            await _transmission_perform_action(target, request.action, validated_hashes, request.delete_files, timeout)
+        return DownloadTorrentActionResponse(
+            client_id=target.id,
+            action=request.action,
+            hashes=validated_hashes,
+            success=True,
+        )
+    except (DownloadClientConfigError, DownloadClientUpstreamError):
+        raise
+    except httpx.TimeoutException as exc:
+        raise DownloadClientUpstreamError(f"Timeout connecting to {target.name}", status_code=504) from exc
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to perform %s action on %s (%s)", request.action, target.name, type(exc).__name__)
+        raise DownloadClientUpstreamError(f"Failed to connect to {target.name}", status_code=502) from exc

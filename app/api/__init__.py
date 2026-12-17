@@ -49,6 +49,7 @@ from app.config import Settings, get_settings
 from app.services.cache import close_cache
 from app.services.download_clients import close_download_http_client, init_download_http_client
 from app.services.http_client import close_http_client, init_http_client
+from app.services.jackett_client import close_torznab_xml_pool, init_torznab_xml_pool
 from app.services.resilience import CircuitBreaker, circuit_breaker, get_indexer_semaphore
 
 __all__ = [
@@ -104,6 +105,7 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
     current_settings: Settings = getattr(fastapi_app.state, "settings", None) or get_settings()
     http_client = init_http_client()
     init_download_http_client()
+    init_torznab_xml_pool(current_settings)
     fastapi_app.state.app_state = AppState(
         settings=current_settings,
         http_client=http_client,
@@ -113,6 +115,7 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        await asyncio.to_thread(close_torznab_xml_pool)
         await close_download_http_client()
         await close_http_client()
         await asyncio.to_thread(close_cache)

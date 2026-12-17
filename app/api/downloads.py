@@ -1,5 +1,10 @@
+import inspect
+import json
+from collections.abc import AsyncIterator
+
 from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.responses import StreamingResponse
+from starlette.background import BackgroundTask
 
 from app.api.security import get_request_settings, require_api_auth
 from app.config import Settings
@@ -29,6 +34,16 @@ from app.services.torrent_proxy import (
 )
 
 
+async def _close_stream_if_possible(stream: AsyncIterator[bytes] | None) -> None:
+    if stream is None:
+        return
+    aclose = getattr(stream, "aclose", None)
+    if callable(aclose):
+        maybe_coro = aclose()
+        if inspect.isawaitable(maybe_coro):
+            await maybe_coro
+
+
 def _build_torrent_response(result: TorrentStreamResult, filename: str | None) -> Response:
     if result.magnet_uri is not None:
         return Response(
@@ -41,6 +56,8 @@ def _build_torrent_response(result: TorrentStreamResult, filename: str | None) -
 
     assert result.stream is not None
     safe_filename = sanitize_torrent_filename(filename)
+    aclose = getattr(result.stream, "aclose", None)
+    background = BackgroundTask(aclose) if callable(aclose) else None
     return StreamingResponse(
         result.stream,
         media_type="application/x-bittorrent",
@@ -49,6 +66,7 @@ def _build_torrent_response(result: TorrentStreamResult, filename: str | None) -
             "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
         },
+        background=background,
     )
 
 
@@ -76,16 +94,22 @@ async def _proxy_torrent_handler(
     except TorrentFetchError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    return _build_torrent_response(result, filename)
+    try:
+        return _build_torrent_response(result, filename)
+    except BaseException:
+        await _close_stream_if_possible(result.stream)
+        raise
 
 
 async def _get_download_torrents_handler(
     client_id: str | None = None,
     settings: Settings = Depends(get_request_settings),
-) -> DownloadTorrentsResponse:
+) -> Response:
     """List normalized active torrents from a configured download client."""
     try:
-        return await list_download_torrents(client_id=client_id, settings=settings)
+        payload = await list_download_torrents(client_id=client_id, settings=settings)
+        encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        return Response(content=encoded, media_type="application/json")
     except (DownloadClientConfigError, DownloadClientUpstreamError) as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 

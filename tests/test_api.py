@@ -5,7 +5,6 @@ from collections.abc import Iterator, Sequence
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import orjson
 import pytest
 from fastapi.testclient import TestClient
 
@@ -92,7 +91,7 @@ def test_get_indexers_from_cache(client: TestClient) -> None:
         response = client.get("/indexers", headers=AUTH_HEADERS)
         assert response.status_code == 200
         assert "application/json" in response.headers.get("content-type", "")
-        data = orjson.loads(response.content)
+        data = json.loads(response.content)
         assert data["total"] == 2
         assert data["indexers"] == [{**idx, **DEFAULT_CIRCUIT_STATUS} for idx in cached_indexers]
 
@@ -275,7 +274,7 @@ def test_format_sse_result_bytes_wire_equivalence_with_unicode_and_crlf() -> Non
         "Seeders": 42,
     }
     direct_bytes = format_sse_result_bytes(payload)
-    legacy_str = format_sse_event(orjson.dumps(payload).decode("utf-8"))
+    legacy_str = format_sse_event(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
 
     assert isinstance(direct_bytes, bytes)
     assert direct_bytes == legacy_str.encode("utf-8")
@@ -283,7 +282,7 @@ def test_format_sse_result_bytes_wire_equivalence_with_unicode_and_crlf() -> Non
     body = direct_bytes[len(b"data: ") : -len(b"\n\n")]
     assert b"\r" not in body
     assert b"\n" not in body
-    assert orjson.loads(body) == payload
+    assert json.loads(body) == payload
 
 
 def test_strict_indexer_id_and_fanout_validation(client: TestClient) -> None:
