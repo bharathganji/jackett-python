@@ -1,0 +1,217 @@
+import asyncio
+import logging
+import time
+from typing import Any
+
+import httpx
+
+from app.config import get_settings
+from app.services.cache import (
+    clear_jackett_cookie_cache,
+    get_jackett_cookie_from_cache,
+    set_jackett_cookie_in_cache,
+)
+from app.services.http_client import is_secure_url, redact_url
+
+logger = logging.getLogger(__name__)
+
+_cookie_lock = asyncio.Lock()
+_last_auth_failure_time: float | None = None
+
+
+class JackettAuthError(Exception):
+    """Raised when Jackett authentication or cookie refresh fails."""
+
+
+def reset_auth_failure_cooldown() -> None:
+    """Reset the login failure cooldown timestamp and cookie lock (useful in tests)."""
+    global _last_auth_failure_time, _cookie_lock
+    _last_auth_failure_time = None
+    _cookie_lock = asyncio.Lock()
+
+
+def _has_login_redirect_location(headers: Any) -> bool:
+    location = str(headers.get("Location", ""))
+    return "/UI/Login" in location or "login" in location.lower()
+
+
+def _is_auth_failure_response(response: httpx.Response) -> bool:
+    """
+    Check if response indicates an authentication failure (redirect to login, 401/403, or HTML page).
+    """
+    if response.status_code in (401, 403):
+        return True
+
+    if response.status_code in (301, 302, 303, 307, 308) and _has_login_redirect_location(response.headers):
+        return True
+
+    if response.history and any(_has_login_redirect_location(h.headers) for h in response.history):
+        return True
+
+    url_str = str(response.url)
+    if any(path in url_str for path in ("/UI/Login", "/UI/Dashboard")):
+        return True
+
+    content_type = response.headers.get("content-type", "")
+    return 200 <= response.status_code < 300 and "text/html" in content_type.lower()
+
+
+async def _send_get(
+    client: httpx.AsyncClient,
+    url: str,
+    params: dict[str, Any],
+    headers: dict[str, str],
+    timeout: float,
+    semaphore: asyncio.Semaphore | None = None,
+) -> httpx.Response:
+    """Execute a single GET request, acquiring the optional concurrency semaphore only during the HTTP call."""
+    if semaphore is not None:
+        async with semaphore:
+            return await client.get(url, params=params, headers=headers, timeout=timeout)
+    return await client.get(url, params=params, headers=headers, timeout=timeout)
+
+
+async def _get_with_auth_retry(
+    client: httpx.AsyncClient,
+    url: str,
+    params: dict[str, Any],
+    headers: dict[str, str],
+    current_cookie: str,
+    timeout: float,
+    semaphore: asyncio.Semaphore | None = None,
+) -> httpx.Response:
+    """
+    Perform an authenticated GET request with coalesced single-retry cookie refresh on auth failure.
+    Releases any semaphore before awaiting cookie refresh / _cookie_lock, and re-acquires it only for the retry.
+    Raises JackettAuthError if re-authentication fails or auth still fails after retry.
+    """
+    response = await _send_get(client, url, params, headers, timeout, semaphore=semaphore)
+
+    if _is_auth_failure_response(response):
+        logger.warning(
+            f"Jackett cookie invalid or expired (status={response.status_code}, path={redact_url(response.url)}). "
+            "Refreshing cookie and retrying..."
+        )
+        new_cookie = await get_jackett_cookie_cached(force_refresh=True, failed_cookie=current_cookie)
+        if not new_cookie:
+            raise JackettAuthError("Failed to re-authenticate with Jackett")
+
+        retry_headers = dict(headers)
+        retry_headers["Cookie"] = f"Jackett={new_cookie.strip()}"
+        response = await _send_get(client, url, params, retry_headers, timeout, semaphore=semaphore)
+
+        if _is_auth_failure_response(response):
+            logger.error(f"Authentication failed even after refreshing cookie: status={response.status_code}")
+            raise JackettAuthError("Authentication failed with Jackett API after cookie refresh")
+
+    return response
+
+
+async def get_jackett_cookie_cached(
+    force_refresh: bool = False,
+    failed_cookie: str | None = None,
+) -> str | None:
+    """
+    Retrieves the 'Jackett' cookie from in-memory cache first, and if not available or refresh is requested,
+    fetches it using the authentication flow and caches it in memory.
+
+    When `failed_cookie` is supplied, concurrent refresh requests are coalesced inside `_cookie_lock`:
+    if another task already replaced `failed_cookie`, the newly cached cookie is returned immediately
+    without running another login flow.
+    """
+    global _last_auth_failure_time
+
+    if not force_refresh and failed_cookie is None:
+        cached_cookie = get_jackett_cookie_from_cache()
+        if cached_cookie:
+            logger.info("Using cached Jackett cookie")
+            return cached_cookie
+
+    async with _cookie_lock:
+        cached_cookie = get_jackett_cookie_from_cache()
+
+        if failed_cookie is not None:
+            if cached_cookie and cached_cookie != failed_cookie:
+                logger.info("Reusing freshly refreshed Jackett cookie from another task")
+                return cached_cookie
+            clear_jackett_cookie_cache()
+        elif not force_refresh and cached_cookie:
+            logger.info("Using cached Jackett cookie")
+            return cached_cookie
+
+        cooldown = max(0.0, get_settings().AUTH_FAILURE_COOLDOWN_SECONDS)
+        if _last_auth_failure_time is not None and cooldown > 0.0:
+            if (time.monotonic() - _last_auth_failure_time) < cooldown:
+                logger.warning("Skipping Jackett login during auth failure cooldown window")
+                return None
+
+        logger.info(f"Fetching new Jackett cookie (force_refresh={force_refresh})")
+        cookie = await get_jackett_cookie()
+        if cookie:
+            _last_auth_failure_time = None
+            set_jackett_cookie_in_cache(cookie)
+        else:
+            _last_auth_failure_time = time.monotonic()
+
+        return cookie
+
+
+async def _perform_jackett_login_flow(dashboard_url: str, login_url: str) -> str | None:
+    """
+    Executes the multi-step login flow to obtain the Jackett cookie using an isolated cookie jar.
+    """
+    async with httpx.AsyncClient(follow_redirects=True, verify=True) as client:
+        logger.info("Step 1: Requesting Dashboard (expecting redirect to Login)")
+        response = await client.get(dashboard_url)
+        logger.debug(f"Dashboard response status: {response.status_code}")
+        response.raise_for_status()
+
+        logger.info("Step 2: Requesting Login with TestCookie")
+        response = await client.get(login_url, cookies={"TestCookie": "1"})
+        logger.debug(f"Login with TestCookie response status: {response.status_code}")
+        response.raise_for_status()
+
+        logger.info("Step 3: Requesting Login with cookiesChecked")
+        response = await client.get(f"{login_url}?cookiesChecked=1")
+        logger.debug(f"Login with cookiesChecked response status: {response.status_code}")
+        response.raise_for_status()
+
+        logger.info("Step 4: Final request to Dashboard with Jackett cookie")
+        response = await client.get(dashboard_url)
+        logger.debug(f"Final Dashboard response status: {response.status_code}")
+        response.raise_for_status()
+
+        return client.cookies.get("Jackett")
+
+
+async def get_jackett_cookie() -> str | None:
+    """
+    Retrieves the 'Jackett' cookie by following the authentication flow.
+    Returns the value of the 'Jackett' cookie, or None if the login fails.
+    """
+    base_url = get_settings().JACKETT_API_URL.rstrip("/")
+    if not is_secure_url(base_url):
+        logger.error("Insecure JACKETT_API_URL: HTTPS or localhost is required for authentication")
+        return None
+
+    dashboard_url = f"{base_url}/UI/Dashboard"
+    login_url = f"{base_url}/UI/Login"
+
+    try:
+        jackett_cookie = await _perform_jackett_login_flow(dashboard_url, login_url)
+
+        if not jackett_cookie:
+            logger.warning("Jackett cookie not found after authentication flow")
+            return None
+
+        logger.info("Successfully obtained Jackett cookie")
+        return jackett_cookie
+    except httpx.HTTPStatusError as e:
+        logger.error(f"HTTP error during Jackett authentication: status={e.response.status_code}")
+        return None
+    except httpx.TimeoutException:
+        logger.error("Timeout during Jackett authentication")
+        return None
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"Unexpected error during Jackett authentication ({type(e).__name__})")
+        return None

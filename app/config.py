@@ -1,0 +1,40 @@
+import functools
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", frozen=True)
+
+    JACKETT_API_URL: str = ""
+    API_KEY: str = ""
+    PORT: int = 9889
+    APP_AUTH_TOKEN: str = ""
+    CORS_ALLOWED_ORIGINS: str = ""
+    CORS_ALLOW_CREDENTIALS: bool = False
+    CACHE_DIR: str = ""
+    MAX_CONCURRENT_INDEXERS: int = 10
+    MAX_INDEXER_IDS: int = 100
+    MAX_QUERY_LENGTH: int = 500
+    SEARCH_DEADLINE_SECONDS: float = 120.0
+    INDEXER_REQUEST_TIMEOUT_SECONDS: float = 30.0
+    INDEXER_TOTAL_TIMEOUT_SECONDS: float = 60.0
+    REFRESH_COOLDOWN_SECONDS: float = 5.0
+    CIRCUIT_BREAKER_FAILURE_THRESHOLD: int = 5
+    CIRCUIT_BREAKER_COOLDOWN_SECONDS: float = 60.0
+    HTTP_MAX_CONNECTIONS: int = 100
+    HTTP_MAX_KEEPALIVE_CONNECTIONS: int = 20
+    RETRY_MAX_ATTEMPTS: int = 2
+    RETRY_BASE_DELAY_SECONDS: float = 0.25
+    AUTH_FAILURE_COOLDOWN_SECONDS: float = 5.0
+
+
+@functools.lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return the cached, immutable application settings."""
+    return Settings()
+
+
+def reset_settings_cache() -> None:
+    """Clear the cached Settings instance (useful in tests after env overrides)."""
+    get_settings.cache_clear()

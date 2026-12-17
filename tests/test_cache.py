@@ -4,17 +4,19 @@ import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
 from diskcache import Cache
 
+from app.config import reset_settings_cache
 from app.services import cache as cache_module
 from app.services.cache import DetailedIndexer
 
 
-def test_cache_key_detailed_is_versioned():
+def test_cache_key_detailed_is_versioned() -> None:
     assert cache_module.CACHE_KEY_DETAILED == "configured_indexers_detailed_v4"
 
 
-def test_set_detailed_configured_indexers_validates_categories():
+def test_set_detailed_configured_indexers_validates_categories() -> None:
     mock_cache = MagicMock()
     payload: list[DetailedIndexer] = [
         {
@@ -35,7 +37,7 @@ def test_set_detailed_configured_indexers_validates_categories():
         mock_cache.get.assert_not_called()
 
 
-def test_set_detailed_configured_indexers_rejects_missing_or_invalid_categories():
+def test_set_detailed_configured_indexers_rejects_missing_or_invalid_categories() -> None:
     mock_cache = MagicMock()
     invalid_missing = [{"id": "1337x", "site_link": "https://1337x.to/"}]
     invalid_items = [{"id": "1337x", "site_link": "https://1337x.to/", "categories": [{"id": "2000"}]}]
@@ -46,12 +48,10 @@ def test_set_detailed_configured_indexers_rejects_missing_or_invalid_categories(
         mock_cache.set.assert_not_called()
 
 
-def test_in_memory_indexer_cache_hit_avoids_diskcache_get_and_falls_back_on_expiry():
+def test_in_memory_indexer_cache_hit_avoids_diskcache_get_and_falls_back_on_expiry() -> None:
     mock_cache = MagicMock()
-    payload: list[DetailedIndexer] = [
-        {"id": "1337x", "site_link": "https://1337x.to/", "categories": ["Movies"]}
-    ]
-    mock_cache.get.return_value = payload
+    payload: list[DetailedIndexer] = [{"id": "1337x", "site_link": "https://1337x.to/", "categories": ["Movies"]}]
+    mock_cache.get.return_value = (payload, time.time() + 120.0)
 
     with patch.object(cache_module, "cache", mock_cache):
         assert cache_module.set_detailed_configured_indexers_in_cache(payload) is True
@@ -59,19 +59,22 @@ def test_in_memory_indexer_cache_hit_avoids_diskcache_get_and_falls_back_on_expi
         assert cache_module.get_detailed_configured_indexers_from_cache() == payload
         mock_cache.get.assert_not_called()
 
-        # Simulate expiry of in-memory entry -> falls back to diskcache.get
+        # Simulate expiry of in-memory entry -> falls back to diskcache.get(key, expire_time=True)
         cache_module._indexer_memory_cache[cache_module.CACHE_KEY_DETAILED] = (payload, time.monotonic() - 1)
         assert cache_module.get_detailed_configured_indexers_from_cache() == payload
-        mock_cache.get.assert_called_once_with(cache_module.CACHE_KEY_DETAILED)
+        mock_cache.get.assert_called_once_with(cache_module.CACHE_KEY_DETAILED, expire_time=True)
+
+        # In-memory TTL was populated with remaining ~120s instead of resetting to 86400s
+        _, expires_at = cache_module._indexer_memory_cache[cache_module.CACHE_KEY_DETAILED]
+        remaining = expires_at - time.monotonic()
+        assert 0.0 < remaining <= 125.0
 
 
-def test_empty_diskcache_instance_is_not_treated_as_falsy(tmp_path: Path):
+def test_empty_diskcache_instance_is_not_treated_as_falsy(tmp_path: Path) -> None:
     real_cache = Cache(str(tmp_path / "empty_diskcache"))
     try:
         assert len(real_cache) == 0
-        payload: list[DetailedIndexer] = [
-            {"id": "yts", "site_link": "https://yts.mx/", "categories": ["Movies"]}
-        ]
+        payload: list[DetailedIndexer] = [{"id": "yts", "site_link": "https://yts.mx/", "categories": ["Movies"]}]
         with patch.object(cache_module, "cache", real_cache):
             assert cache_module.set_detailed_configured_indexers_in_cache(payload) is True
             assert cache_module.set_configured_indexers_in_cache(["yts"]) is True
@@ -82,7 +85,54 @@ def test_empty_diskcache_instance_is_not_treated_as_falsy(tmp_path: Path):
         real_cache.close()
 
 
-def test_cookie_stays_in_memory_only_and_cache_permissions_are_restricted(tmp_path: Path):
+def test_empty_list_is_valid_cache_hit_in_memory_and_disk(tmp_path: Path) -> None:
+    real_cache = Cache(str(tmp_path / "empty_list_cache"))
+    try:
+        with patch.object(cache_module, "cache", real_cache):
+            assert cache_module.set_configured_indexers_in_cache([]) is True
+            assert cache_module.get_configured_indexers_from_cache() == []
+
+            assert cache_module.set_detailed_configured_indexers_in_cache([]) is True
+            assert cache_module.get_detailed_configured_indexers_from_cache() == []
+
+            # Clear in-memory cache -> diskcache read still returns [] as a valid hit
+            cache_module._indexer_memory_cache.clear()
+            assert cache_module.get_configured_indexers_from_cache() == []
+            assert cache_module.get_detailed_configured_indexers_from_cache() == []
+    finally:
+        real_cache.close()
+
+
+def test_diskcache_read_preserves_remaining_ttl_with_real_diskcache(tmp_path: Path) -> None:
+    real_cache = Cache(str(tmp_path / "ttl_cache"))
+    try:
+        payload: list[DetailedIndexer] = [{"id": "yts", "site_link": "https://yts.mx/", "categories": ["Movies"]}]
+        real_cache.set(cache_module.CACHE_KEY, ["yts"], expire=60)
+        real_cache.set(cache_module.CACHE_KEY_DETAILED, payload, expire=90)
+
+        with patch.object(cache_module, "cache", real_cache):
+            assert cache_module.get_configured_indexers_from_cache() == ["yts"]
+            assert cache_module.get_detailed_configured_indexers_from_cache() == payload
+
+            _, simple_exp = cache_module._indexer_memory_cache[cache_module.CACHE_KEY]
+            _, detailed_exp = cache_module._indexer_memory_cache[cache_module.CACHE_KEY_DETAILED]
+            assert 0.0 < (simple_exp - time.monotonic()) <= 65.0
+            assert 0.0 < (detailed_exp - time.monotonic()) <= 95.0
+    finally:
+        real_cache.close()
+
+
+def test_cache_dir_resolved_lazily_from_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    custom_dir = tmp_path / "custom_env_cache"
+    monkeypatch.setenv("CACHE_DIR", str(custom_dir))
+    reset_settings_cache()
+
+    disk_cache = cache_module._get_disk_cache()
+    assert disk_cache is not None
+    assert custom_dir.exists()
+
+
+def test_cookie_stays_in_memory_only_and_cache_permissions_are_restricted(tmp_path: Path) -> None:
     cache_dir = Path(cache_module.CACHE_DIR)
     # Lazy init: directory does not exist yet
     assert not cache_dir.exists()
@@ -94,9 +144,7 @@ def test_cookie_stays_in_memory_only_and_cache_permissions_are_restricted(tmp_pa
     assert not cache_dir.exists()
 
     # Trigger diskcache initialization via indexer write
-    payload: list[DetailedIndexer] = [
-        {"id": "idx1", "site_link": "https://idx1.example", "categories": ["Movies"]}
-    ]
+    payload: list[DetailedIndexer] = [{"id": "idx1", "site_link": "https://idx1.example", "categories": ["Movies"]}]
     assert cache_module.set_detailed_configured_indexers_in_cache(payload) is True
     assert cache_dir.exists()
 
@@ -111,7 +159,7 @@ def test_cookie_stays_in_memory_only_and_cache_permissions_are_restricted(tmp_pa
             assert canary_cookie.encode() not in fpath.read_bytes()
 
 
-def test_cookie_expires_in_memory_after_ttl():
+def test_cookie_expires_in_memory_after_ttl() -> None:
     assert cache_module.set_jackett_cookie_in_cache("expiring_cookie") is True
     assert cache_module.get_jackett_cookie_from_cache() == "expiring_cookie"
 
@@ -120,7 +168,7 @@ def test_cookie_expires_in_memory_after_ttl():
     assert cache_module.get_jackett_cookie_from_cache() is None
 
 
-def test_legacy_diskcache_cookie_is_purged_on_startup(tmp_path: Path):
+def test_legacy_diskcache_cookie_is_purged_on_startup(tmp_path: Path) -> None:
     cache_dir = Path(cache_module.CACHE_DIR)
     cache_dir.mkdir(parents=True, exist_ok=True)
     legacy = Cache(str(cache_dir))
@@ -132,10 +180,8 @@ def test_legacy_diskcache_cookie_is_purged_on_startup(tmp_path: Path):
     assert disk_cache.get(cache_module.CACHE_KEY_COOKIE) is None
 
 
-def test_memory_cache_and_stale_fallback_work_when_diskcache_unavailable():
-    payload: list[DetailedIndexer] = [
-        {"id": "1337x", "site_link": "https://1337x.to/", "categories": ["Movies"]}
-    ]
+def test_memory_cache_and_stale_fallback_work_when_diskcache_unavailable() -> None:
+    payload: list[DetailedIndexer] = [{"id": "1337x", "site_link": "https://1337x.to/", "categories": ["Movies"]}]
     with patch.object(cache_module, "cache", None):
         assert cache_module.set_configured_indexers_in_cache(["1337x"]) is True
         assert cache_module.get_configured_indexers_from_cache() == ["1337x"]
@@ -149,12 +195,10 @@ def test_memory_cache_and_stale_fallback_work_when_diskcache_unavailable():
         assert cache_module.get_stale_detailed_indexers_from_cache() == payload
 
 
-def test_memory_cache_succeeds_when_diskcache_set_raises():
+def test_memory_cache_succeeds_when_diskcache_set_raises() -> None:
     mock_cache = MagicMock()
     mock_cache.set.side_effect = OSError("disk full")
-    payload: list[DetailedIndexer] = [
-        {"id": "yts", "site_link": "https://yts.mx/", "categories": ["Movies"]}
-    ]
+    payload: list[DetailedIndexer] = [{"id": "yts", "site_link": "https://yts.mx/", "categories": ["Movies"]}]
 
     with patch.object(cache_module, "cache", mock_cache):
         assert cache_module.set_configured_indexers_in_cache(["yts"]) is True
@@ -165,7 +209,7 @@ def test_memory_cache_succeeds_when_diskcache_set_raises():
         assert cache_module.get_stale_detailed_indexers_from_cache() == payload
 
 
-def test_close_cache_closes_handle_and_is_idempotent():
+def test_close_cache_closes_handle_and_is_idempotent() -> None:
     mock_cache = MagicMock()
     with patch.object(cache_module, "cache", mock_cache):
         cache_module.close_cache()

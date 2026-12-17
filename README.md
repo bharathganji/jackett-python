@@ -41,12 +41,32 @@ PORT=9889
 - `GET /health` remains unauthenticated and returns `{"status": "ok"}` for container healthchecks.
 - `CORS_ALLOWED_ORIGINS` accepts a comma-separated list of explicit origins. `CORS_ALLOW_CREDENTIALS` defaults to `false` and cannot be `true` when `*` is configured.
 
+Optional tuning environment variables (with defaults):
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `CACHE_DIR` | `./cache_dir` | Directory path for `diskcache` SQLite storage |
+| `MAX_CONCURRENT_INDEXERS` | `10` | Maximum concurrent in-flight HTTP requests to Jackett indexers |
+| `MAX_INDEXER_IDS` | `100` | Maximum indexer IDs accepted by `POST /search/multiple` |
+| `MAX_QUERY_LENGTH` | `500` | Maximum allowed length of the `query` parameter |
+| `SEARCH_DEADLINE_SECONDS` | `120.0` | Total wall-clock deadline for a streaming search request |
+| `INDEXER_REQUEST_TIMEOUT_SECONDS` | `30.0` | Per-attempt HTTP timeout for an individual indexer search |
+| `INDEXER_TOTAL_TIMEOUT_SECONDS` | `60.0` | Total monotonic timeout budget per indexer across retries |
+| `REFRESH_COOLDOWN_SECONDS` | `5.0` | Minimum interval between explicit `GET /indexers?refresh=true` upstream refreshes |
+| `CIRCUIT_BREAKER_FAILURE_THRESHOLD` | `5` | Consecutive failures before opening an indexer's circuit breaker |
+| `CIRCUIT_BREAKER_COOLDOWN_SECONDS` | `60.0` | Open-circuit cooldown duration before admitting a half-open probe |
+| `HTTP_MAX_CONNECTIONS` | `100` | Maximum pooled connections in `httpx.AsyncClient` |
+| `HTTP_MAX_KEEPALIVE_CONNECTIONS` | `20` | Maximum keep-alive connections in `httpx.AsyncClient` |
+| `RETRY_MAX_ATTEMPTS` | `2` | Maximum retries on transient HTTP 502/503/504 or transport/timeout errors |
+| `RETRY_BASE_DELAY_SECONDS` | `0.25` | Base delay (seconds) for exponential retry backoff with jitter |
+| `AUTH_FAILURE_COOLDOWN_SECONDS` | `5.0` | Cooldown window after failed Jackett login attempts |
+
 #### 4. Run the API
 
 To run the API locally for development:
 
 ```bash
-uv run uvicorn app:app --reload
+uv run uvicorn app:app --reload --port 9889
 ```
 
 Or for production:
@@ -57,24 +77,36 @@ uv run uvicorn app:app --host 0.0.0.0 --port 9889
 
 #### 5. Local Verification
 
-Run linting, typechecking, and the hermetic test suite (no live Jackett server required):
+Run formatting, linting, complexity checks, typechecking, and the hermetic test suite (no live Jackett server required):
 
 ```bash
+uv run ruff format --check app tests
 uv run ruff check app tests
+uv run ruff check --select C90 app
 uv run mypy app tests
-uv run pytest
+uv run pytest --cov=app --cov-fail-under=85
 ```
 
 #### 6. Project Structure
 
 ```text
 app/
-    __init__.py         # Entry point, exports and launches FastAPI app
-    api/                # API endpoints, auth, CORS, and SSE streaming (__init__.py)
+    __init__.py             # Entry point, exports and launches FastAPI app
+    config.py               # Frozen Pydantic Settings with cached get_settings()
+    api/
+        __init__.py         # FastAPI app factory, lifespan, and AppState
+        indexers.py         # Singleflight indexer catalog loading & cooldown
+        middleware.py       # SecurityHeadersMiddleware and CORS configuration
+        routes.py           # HTTP & SSE route handlers
+        security.py         # Bearer token auth and input validation
+        streaming.py        # SSE framing, queue draining, and event generators
     services/
-        cache.py        # In-memory & diskcache-based caching logic
-        jackett_client.py # Jackett API client, pooling, retries, circuit breaker
-        utils.py        # Utility functions (magnet link, result formatting, deduplication)
+        auth.py             # Jackett cookie login flow & auth-retry wrapper
+        cache.py            # In-memory & diskcache-based caching logic
+        http_client.py      # Pooled httpx.AsyncClient & URL/error sanitization
+        jackett_client.py   # Jackett API client & search streaming
+        resilience.py       # CircuitBreaker, semaphore, and retry backoff
+        utils.py            # Magnet link, result formatting, deduplication
 ```
 
 #### 7. Dependencies
