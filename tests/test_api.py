@@ -19,10 +19,16 @@ from app.api import (
     single_indexer_event_generator,
 )
 from app.services import cache as cache_module
+from app.services.jackett_client import circuit_breaker
 from tests.conftest import TEST_APP_AUTH_TOKEN
 
 client = TestClient(app)
 AUTH_HEADERS = {"Authorization": f"Bearer {TEST_APP_AUTH_TOKEN}"}
+DEFAULT_CIRCUIT_STATUS = {
+    "circuit_state": "closed",
+    "cooldown_remaining_s": 0.0,
+    "consecutive_failures": 0,
+}
 
 
 def _parse_sse_events(raw_events: list[str]) -> list[tuple[str | None, str]]:
@@ -68,7 +74,7 @@ def test_get_indexers_from_cache():
         assert response.status_code == 200
         data = response.json()
         assert data["total"] == 2
-        assert data["indexers"] == cached_indexers
+        assert data["indexers"] == [{**idx, **DEFAULT_CIRCUIT_STATUS} for idx in cached_indexers]
 
 
 def test_get_indexers_fetch_when_cache_empty():
@@ -84,7 +90,7 @@ def test_get_indexers_fetch_when_cache_empty():
         assert response.status_code == 200
         data = response.json()
         assert data["total"] == 1
-        assert data["indexers"] == fetched_indexers
+        assert data["indexers"] == [{**fetched_indexers[0], **DEFAULT_CIRCUIT_STATUS}]
         mock_set_detailed.assert_called_once_with(fetched_indexers)
         mock_set_simple.assert_called_once_with(["fresh_indexer"])
 
@@ -131,7 +137,7 @@ def test_get_indexers_returns_cached_categories():
         response = client.get("/indexers", headers=AUTH_HEADERS)
 
     assert response.status_code == 200
-    assert response.json() == {"indexers": cached, "total": 1}
+    assert response.json() == {"indexers": [{**cached[0], **DEFAULT_CIRCUIT_STATUS}], "total": 1}
 
 
 def test_get_indexers_refresh_bypasses_cache():
@@ -153,7 +159,7 @@ def test_get_indexers_refresh_bypasses_cache():
         response = client.get("/indexers?refresh=true", headers=AUTH_HEADERS)
 
     assert response.status_code == 200
-    assert response.json() == {"indexers": fresh, "total": 1}
+    assert response.json() == {"indexers": [{**fresh[0], **DEFAULT_CIRCUIT_STATUS}], "total": 1}
     mock_get_cache.assert_not_called()
     mock_set_cache.assert_called_once_with(fresh)
     mock_set_simple.assert_called_once_with(["yts"])
@@ -448,3 +454,207 @@ async def test_unified_indexer_cache_singleflight_and_stale_fallback():
     ):
         stale_loaded = await load_detailed_indexers(refresh=False)
         assert stale_loaded == sample
+
+
+def _assert_security_headers(headers: Any) -> None:
+    assert headers.get("x-content-type-options") == "nosniff"
+    assert headers.get("x-frame-options") == "DENY"
+    assert headers.get("referrer-policy") == "no-referrer"
+    assert headers.get("cache-control") == "no-store"
+
+
+def test_security_headers_present_on_all_endpoints_and_preserve_cors(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "http://localhost:5173")
+    monkeypatch.setenv("CORS_ALLOW_CREDENTIALS", "false")
+    test_client = TestClient(create_app())
+
+    # 1. GET /health (200)
+    resp_health = test_client.get("/health")
+    assert resp_health.status_code == 200
+    _assert_security_headers(resp_health.headers)
+
+    # 2. GET / (200)
+    resp_root = test_client.get("/")
+    assert resp_root.status_code == 200
+    _assert_security_headers(resp_root.headers)
+
+    # 3. Unauthenticated GET /indexers (401)
+    resp_401 = test_client.get("/indexers")
+    assert resp_401.status_code == 401
+    _assert_security_headers(resp_401.headers)
+
+    # 4. Authenticated SSE GET /search?query=test (200)
+    async def empty_stream(
+        indexer_id: str,
+        query: str,
+        queue: asyncio.Queue[dict[str, Any]],
+        cookie: str,
+        **kwargs: Any,
+    ) -> None:
+        await queue.put({"type": "indexer_complete", "indexer_id": indexer_id, "data": None})
+
+    with (
+        patch(
+            "app.api.ensure_jackett_auth_and_indexers",
+            new_callable=AsyncMock,
+            return_value=("cookie", {"idx1"}),
+        ),
+        patch("app.api.stream_jackett_results_for_indexer", side_effect=empty_stream),
+    ):
+        resp_sse = test_client.get("/search?query=test", headers=AUTH_HEADERS)
+        assert resp_sse.status_code == 200
+        assert "text/event-stream" in resp_sse.headers.get("content-type", "")
+        _assert_security_headers(resp_sse.headers)
+
+    # 5. CORS preflight OPTIONS preserves Access-Control-* and attaches security headers
+    resp_opt = test_client.options(
+        "/search/multiple",
+        headers={
+            "Origin": "http://localhost:5173",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "Authorization, Content-Type",
+        },
+    )
+    assert resp_opt.headers.get("access-control-allow-origin") == "http://localhost:5173"
+    _assert_security_headers(resp_opt.headers)
+
+
+def test_lifespan_closes_diskcache_on_shutdown():
+    with patch("app.api.close_cache") as mock_close_cache:
+        with TestClient(create_app()) as tc:
+            assert tc.get("/health").status_code == 200
+        mock_close_cache.assert_called_once()
+
+
+def test_get_indexers_merges_live_circuit_breaker_status_without_mutating_cache(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("CIRCUIT_BREAKER_FAILURE_THRESHOLD", "2")
+    monkeypatch.setenv("CIRCUIT_BREAKER_COOLDOWN_SECONDS", "60.0")
+
+    cached = [{"id": "idx_degraded", "name": "Degraded", "type": "public", "last_error": "timeout", "site_link": "https://d.test", "categories": ["Movies"]}]
+    circuit_breaker.record_failure("idx_degraded")
+    circuit_breaker.record_failure("idx_degraded")
+
+    with patch("app.api.get_detailed_configured_indexers_from_cache", return_value=cached):
+        resp = client.get("/indexers", headers=AUTH_HEADERS)
+
+    assert resp.status_code == 200
+    item = resp.json()["indexers"][0]
+    assert item["circuit_state"] == "open"
+    assert item["cooldown_remaining_s"] > 0.0
+    assert item["consecutive_failures"] == 2
+    # Cached dictionary itself was not mutated
+    assert "circuit_state" not in cached[0]
+
+
+def test_search_endpoints_validate_and_forward_categories_and_force():
+    recorded_calls: list[dict[str, Any]] = []
+
+    async def capture_stream(
+        indexer_id: str,
+        query: str,
+        queue: asyncio.Queue[dict[str, Any]],
+        cookie: str,
+        categories: list[str] | None = None,
+        force: bool = False,
+    ) -> None:
+        recorded_calls.append({"indexer_id": indexer_id, "categories": categories, "force": force})
+        await queue.put({"type": "indexer_complete", "indexer_id": indexer_id, "data": None})
+
+    with (
+        patch(
+            "app.api.ensure_jackett_auth_and_indexers",
+            new_callable=AsyncMock,
+            return_value=("cookie", {"idx1", "idx2"}),
+        ),
+        patch("app.api.stream_jackett_results_for_indexer", side_effect=capture_stream),
+    ):
+        # Comma-separated categories + force=true on /search
+        r1 = client.get("/search?query=ubuntu&categories=2000,4000&force=true", headers=AUTH_HEADERS)
+        assert r1.status_code == 200
+        assert all(c["categories"] == ["2000", "4000"] and c["force"] is True for c in recorded_calls)
+
+        # Repeated categories on /search/{indexer_id}
+        recorded_calls.clear()
+        r2 = client.get("/search/idx1?query=ubuntu&categories=5000&categories=5070&force=true", headers=AUTH_HEADERS)
+        assert r2.status_code == 200
+        assert recorded_calls == [{"indexer_id": "idx1", "categories": ["5000", "5070"], "force": True}]
+
+        # Categories + force on POST /search/multiple
+        recorded_calls.clear()
+        r3 = client.post(
+            "/search/multiple?query=ubuntu&categories=4000&force=true",
+            json={"indexer_ids": ["idx1"]},
+            headers=AUTH_HEADERS,
+        )
+        assert r3.status_code == 200
+        assert recorded_calls == [{"indexer_id": "idx1", "categories": ["4000"], "force": True}]
+
+    # Invalid categories rejected with 400
+    r_bad = client.get("/search?query=ubuntu&categories=notanumber", headers=AUTH_HEADERS)
+    assert r_bad.status_code == 400
+    r_zero = client.get("/search/idx1?query=ubuntu&categories=0", headers=AUTH_HEADERS)
+    assert r_zero.status_code == 400
+
+
+def test_api_sanitizes_unsafe_urls_and_infohash_injection_end_to_end():
+    async def mock_stream(
+        indexer_id: str,
+        query: str,
+        queue: asyncio.Queue[dict[str, Any]],
+        cookie: str,
+    ) -> None:
+        await queue.put(
+            {
+                "type": "result",
+                "indexer_id": indexer_id,
+                "data": {
+                    "Title": "Malicious 1",
+                    "MagnetUri": "javascript:inert-magnet-marker",
+                    "Details": "javascript:inert-details-marker",
+                    "Link": "javascript:inert-link-marker",
+                },
+            }
+        )
+        await queue.put(
+            {
+                "type": "result",
+                "indexer_id": indexer_id,
+                "data": {
+                    "Title": "Malicious 2",
+                    "Link": "https://example.test/file.torrent",
+                    "InfoHash": "deadbeef&tr=http://inert-tracker.test/announce",
+                    "Peers": 12,
+                    "Category": [2000],
+                    "CategoryDesc": "Movies",
+                },
+            }
+        )
+        await queue.put({"type": "indexer_complete", "indexer_id": indexer_id, "data": None})
+
+    with (
+        patch(
+            "app.api.ensure_jackett_auth_and_indexers",
+            new_callable=AsyncMock,
+            return_value=("cookie", {"testidx"}),
+        ),
+        patch("app.api.stream_jackett_results_for_indexer", side_effect=mock_stream),
+    ):
+        resp = client.get("/search/testidx?query=ubuntu", headers=AUTH_HEADERS)
+        assert resp.status_code == 200
+
+    frames = [f for f in resp.text.split("\n\n") if f.strip()]
+    events = _parse_sse_events(frames)
+    result_payloads = [json.loads(data) for name, data in events if name is None]
+    assert len(result_payloads) == 2
+
+    assert result_payloads[0]["Link"] is None
+    assert result_payloads[0]["Details"] is None
+    assert result_payloads[0]["MagnetUri"] is None
+    assert result_payloads[0]["DownloadLink"] is None
+
+    assert result_payloads[1]["Link"] == "https://example.test/file.torrent"
+    assert result_payloads[1]["DownloadLink"] == "https://example.test/file.torrent"
+    assert "&tr=http://inert-tracker.test/announce" not in (result_payloads[1]["Link"] or "")
+    assert result_payloads[1]["Leechers"] == 12
+    assert result_payloads[1]["Category"] == [2000]
+    assert result_payloads[1]["CategoryDesc"] == "Movies"

@@ -8,14 +8,16 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import orjson
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.services.cache import (
     DetailedIndexer,
+    close_cache,
     get_configured_indexers_from_cache,
     get_detailed_configured_indexers_from_cache,
     get_stale_detailed_indexers_from_cache,
@@ -23,6 +25,7 @@ from app.services.cache import (
     set_detailed_configured_indexers_in_cache,
 )
 from app.services.jackett_client import (
+    circuit_breaker,
     close_http_client,
     get_detailed_configured_indexers,
     get_jackett_cookie_cached,
@@ -45,7 +48,43 @@ QUERY_REQUIRED_ERROR = "Query parameter is required and cannot be empty"
 STREAM_MEDIA_TYPE = "text/event-stream"
 
 INDEXER_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+CATEGORY_ID_PATTERN = re.compile(r"^[0-9]{1,10}$")
+MAX_CATEGORY_IDS = 50
 DEFAULT_QUEUE_MAXSIZE = 1000
+
+SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
+    (b"x-content-type-options", b"nosniff"),
+    (b"x-frame-options", b"DENY"),
+    (b"referrer-policy", b"no-referrer"),
+    (b"cache-control", b"no-store"),
+)
+
+
+class SecurityHeadersMiddleware:
+    """
+    Pure ASGI middleware that attaches baseline security headers to all HTTP responses
+    without buffering StreamingResponse / SSE streams.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_security_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                existing = {name.lower() for name, _ in headers}
+                for header_name, header_value in SECURITY_HEADERS:
+                    if header_name not in existing:
+                        headers.append((header_name, header_value))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_security_headers)
 
 _indexers_lock = asyncio.Lock()
 _last_refresh_time: float = 0.0
@@ -141,6 +180,36 @@ def _validate_query(query: str) -> str:
     if len(stripped) > max_len:
         raise HTTPException(status_code=400, detail=f"Query exceeds maximum length of {max_len} characters")
     return stripped
+
+
+def _validate_categories(raw_categories: list[str] | None) -> list[str] | None:
+    """
+    Parse and validate optional Torznab numeric category IDs from comma-separated or repeated query params.
+    Returns a deduplicated list of numeric strings, or None when empty/omitted.
+    """
+    if not raw_categories:
+        return None
+
+    validated: list[str] = []
+    seen: set[str] = set()
+
+    for entry in raw_categories:
+        for token in entry.split(","):
+            stripped = token.strip()
+            if not stripped:
+                continue
+            if not CATEGORY_ID_PATTERN.fullmatch(stripped) or int(stripped) <= 0:
+                raise HTTPException(status_code=400, detail="Invalid category ID format")
+            if stripped not in seen:
+                seen.add(stripped)
+                validated.append(stripped)
+                if len(validated) > MAX_CATEGORY_IDS:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Too many category IDs requested (maximum {MAX_CATEGORY_IDS})",
+                    )
+
+    return validated or None
 
 
 async def require_api_auth(
@@ -276,6 +345,8 @@ async def managed_indexer_tasks(
     query: str,
     jackett_cookie: str,
     max_queue_size: int = DEFAULT_QUEUE_MAXSIZE,
+    categories: list[str] | None = None,
+    force: bool = False,
 ) -> AsyncIterator[asyncio.Queue[dict[str, Any]]]:
     """
     Shared async context manager owning indexer search tasks.
@@ -283,9 +354,14 @@ async def managed_indexer_tasks(
     GeneratorExit, or asyncio.CancelledError so zero tasks leak.
     """
     result_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=max_queue_size)
+    extra_kwargs: dict[str, Any] = {}
+    if categories:
+        extra_kwargs["categories"] = categories
+    if force:
+        extra_kwargs["force"] = True
     tasks: list[asyncio.Task[None]] = [
         asyncio.create_task(
-            stream_jackett_results_for_indexer(indexer_id, query, result_queue, jackett_cookie)
+            stream_jackett_results_for_indexer(indexer_id, query, result_queue, jackett_cookie, **extra_kwargs)
         )
         for indexer_id in indexer_ids
     ]
@@ -391,7 +467,11 @@ async def process_results_queue(
     }
 
 
-async def event_generator(query: str) -> AsyncIterator[str]:
+async def event_generator(
+    query: str,
+    categories: list[str] | None = None,
+    force: bool = False,
+) -> AsyncIterator[str]:
     """Stream individual results from all indexers in parallel as they arrive."""
     try:
         try:
@@ -403,7 +483,13 @@ async def event_generator(query: str) -> AsyncIterator[str]:
         deduplicator = ResultDeduplicator()
         stats: dict[str, Any] = {}
 
-        async with managed_indexer_tasks(configured_indexers, query, jackett_cookie) as result_queue:
+        async with managed_indexer_tasks(
+            configured_indexers,
+            query,
+            jackett_cookie,
+            categories=categories,
+            force=force,
+        ) as result_queue:
             async for event in process_results_queue(result_queue, configured_indexers, deduplicator):
                 if isinstance(event, dict):
                     stats = event
@@ -422,7 +508,12 @@ async def event_generator(query: str) -> AsyncIterator[str]:
         yield format_sse_event(CRITICAL_ERROR, event="error")
 
 
-async def multiple_indexers_event_generator(indexer_ids: list[str], query: str) -> AsyncIterator[str]:
+async def multiple_indexers_event_generator(
+    indexer_ids: list[str],
+    query: str,
+    categories: list[str] | None = None,
+    force: bool = False,
+) -> AsyncIterator[str]:
     """Stream individual results from specified indexers in parallel as they arrive."""
     try:
         try:
@@ -464,7 +555,13 @@ async def multiple_indexers_event_generator(indexer_ids: list[str], query: str) 
         deduplicator = ResultDeduplicator()
         stats: dict[str, Any] = {}
 
-        async with managed_indexer_tasks(valid_indexers, query, jackett_cookie) as result_queue:
+        async with managed_indexer_tasks(
+            valid_indexers,
+            query,
+            jackett_cookie,
+            categories=categories,
+            force=force,
+        ) as result_queue:
             async for event in process_results_queue(result_queue, set(valid_indexers), deduplicator):
                 if isinstance(event, dict):
                     stats = event
@@ -484,7 +581,12 @@ async def multiple_indexers_event_generator(indexer_ids: list[str], query: str) 
         yield format_sse_event(CRITICAL_ERROR, event="error")
 
 
-async def single_indexer_event_generator(indexer_id: str, query: str) -> AsyncIterator[str]:
+async def single_indexer_event_generator(
+    indexer_id: str,
+    query: str,
+    categories: list[str] | None = None,
+    force: bool = False,
+) -> AsyncIterator[str]:
     """Stream results from a single indexer."""
     try:
         try:
@@ -503,7 +605,13 @@ async def single_indexer_event_generator(indexer_id: str, query: str) -> AsyncIt
 
         stats: dict[str, Any] = {}
 
-        async with managed_indexer_tasks([indexer_id], query, jackett_cookie) as result_queue:
+        async with managed_indexer_tasks(
+            [indexer_id],
+            query,
+            jackett_cookie,
+            categories=categories,
+            force=force,
+        ) as result_queue:
             async for event in process_results_queue(result_queue, {indexer_id}, is_single=True):
                 if isinstance(event, dict):
                     stats = event
@@ -524,12 +632,13 @@ async def single_indexer_event_generator(indexer_id: str, query: str) -> AsyncIt
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Manage shared resources (pooled httpx.AsyncClient) across FastAPI app lifecycle."""
+    """Manage shared resources (pooled httpx.AsyncClient and diskcache) across FastAPI app lifecycle."""
     init_http_client()
     try:
         yield
     finally:
         await close_http_client()
+        await asyncio.to_thread(close_cache)
 
 
 def create_app() -> FastAPI:
@@ -547,16 +656,25 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
     fastapi_app.add_middleware(CORSMiddleware, **cors_config)
+    fastapi_app.add_middleware(SecurityHeadersMiddleware)
 
     @fastapi_app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
     @fastapi_app.get("/search", dependencies=[Depends(require_api_auth)])
-    async def search(query: str) -> StreamingResponse:
+    async def search(
+        query: str,
+        categories: list[str] | None = Query(default=None),
+        force: bool = False,
+    ) -> StreamingResponse:
         validated_query = _validate_query(query)
+        validated_categories = _validate_categories(categories)
         try:
-            return StreamingResponse(event_generator(validated_query), media_type=STREAM_MEDIA_TYPE)
+            return StreamingResponse(
+                event_generator(validated_query, categories=validated_categories, force=force),
+                media_type=STREAM_MEDIA_TYPE,
+            )
         except Exception as e:  # noqa: BLE001
             logger.error(f"Error in search endpoint ({type(e).__name__})")
             raise HTTPException(status_code=500, detail="Internal server error occurred during search") from e
@@ -564,14 +682,22 @@ def create_app() -> FastAPI:
     @fastapi_app.get("/indexers", dependencies=[Depends(require_api_auth)])
     async def get_indexers(refresh: bool = False) -> JSONResponse:
         """
-        Get configured indexers with detailed information including id, site_link, and categories.
+        Get configured indexers with detailed information including id, site_link, categories,
+        and live circuit breaker status.
         """
         try:
             detailed_indexers = await load_detailed_indexers(refresh=refresh)
+            enriched_indexers = [
+                {
+                    **indexer,
+                    **circuit_breaker.get_status(indexer["id"]),
+                }
+                for indexer in detailed_indexers
+            ]
             return JSONResponse(
                 content={
-                    "indexers": detailed_indexers,
-                    "total": len(detailed_indexers),
+                    "indexers": enriched_indexers,
+                    "total": len(enriched_indexers),
                 }
             )
         except HTTPException:
@@ -581,14 +707,25 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=500, detail="Internal server error occurred while fetching indexers") from e
 
     @fastapi_app.get("/search/{indexer_id}", dependencies=[Depends(require_api_auth)])
-    async def search_single_indexer(indexer_id: str, query: str) -> StreamingResponse:
+    async def search_single_indexer(
+        indexer_id: str,
+        query: str,
+        categories: list[str] | None = Query(default=None),
+        force: bool = False,
+    ) -> StreamingResponse:
         """Search a specific indexer."""
         validated_indexer_id = _validate_indexer_id(indexer_id)
         validated_query = _validate_query(query)
+        validated_categories = _validate_categories(categories)
 
         try:
             return StreamingResponse(
-                single_indexer_event_generator(validated_indexer_id, validated_query),
+                single_indexer_event_generator(
+                    validated_indexer_id,
+                    validated_query,
+                    categories=validated_categories,
+                    force=force,
+                ),
                 media_type=STREAM_MEDIA_TYPE,
             )
         except Exception as e:  # noqa: BLE001
@@ -599,7 +736,12 @@ def create_app() -> FastAPI:
             ) from e
 
     @fastapi_app.post("/search/multiple", dependencies=[Depends(require_api_auth)])
-    async def search_multiple_indexers(query: str, request: MultipleIndexerSearchRequest) -> StreamingResponse:
+    async def search_multiple_indexers(
+        query: str,
+        request: MultipleIndexerSearchRequest,
+        categories: list[str] | None = Query(default=None),
+        force: bool = False,
+    ) -> StreamingResponse:
         """Search multiple specific indexers."""
         if not request.indexer_ids:
             raise HTTPException(status_code=400, detail="At least one indexer ID is required")
@@ -612,6 +754,7 @@ def create_app() -> FastAPI:
             )
 
         validated_query = _validate_query(query)
+        validated_categories = _validate_categories(categories)
 
         stripped_ids = [idx.strip() for idx in request.indexer_ids if idx and idx.strip()]
         if not stripped_ids:
@@ -627,7 +770,12 @@ def create_app() -> FastAPI:
 
         try:
             return StreamingResponse(
-                multiple_indexers_event_generator(unique_indexer_ids, validated_query),
+                multiple_indexers_event_generator(
+                    unique_indexer_ids,
+                    validated_query,
+                    categories=validated_categories,
+                    force=force,
+                ),
                 media_type=STREAM_MEDIA_TYPE,
             )
         except Exception as e:  # noqa: BLE001

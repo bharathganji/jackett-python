@@ -2,7 +2,7 @@ import logging
 import os
 import threading
 import time
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 from diskcache import Cache
 
@@ -13,11 +13,14 @@ class DetailedIndexer(TypedDict):
     id: str
     site_link: str
     categories: list[str]
+    name: NotRequired[str]
+    type: NotRequired[str]
+    last_error: NotRequired[str]
 
 
 CACHE_DIR = os.path.join(os.getcwd(), "cache_dir")
 CACHE_KEY = "configured_indexers"
-CACHE_KEY_DETAILED = "configured_indexers_detailed_v3"
+CACHE_KEY_DETAILED = "configured_indexers_detailed_v4"
 CACHE_KEY_COOKIE = "jackett_cookie"
 CACHE_DURATION = 86400  # seconds (24 hours)
 CACHE_COOKIE_DURATION = 1209600  # seconds (14 days)
@@ -92,6 +95,19 @@ def _get_disk_cache() -> Any | None:
         return cache
 
 
+def close_cache() -> None:
+    """Close the initialized diskcache handle safely and reset it to _UNSET."""
+    global cache
+
+    with _cache_lock:
+        if cache is not _UNSET and cache is not None and hasattr(cache, "close"):
+            try:
+                cache.close()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"Error closing diskcache: {type(e).__name__}")
+        cache = _UNSET
+
+
 def reset_cache_state(reset_disk_cache: bool = False) -> None:
     """Clear in-memory caches and optionally close/reset the lazy diskcache handle (for tests)."""
     global cache, _stale_detailed_indexers
@@ -111,14 +127,9 @@ def reset_cache_state(reset_disk_cache: bool = False) -> None:
 
 def get_configured_indexers_from_cache() -> list[str] | None:
     """
-    Loads configured indexers from in-memory TTL cache or diskcache.
-    Returns None if cache is unavailable or key doesn't exist.
+    Loads configured indexers from in-memory TTL cache first, falling back to diskcache on miss or expiry.
+    Returns None if not found or unavailable.
     """
-    disk_cache = _get_disk_cache()
-    if disk_cache is None:
-        logger.debug("Cache not available")
-        return None
-
     now = time.monotonic()
     with _cache_lock:
         mem_entry = _indexer_memory_cache.get(CACHE_KEY)
@@ -127,6 +138,11 @@ def get_configured_indexers_from_cache() -> list[str] | None:
             if now < expires_at and isinstance(cached_val, list):
                 return list(cached_val)
             _indexer_memory_cache.pop(CACHE_KEY, None)
+
+    disk_cache = _get_disk_cache()
+    if disk_cache is None:
+        logger.debug("Cache not available")
+        return None
 
     try:
         result = disk_cache.get(CACHE_KEY)
@@ -143,40 +159,36 @@ def get_configured_indexers_from_cache() -> list[str] | None:
 
 def set_configured_indexers_in_cache(indexers: list[str]) -> bool:
     """
-    Saves configured indexers to diskcache and in-memory TTL cache.
-    Returns True if successful, False otherwise.
+    Saves configured indexers to in-memory TTL cache first, with best-effort diskcache persistence.
+    Returns True if the in-memory write succeeded, False on invalid input.
     """
-    disk_cache = _get_disk_cache()
-    if disk_cache is None:
-        logger.debug("Cache not available for writing")
-        return False
-
     if not isinstance(indexers, list):
         logger.error("Invalid indexers data type for cache")
         return False
 
+    with _cache_lock:
+        _indexer_memory_cache[CACHE_KEY] = (list(indexers), time.monotonic() + CACHE_DURATION)
+
+    disk_cache = _get_disk_cache()
+    if disk_cache is None:
+        logger.debug("Disk cache not available for writing; kept in-memory cache")
+        return True
+
     try:
         disk_cache.set(CACHE_KEY, indexers, expire=CACHE_DURATION)
-        with _cache_lock:
-            _indexer_memory_cache[CACHE_KEY] = (list(indexers), time.monotonic() + CACHE_DURATION)
         logger.debug(f"Cached {len(indexers)} indexers")
-        return True
     except Exception as e:  # noqa: BLE001
-        logger.error(f"Error writing to cache: {type(e).__name__}")
-        return False
+        logger.error(f"Error writing to disk cache: {type(e).__name__}")
+
+    return True
 
 
 def get_detailed_configured_indexers_from_cache() -> list[DetailedIndexer] | None:
     """
-    Loads detailed configured indexers from in-memory TTL cache or diskcache.
-    Returns None if cache is unavailable or key doesn't exist.
+    Loads detailed configured indexers from in-memory TTL cache first, falling back to diskcache on miss or expiry.
+    Returns None if not found or unavailable.
     """
     global _stale_detailed_indexers
-
-    disk_cache = _get_disk_cache()
-    if disk_cache is None:
-        logger.warning("Cache not available for detailed indexers")
-        return None
 
     now = time.monotonic()
     with _cache_lock:
@@ -186,6 +198,11 @@ def get_detailed_configured_indexers_from_cache() -> list[DetailedIndexer] | Non
             if now < expires_at and isinstance(cached_val, list):
                 return list(cached_val)
             _indexer_memory_cache.pop(CACHE_KEY_DETAILED, None)
+
+    disk_cache = _get_disk_cache()
+    if disk_cache is None:
+        logger.warning("Cache not available for detailed indexers")
+        return None
 
     try:
         logger.info(f"Attempting to read detailed indexers from cache key: {CACHE_KEY_DETAILED}")
@@ -208,15 +225,11 @@ def get_detailed_configured_indexers_from_cache() -> list[DetailedIndexer] | Non
 
 def set_detailed_configured_indexers_in_cache(indexers: list[DetailedIndexer]) -> bool:
     """
-    Saves detailed configured indexers to diskcache and in-memory TTL cache.
-    Returns True if successful, False otherwise.
+    Saves detailed configured indexers to in-memory TTL cache and stale fallback first,
+    with best-effort diskcache persistence.
+    Returns True if the in-memory write succeeded, False on invalid input.
     """
     global _stale_detailed_indexers
-
-    disk_cache = _get_disk_cache()
-    if disk_cache is None:
-        logger.warning("Cache not available for writing detailed indexers")
-        return False
 
     if not isinstance(indexers, list):
         logger.error("Invalid detailed indexers data type for cache")
@@ -235,18 +248,24 @@ def set_detailed_configured_indexers_in_cache(indexers: list[DetailedIndexer]) -
         logger.error("Invalid detailed indexers structure for cache")
         return False
 
+    with _cache_lock:
+        _indexer_memory_cache[CACHE_KEY_DETAILED] = (list(indexers), time.monotonic() + CACHE_DURATION)
+        if indexers:
+            _stale_detailed_indexers = list(indexers)
+
+    disk_cache = _get_disk_cache()
+    if disk_cache is None:
+        logger.warning("Disk cache not available for writing detailed indexers; kept in-memory cache")
+        return True
+
     try:
         logger.info(f"Attempting to cache {len(indexers)} detailed indexers with key: {CACHE_KEY_DETAILED}")
         disk_cache.set(CACHE_KEY_DETAILED, indexers, expire=CACHE_DURATION)
-        with _cache_lock:
-            _indexer_memory_cache[CACHE_KEY_DETAILED] = (list(indexers), time.monotonic() + CACHE_DURATION)
-            if indexers:
-                _stale_detailed_indexers = list(indexers)
         logger.info(f"Successfully cached {len(indexers)} detailed indexers")
-        return True
     except Exception as e:  # noqa: BLE001
-        logger.error(f"Error writing detailed indexers to cache: {type(e).__name__}")
-        return False
+        logger.error(f"Error writing detailed indexers to disk cache: {type(e).__name__}")
+
+    return True
 
 
 def get_stale_detailed_indexers_from_cache() -> list[DetailedIndexer] | None:

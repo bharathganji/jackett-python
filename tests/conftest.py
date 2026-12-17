@@ -6,6 +6,7 @@ from app.api import reset_refresh_cooldown
 from app.services import cache as cache_module
 from app.services.jackett_client import (
     circuit_breaker,
+    reset_auth_failure_cooldown,
     reset_indexer_semaphore,
 )
 
@@ -31,6 +32,7 @@ def hermetic_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     cache_module.reset_cache_state(reset_disk_cache=True)
     circuit_breaker.reset()
     reset_indexer_semaphore()
+    reset_auth_failure_cooldown()
     reset_refresh_cooldown()
 
     yield
@@ -38,4 +40,5 @@ def hermetic_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     cache_module.reset_cache_state(reset_disk_cache=True)
     circuit_breaker.reset()
     reset_indexer_semaphore()
+    reset_auth_failure_cooldown()
     reset_refresh_cooldown()
