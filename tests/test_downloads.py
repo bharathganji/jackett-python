@@ -2,9 +2,10 @@ import asyncio
 import base64
 import json
 import time
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from typing import Any
 from unittest.mock import patch
+from urllib.parse import parse_qs
 
 import httpx
 import pytest
@@ -13,8 +14,17 @@ from pydantic import ValidationError
 
 from app.api import app
 from app.config import Settings, reset_settings_cache
+from app.services.download_clients import (
+    DownloadClientConfigError,
+    _ConfiguredClient,
+    _qb_login,
+    _transmission_rpc_call,
+    get_configured_clients,
+    reset_download_client_state,
+)
 from app.services.http_client import close_http_client, get_http_client, init_http_client
 from app.services.torrent_proxy import (
+    STREAM_CHUNK_SIZE,
     TorrentFetchError,
     TorrentTimeoutError,
     TorrentUrlValidationError,
@@ -139,13 +149,13 @@ def test_get_download_clients_qbittorrent_and_transmission_reachable(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("QBITTORRENT_URL", "http://qb.internal:8080/")
+    monkeypatch.setenv("QBITTORRENT_URL", "http://qbittorrent:8080/")
     monkeypatch.setenv("QBITTORRENT_USERNAME", "qbadmin")
     monkeypatch.setenv("QBITTORRENT_PASSWORD", "super-secret-qb-pass")
     monkeypatch.setenv("QBITTORRENT_DEFAULT_CATEGORY", "movies")
     monkeypatch.setenv("QBITTORRENT_DEFAULT_TAGS", "jackett, hd")
     monkeypatch.setenv("QBITTORRENT_DEFAULT_PAUSED", "true")
-    monkeypatch.setenv("TRANSMISSION_URL", "http://tr.internal:9091")
+    monkeypatch.setenv("TRANSMISSION_URL", "http://transmission:9091")
     monkeypatch.setenv("TRANSMISSION_USERNAME", "truser")
     monkeypatch.setenv("TRANSMISSION_PASSWORD", "super-secret-tr-pass")
     monkeypatch.setenv("TRANSMISSION_DEFAULT_PAUSED", "false")
@@ -157,11 +167,11 @@ def test_get_download_clients_qbittorrent_and_transmission_reachable(
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal tr_calls
         url = str(request.url)
-        if url == "http://qb.internal:8080/api/v2/auth/login":
+        if url == "http://qbittorrent:8080/api/v2/auth/login":
             return httpx.Response(200, text="Ok.")
-        if url == "http://qb.internal:8080/api/v2/torrents/categories":
+        if url == "http://qbittorrent:8080/api/v2/torrents/categories":
             return httpx.Response(200, json={"tv": {"name": "tv"}, "movies": {"name": "movies"}})
-        if url == "http://tr.internal:9091/transmission/rpc":
+        if url == "http://transmission:9091/transmission/rpc":
             tr_calls += 1
             if tr_calls == 1:
                 return httpx.Response(409, headers={"X-Transmission-Session-Id": "sess-123"})
@@ -220,7 +230,7 @@ def test_get_download_clients_gracefully_handles_unreachable_client(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("QBITTORRENT_URL", "http://qb.offline:8080")
+    monkeypatch.setenv("QBITTORRENT_URL", "http://qbittorrent-offline:8080")
     monkeypatch.setenv("QBITTORRENT_USERNAME", "admin")
     monkeypatch.setenv("QBITTORRENT_PASSWORD", "top-secret-password")
     reset_settings_cache()
@@ -349,7 +359,7 @@ def test_send_downloads_qbittorrent_magnet_and_torrent_upload(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("QBITTORRENT_URL", "http://qb.internal:8080")
+    monkeypatch.setenv("QBITTORRENT_URL", "http://qbittorrent:8080")
     monkeypatch.setenv("QBITTORRENT_USERNAME", "admin")
     monkeypatch.setenv("QBITTORRENT_PASSWORD", "secret")
     monkeypatch.setenv("QBITTORRENT_DEFAULT_CATEGORY", "default_cat")
@@ -419,7 +429,7 @@ def test_send_downloads_transmission_handshake_and_partial_failure(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("TRANSMISSION_URL", "http://tr.internal:9091/transmission/rpc")
+    monkeypatch.setenv("TRANSMISSION_URL", "http://transmission:9091/transmission/rpc")
     monkeypatch.setenv("TRANSMISSION_USERNAME", "truser")
     monkeypatch.setenv("TRANSMISSION_PASSWORD", "trpass")
     reset_settings_cache()
@@ -502,7 +512,7 @@ def test_send_downloads_validation_and_unconfigured_errors(
     assert resp_unconfigured.status_code == 503
 
     # Configure qBittorrent for remaining validation checks
-    monkeypatch.setenv("QBITTORRENT_URL", "http://qb.internal:8080")
+    monkeypatch.setenv("QBITTORRENT_URL", "http://qbittorrent:8080")
     reset_settings_cache()
 
     # Unknown client_id -> 400
@@ -714,8 +724,8 @@ async def test_shared_http_client_does_not_persist_cookies_and_proxy_sends_no_co
                 first = await fetch_jackett_torrent(f"{TEST_JACKETT_URL}/dl/tracker/1")
                 second = await fetch_jackett_torrent(f"{TEST_JACKETT_URL}/dl/tracker/2")
 
-        assert first == SAMPLE_TORRENT_BYTES
-        assert second == SAMPLE_TORRENT_BYTES
+        assert first.torrent_bytes == SAMPLE_TORRENT_BYTES
+        assert second.torrent_bytes == SAMPLE_TORRENT_BYTES
         assert captured_cookie_headers == [None, None]
     finally:
         await close_http_client()
@@ -815,7 +825,7 @@ def test_send_downloads_records_item_failure_on_non_torrent_upstream_payload(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("QBITTORRENT_URL", "http://qb.internal:8080")
+    monkeypatch.setenv("QBITTORRENT_URL", "http://qbittorrent:8080")
     reset_settings_cache()
 
     def qb_handler(request: httpx.Request) -> httpx.Response:
@@ -929,7 +939,7 @@ def test_send_downloads_qbittorrent_runs_concurrently_with_semaphore_bound_and_o
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("QBITTORRENT_URL", "http://qb.internal:8080")
+    monkeypatch.setenv("QBITTORRENT_URL", "http://qbittorrent:8080")
     monkeypatch.setenv("QBITTORRENT_USERNAME", "admin")
     monkeypatch.setenv("QBITTORRENT_PASSWORD", "secret")
     monkeypatch.setenv("DOWNLOAD_BATCH_CONCURRENCY", "4")
@@ -1003,7 +1013,7 @@ def test_send_downloads_transmission_runs_concurrently_with_single_409_handshake
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("TRANSMISSION_URL", "http://tr.internal:9091/transmission/rpc")
+    monkeypatch.setenv("TRANSMISSION_URL", "http://transmission:9091/transmission/rpc")
     monkeypatch.setenv("DOWNLOAD_BATCH_CONCURRENCY", "4")
     reset_settings_cache()
 
@@ -1062,3 +1072,415 @@ def test_send_downloads_transmission_runs_concurrently_with_single_409_handshake
     assert [r["id"] for r in data["results"]] == [f"tr-{i}" for i in range(12)]
     assert data["results"][0]["status"] == "failed"
     assert data["results"][7]["status"] == "failed"
+
+
+# ---------------------------------------------------------------------------
+# Wave 6: Streaming proxy & magnet: redirect handling
+# ---------------------------------------------------------------------------
+
+
+def test_proxy_torrent_streams_multi_chunk_payload_and_closes_upstream(client: TestClient) -> None:
+    # Build a valid bencoded torrent larger than 2 * STREAM_CHUNK_SIZE
+    pieces_len = STREAM_CHUNK_SIZE * 2 + 100
+    large_torrent = (
+        b"d8:announce24:https://tracker.test/ann4:infod4:name4:test6:pieces"
+        + str(pieces_len).encode("ascii")
+        + b":"
+        + (b"A" * pieces_len)
+        + b"ee"
+    )
+    stream_closed = False
+
+    class ChunkedStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            step = 16384
+            for offset in range(0, len(large_torrent), step):
+                yield large_torrent[offset : offset + step]
+
+        async def aclose(self) -> None:
+            nonlocal stream_closed
+            stream_closed = True
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=ChunkedStream(),
+            headers={"Content-Type": "application/x-bittorrent"},
+        )
+
+    with patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(handler)):
+        response = client.get(
+            "/downloads/torrent",
+            params={"url": f"{TEST_JACKETT_URL}/dl/tracker/large"},
+            headers=AUTH_HEADERS,
+        )
+
+    assert response.status_code == 200
+    assert response.content == large_torrent
+    assert stream_closed is True
+
+
+def test_proxy_torrent_returns_302_for_single_and_multi_hop_magnet_redirects(client: TestClient) -> None:
+    def single_hop(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": SAMPLE_MAGNET})
+
+    with patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(single_hop)):
+        resp = client.get(
+            "/downloads/torrent",
+            params={"url": f"{TEST_JACKETT_URL}/dl/tracker/magnet1"},
+            headers=AUTH_HEADERS,
+            follow_redirects=False,
+        )
+    assert resp.status_code == 302
+    assert resp.headers["location"] == SAMPLE_MAGNET
+    assert resp.headers["cache-control"] == "no-store"
+
+    def multi_hop(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/dl/tracker/hop1":
+            return httpx.Response(302, headers={"Location": "/dl/tracker/hop2"})
+        return httpx.Response(302, headers={"Location": SAMPLE_MAGNET})
+
+    with patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(multi_hop)):
+        resp_multi = client.get(
+            "/downloads/torrent",
+            params={"url": f"{TEST_JACKETT_URL}/dl/tracker/hop1"},
+            headers=AUTH_HEADERS,
+            follow_redirects=False,
+        )
+    assert resp_multi.status_code == 302
+    assert resp_multi.headers["location"] == SAMPLE_MAGNET
+
+    # Malformed magnet: redirect returns 400
+    def bad_magnet(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": "magnet:"})
+
+    with patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(bad_magnet)):
+        resp_bad = client.get(
+            "/downloads/torrent",
+            params={"url": f"{TEST_JACKETT_URL}/dl/tracker/badmagnet"},
+            headers=AUTH_HEADERS,
+            follow_redirects=False,
+        )
+    assert resp_bad.status_code == 400
+
+
+def test_send_downloads_handles_jackett_magnet_redirect_for_qb_and_transmission(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("QBITTORRENT_URL", "http://qbittorrent:8080")
+    monkeypatch.setenv("TRANSMISSION_URL", "http://transmission:9091/transmission/rpc")
+    reset_settings_cache()
+
+    qb_payloads: list[bytes] = []
+    tr_payloads: list[dict[str, Any]] = []
+
+    def dl_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "qbittorrent" and request.url.path == "/api/v2/torrents/add":
+            qb_payloads.append(request.content)
+            return httpx.Response(200, text="Ok.")
+        if request.url.host == "transmission":
+            if request.headers.get("X-Transmission-Session-Id") != "sess-mag":
+                return httpx.Response(409, headers={"X-Transmission-Session-Id": "sess-mag"})
+            tr_payloads.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"result": "success", "arguments": {"torrent-added": {"id": 9}}})
+        return httpx.Response(404)
+
+    def jackett_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": SAMPLE_MAGNET})
+
+    with (
+        patch(
+            "app.services.download_clients._create_download_http_client",
+            side_effect=lambda timeout: _mock_async_client(dl_handler),
+        ),
+        patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(jackett_handler)),
+    ):
+        resp_qb = client.post(
+            "/downloads/send",
+            headers=AUTH_HEADERS,
+            json={
+                "client_id": "qbittorrent",
+                "items": [{"id": "m1", "title": "Magnet Redirect", "download_url": f"{TEST_JACKETT_URL}/dl/t/1"}],
+            },
+        )
+        resp_tr = client.post(
+            "/downloads/send",
+            headers=AUTH_HEADERS,
+            json={
+                "client_id": "transmission",
+                "items": [{"id": "m2", "title": "Magnet Redirect", "download_url": f"{TEST_JACKETT_URL}/dl/t/2"}],
+            },
+        )
+
+    assert resp_qb.status_code == 200
+    assert resp_qb.json()["queued"] == 1
+    assert parse_qs(qb_payloads[0].decode("utf-8"))["urls"] == [SAMPLE_MAGNET]
+
+    assert resp_tr.status_code == 200
+    assert resp_tr.json()["queued"] == 1
+    assert tr_payloads[0]["arguments"]["filename"] == SAMPLE_MAGNET
+
+
+# ---------------------------------------------------------------------------
+# Wave 6: Pooled download client & cached sessions
+# ---------------------------------------------------------------------------
+
+
+def test_pooled_download_client_reuses_qbittorrent_and_transmission_sessions_and_recovers(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("QBITTORRENT_URL", "http://qbittorrent:8080")
+    monkeypatch.setenv("QBITTORRENT_USERNAME", "qbuser")
+    monkeypatch.setenv("QBITTORRENT_PASSWORD", "qbpass")
+    monkeypatch.setenv("TRANSMISSION_URL", "http://transmission:9091/transmission/rpc")
+    reset_settings_cache()
+
+    qb_logins = 0
+    qb_adds = 0
+    qb_expire_next = False
+    tr_409s = 0
+    tr_adds = 0
+    tr_active_session = "sess-v1"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal qb_logins, qb_adds, qb_expire_next, tr_409s, tr_adds
+        if request.url.host == "qbittorrent":
+            if request.url.path == "/api/v2/auth/login":
+                qb_logins += 1
+                return httpx.Response(200, text="Ok.")
+            if request.url.path == "/api/v2/torrents/add":
+                if qb_expire_next:
+                    qb_expire_next = False
+                    return httpx.Response(403, text="Forbidden")
+                qb_adds += 1
+                return httpx.Response(200, text="Ok.")
+        if request.url.host == "transmission":
+            if request.headers.get("X-Transmission-Session-Id") != tr_active_session:
+                tr_409s += 1
+                return httpx.Response(409, headers={"X-Transmission-Session-Id": tr_active_session})
+            tr_adds += 1
+            return httpx.Response(200, json={"result": "success", "arguments": {"torrent-added": {"id": tr_adds}}})
+        return httpx.Response(404)
+
+    pooled_mock = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    with patch("app.services.download_clients._download_http_client", pooled_mock):
+        # 5 consecutive single-item qBittorrent sends -> 1 login + 5 adds
+        for i in range(5):
+            r = client.post(
+                "/downloads/send",
+                headers=AUTH_HEADERS,
+                json={"client_id": "qbittorrent", "items": [{"id": f"q{i}", "magnet_uri": SAMPLE_MAGNET}]},
+            )
+            assert r.status_code == 200
+            assert r.json()["queued"] == 1
+        assert qb_logins == 1
+        assert qb_adds == 5
+
+        # Expired qBittorrent session (403) transparently re-authenticates once and succeeds
+        qb_expire_next = True
+        r_reauth = client.post(
+            "/downloads/send",
+            headers=AUTH_HEADERS,
+            json={"client_id": "qbittorrent", "items": [{"id": "q-reauth", "magnet_uri": SAMPLE_MAGNET}]},
+        )
+        assert r_reauth.status_code == 200
+        assert r_reauth.json()["queued"] == 1
+        assert qb_logins == 2
+
+        # Credential change invalidates cached qBittorrent auth state
+        monkeypatch.setenv("QBITTORRENT_PASSWORD", "qbpass-rotated")
+        reset_settings_cache()
+        r_rot = client.post(
+            "/downloads/send",
+            headers=AUTH_HEADERS,
+            json={"client_id": "qbittorrent", "items": [{"id": "q-rot", "magnet_uri": SAMPLE_MAGNET}]},
+        )
+        assert r_rot.status_code == 200
+        assert qb_logins == 3
+
+        # 5 consecutive single-item Transmission sends -> 1 409 handshake + 5 adds
+        for i in range(5):
+            r = client.post(
+                "/downloads/send",
+                headers=AUTH_HEADERS,
+                json={"client_id": "transmission", "items": [{"id": f"t{i}", "magnet_uri": SAMPLE_MAGNET}]},
+            )
+            assert r.status_code == 200
+            assert r.json()["queued"] == 1
+        assert tr_409s == 1
+        assert tr_adds == 5
+
+        # Rotated Transmission session triggers 1 refresh 409 and succeeds
+        tr_active_session = "sess-v2"
+        r_tr_rot = client.post(
+            "/downloads/send",
+            headers=AUTH_HEADERS,
+            json={"client_id": "transmission", "items": [{"id": "t-rot", "magnet_uri": SAMPLE_MAGNET}]},
+        )
+        assert r_tr_rot.status_code == 200
+        assert r_tr_rot.json()["queued"] == 1
+        assert tr_409s == 2
+
+    asyncio.run(pooled_mock.aclose())
+
+
+# ---------------------------------------------------------------------------
+# Wave 6: Batch transport fail-fast & monotonic batch deadline
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("client_id", ["qbittorrent", "transmission"])
+def test_send_downloads_aborts_batch_on_transport_error_with_at_most_one_jackett_fetch(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    client_id: str,
+) -> None:
+    monkeypatch.setenv("QBITTORRENT_URL", "http://qbittorrent:8080")
+    monkeypatch.setenv("TRANSMISSION_URL", "http://transmission:9091/transmission/rpc")
+    monkeypatch.setenv("DOWNLOAD_BATCH_CONCURRENCY", "1")
+    reset_settings_cache()
+
+    jackett_fetches = 0
+
+    def offline_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("Connection refused")
+
+    def jackett_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal jackett_fetches
+        jackett_fetches += 1
+        return httpx.Response(200, content=SAMPLE_TORRENT_BYTES)
+
+    items = [
+        {"id": f"item-{i}", "title": f"Item {i}", "download_url": f"{TEST_JACKETT_URL}/dl/t/{i}"} for i in range(15)
+    ]
+
+    with (
+        patch(
+            "app.services.download_clients._create_download_http_client",
+            side_effect=lambda timeout: _mock_async_client(offline_handler),
+        ),
+        patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(jackett_handler)),
+    ):
+        response = client.post(
+            "/downloads/send",
+            headers=AUTH_HEADERS,
+            json={"client_id": client_id, "items": items},
+        )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["queued"] == 0
+    assert data["failed"] == 15
+    assert jackett_fetches <= 1
+    assert all(r["status"] == "failed" and r["error"] for r in data["results"])
+
+
+def test_send_downloads_enforces_monotonic_batch_deadline(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("QBITTORRENT_URL", "http://qbittorrent:8080")
+    monkeypatch.setenv("DOWNLOAD_BATCH_CONCURRENCY", "1")
+    monkeypatch.setenv("DOWNLOAD_BATCH_DEADLINE_SECONDS", "0.12")
+    reset_settings_cache()
+
+    async def slow_qb_handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.08)
+        return httpx.Response(200, text="Ok.")
+
+    items = [{"id": f"d-{i}", "magnet_uri": SAMPLE_MAGNET} for i in range(6)]
+    with patch(
+        "app.services.download_clients._create_download_http_client",
+        side_effect=lambda timeout: _mock_async_client(slow_qb_handler),
+    ):
+        response = client.post(
+            "/downloads/send",
+            headers=AUTH_HEADERS,
+            json={"client_id": "qbittorrent", "items": items},
+        )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["queued"] >= 1
+    assert data["failed"] >= 1
+    assert any("deadline" in (r["error"] or "").lower() for r in data["results"] if r["status"] == "failed")
+
+
+# ---------------------------------------------------------------------------
+# Wave 6: is_secure_url enforcement on download client URLs (CWE-319)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_download_clients_reject_remote_plaintext_http_urls_with_zero_outbound_requests(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("QBITTORRENT_URL", "http://remote-qb.example.com:8080")
+    monkeypatch.setenv("QBITTORRENT_USERNAME", "secret-qb-user")
+    monkeypatch.setenv("QBITTORRENT_PASSWORD", "secret-qb-pass")
+    monkeypatch.setenv("TRANSMISSION_URL", "http://remote-tr.example.com:9091")
+    monkeypatch.setenv("TRANSMISSION_USERNAME", "secret-tr-user")
+    monkeypatch.setenv("TRANSMISSION_PASSWORD", "secret-tr-pass")
+    reset_settings_cache()
+
+    outbound_requests: list[str] = []
+
+    def trap_handler(request: httpx.Request) -> httpx.Response:
+        outbound_requests.append(str(request.url))
+        return httpx.Response(200, text="Ok.")
+
+    with patch(
+        "app.services.download_clients._create_download_http_client",
+        side_effect=lambda timeout: _mock_async_client(trap_handler),
+    ):
+        resp_clients = client.get("/downloads/clients", headers=AUTH_HEADERS)
+        resp_send = client.post(
+            "/downloads/send",
+            headers=AUTH_HEADERS,
+            json={"items": [{"magnet_uri": SAMPLE_MAGNET}]},
+        )
+
+    assert resp_clients.status_code == 200
+    assert resp_clients.json() == {"clients": [], "default_client_id": None}
+    assert resp_send.status_code == 503
+    assert get_configured_clients() == []
+    assert outbound_requests == []
+
+    # Defense-in-depth: direct internal calls with credentials also refuse insecure URLs
+    insecure_qb = _ConfiguredClient(
+        id="qbittorrent",
+        type="qbittorrent",
+        name="qBittorrent",
+        url="http://remote-qb.example.com:8080",
+        username="secret-qb-user",
+        password="secret-qb-pass",
+        default_category=None,
+        default_tags=(),
+        default_paused=False,
+        supports_categories=True,
+        supports_tags=True,
+        supports_paused=True,
+    )
+    insecure_tr = _ConfiguredClient(
+        id="transmission",
+        type="transmission",
+        name="Transmission",
+        url="http://remote-tr.example.com:9091/transmission/rpc",
+        username="secret-tr-user",
+        password="secret-tr-pass",
+        default_category=None,
+        default_tags=(),
+        default_paused=False,
+        supports_categories=False,
+        supports_tags=False,
+        supports_paused=True,
+    )
+    async with _mock_async_client(trap_handler) as mock_client:
+        assert await _qb_login(mock_client, insecure_qb) is False
+        with pytest.raises(DownloadClientConfigError, match="insecure URL"):
+            await _transmission_rpc_call(mock_client, insecure_tr, {"method": "session-get"}, session_id=None)
+    assert outbound_requests == []
+    reset_download_client_state()

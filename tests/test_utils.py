@@ -1,4 +1,5 @@
 from app.services.utils import (
+    MAX_DESCRIPTION_LENGTH,
     ResultDeduplicator,
     create_magnet_link,
     sanitize_http_url,
@@ -198,7 +199,7 @@ def test_trimmed_result_leechers_peers_fallback_and_sanitization() -> None:
     res_zero = trimmed_result({"Title": "T2", "Leechers": 0, "Peers": 17})
     assert res_zero["Leechers"] == 0
 
-    # Sanitizes unsafe Details, MagnetUri, Link, DownloadLink
+    # Sanitizes unsafe Details, MagnetUri, Link, DownloadLink (omitted when None)
     res_unsafe = trimmed_result(
         {
             "Title": "Unsafe",
@@ -208,10 +209,10 @@ def test_trimmed_result_leechers_peers_fallback_and_sanitization() -> None:
             "InfoHash": "deadbeef&tr=http://inert-tracker.test/announce",
         }
     )
-    assert res_unsafe["Details"] is None
-    assert res_unsafe["MagnetUri"] is None
-    assert res_unsafe["DownloadLink"] is None
-    assert res_unsafe["Link"] is None
+    assert "Details" not in res_unsafe
+    assert "MagnetUri" not in res_unsafe
+    assert "DownloadLink" not in res_unsafe
+    assert "Link" not in res_unsafe
 
 
 def test_trimmed_result_additive_metadata_and_poster_sanitization() -> None:
@@ -231,7 +232,7 @@ def test_trimmed_result_additive_metadata_and_poster_sanitization() -> None:
     }
     trimmed = trimmed_result(raw)
 
-    assert len(trimmed) == 26
+    assert all(v is not None for v in trimmed.values())
     assert trimmed["Imdb"] == 1234567
     assert trimmed["TMDb"] == 98765
     assert trimmed["TVDBId"] == 54321
@@ -242,8 +243,9 @@ def test_trimmed_result_additive_metadata_and_poster_sanitization() -> None:
     assert trimmed["TrackerType"] == "private"
     assert trimmed["Description"] == "Full release description"
 
-    # Nullable defaults when omitted
+    # Optional fields are omitted when absent/None
     minimal = trimmed_result({"Title": "Minimal"})
+    assert minimal == {"Title": "Minimal"}
     for key in (
         "Imdb",
         "TMDb",
@@ -255,10 +257,9 @@ def test_trimmed_result_additive_metadata_and_poster_sanitization() -> None:
         "TrackerType",
         "Description",
     ):
-        assert key in minimal
-        assert minimal[key] is None
+        assert key not in minimal
 
-    # Poster URL sanitization rejects unsafe schemes and control characters
+    # Poster URL sanitization rejects unsafe schemes and control characters (key omitted)
     for unsafe_poster in (
         "javascript:alert(1)",
         "data:image/png;base64,AAAA",
@@ -266,7 +267,74 @@ def test_trimmed_result_additive_metadata_and_poster_sanitization() -> None:
         "https://example.com/poster\n.jpg",
         12345,
     ):
-        assert trimmed_result({"Title": "Bad Poster", "Poster": unsafe_poster})["Poster"] is None
+        assert "Poster" not in trimmed_result({"Title": "Bad Poster", "Poster": unsafe_poster})
+
+
+def test_url_and_magnet_regex_boundary_cases() -> None:
+    for invalid_http in (
+        "http://",
+        "https://",
+        "http:///no-host",
+        "http://?query=1",
+        "http://#fragment",
+        "http://\x7fexample.com",
+        "ftp://example.com/file",
+    ):
+        assert sanitize_http_url(invalid_http) is None
+
+    assert sanitize_http_url("http://example.com") == "http://example.com"
+    assert sanitize_http_url("HTTPS://Example.org:8443/dl/1?a=b#c") == "HTTPS://Example.org:8443/dl/1?a=b#c"
+
+    for invalid_magnet in (
+        "magnet:",
+        "magnet:?",
+        "magnet:#frag",
+        "magnet:?#frag",
+        "magnet:?xt=urn:btih:abc\n",
+        "magnet:?xt=urn:btih:abc\x7f",
+        "http://example.com",
+    ):
+        assert sanitize_magnet_uri(invalid_magnet) is None
+
+    assert sanitize_magnet_uri("magnet:?xt=urn:btih:abc") == "magnet:?xt=urn:btih:abc"
+    assert sanitize_magnet_uri("MAGNET:?xt=urn:btih:abc#frag") == "MAGNET:?xt=urn:btih:abc#frag"
+    assert sanitize_magnet_uri("magnet:xt=urn:btih:abc") == "magnet:xt=urn:btih:abc"
+
+
+def test_trimmed_result_preserves_falsy_non_none_values_and_caps_description() -> None:
+    long_desc = "  " + ("A" * (MAX_DESCRIPTION_LENGTH + 250)) + "  "
+    trimmed = trimmed_result(
+        {
+            "Title": "Zero Values",
+            "Size": 0,
+            "Seeders": 0,
+            "Leechers": 0,
+            "Files": 0,
+            "Grabs": 0,
+            "Category": [],
+            "DownloadVolumeFactor": 0.0,
+            "UploadVolumeFactor": 0.0,
+            "MinimumRatio": 0.0,
+            "MinimumSeedTime": 0,
+            "Description": long_desc,
+        }
+    )
+
+    assert trimmed["Size"] == 0
+    assert trimmed["Seeders"] == 0
+    assert trimmed["Leechers"] == 0
+    assert trimmed["Files"] == 0
+    assert trimmed["Grabs"] == 0
+    assert trimmed["Category"] == []
+    assert trimmed["DownloadVolumeFactor"] == 0.0
+    assert trimmed["UploadVolumeFactor"] == 0.0
+    assert trimmed["MinimumRatio"] == 0.0
+    assert trimmed["MinimumSeedTime"] == 0
+    assert trimmed["Description"] == "A" * MAX_DESCRIPTION_LENGTH
+
+    # Blank or non-string descriptions are omitted
+    assert "Description" not in trimmed_result({"Title": "Blank", "Description": "   \t\n  "})
+    assert "Description" not in trimmed_result({"Title": "NonStr", "Description": 12345})
 
 
 def test_result_deduplicator() -> None:

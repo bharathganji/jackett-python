@@ -28,6 +28,7 @@ from app.api.security import (
     MAX_CATEGORY_IDS,
     QUERY_REQUIRED_ERROR,
     MultipleIndexerSearchRequest,
+    get_request_settings,
     require_api_auth,
 )
 from app.api.streaming import (
@@ -46,6 +47,7 @@ from app.api.streaming import (
 )
 from app.config import Settings, get_settings
 from app.services.cache import close_cache
+from app.services.download_clients import close_download_http_client, init_download_http_client
 from app.services.http_client import close_http_client, init_http_client
 from app.services.resilience import CircuitBreaker, circuit_breaker, get_indexer_semaphore
 
@@ -74,6 +76,7 @@ __all__ = [
     "format_sse_event",
     "format_sse_result_bytes",
     "get_indexer_ids_from_cache",
+    "get_request_settings",
     "lifespan",
     "load_detailed_indexers",
     "managed_indexer_tasks",
@@ -97,9 +100,10 @@ class AppState:
 
 @asynccontextmanager
 async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
-    """Manage shared resources (pooled httpx.AsyncClient and diskcache) across FastAPI app lifecycle."""
+    """Manage shared resources (pooled httpx.AsyncClients and diskcache) across FastAPI app lifecycle."""
     current_settings: Settings = getattr(fastapi_app.state, "settings", None) or get_settings()
     http_client = init_http_client()
+    init_download_http_client()
     fastapi_app.state.app_state = AppState(
         settings=current_settings,
         http_client=http_client,
@@ -109,6 +113,7 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        await close_download_http_client()
         await close_http_client()
         await asyncio.to_thread(close_cache)
 
@@ -127,7 +132,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         description="FastAPI streaming wrapper for Jackett API",
         lifespan=lifespan,
     )
-    fastapi_app.state.settings = current_settings
+    fastapi_app.state.settings = settings
     fastapi_app.add_middleware(CORSMiddleware, **cors_config)
     fastapi_app.add_middleware(SecurityHeadersMiddleware)
     fastapi_app.include_router(build_router())

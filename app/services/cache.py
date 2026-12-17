@@ -312,6 +312,31 @@ def get_stale_detailed_indexers_from_cache() -> list[DetailedIndexer] | None:
     return None
 
 
+def set_stale_fallback_indexers_in_memory(
+    detailed_indexers: list[DetailedIndexer],
+    ttl_seconds: float,
+) -> None:
+    """
+    Store stale fallback indexers in memory only with a short retry TTL without touching diskcache.
+    Does not overwrite an existing unexpired in-memory entry that has a longer remaining TTL.
+    """
+    if ttl_seconds <= 0.0:
+        return
+
+    now = time.monotonic()
+    new_expires_at = now + ttl_seconds
+    simple_indexers = [indexer["id"] for indexer in detailed_indexers if "id" in indexer]
+
+    with _cache_lock:
+        existing_detailed = _indexer_memory_cache.get(CACHE_KEY_DETAILED)
+        if existing_detailed is None or existing_detailed[1] < new_expires_at:
+            _indexer_memory_cache[CACHE_KEY_DETAILED] = (list(detailed_indexers), new_expires_at)
+
+        existing_simple = _indexer_memory_cache.get(CACHE_KEY)
+        if existing_simple is None or existing_simple[1] < new_expires_at:
+            _indexer_memory_cache[CACHE_KEY] = (simple_indexers, new_expires_at)
+
+
 def get_jackett_cookie_from_cache() -> str | None:
     """
     Loads Jackett cookie from in-memory TTL cache only (never persisted to disk).

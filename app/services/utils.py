@@ -1,9 +1,12 @@
 import re
 from typing import Any
-from urllib.parse import urlparse
+
+MAX_DESCRIPTION_LENGTH = 1024
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 _INFOHASH_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[A-Za-z2-7]{32}|[0-9a-fA-F]{64})$")
+_HTTP_URL_RE = re.compile(r"^https?://[^\s/?#]+", re.IGNORECASE)
+_MAGNET_URI_RE = re.compile(r"^magnet:(?:\?[^#]+|[^?#][^#]*)", re.IGNORECASE)
 
 
 def sanitize_http_url(value: Any) -> str | None:
@@ -14,10 +17,7 @@ def sanitize_http_url(value: Any) -> str | None:
     if not isinstance(value, str) or _CONTROL_CHARS_RE.search(value):
         return None
     candidate = value.strip()
-    if not candidate:
-        return None
-    parsed = urlparse(candidate)
-    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+    if not candidate or _HTTP_URL_RE.match(candidate) is None:
         return None
     return candidate
 
@@ -30,10 +30,7 @@ def sanitize_magnet_uri(value: Any) -> str | None:
     if not isinstance(value, str) or _CONTROL_CHARS_RE.search(value):
         return None
     candidate = value.strip()
-    if not candidate:
-        return None
-    parsed = urlparse(candidate)
-    if parsed.scheme.lower() != "magnet" or not (parsed.query or parsed.path):
+    if not candidate or _MAGNET_URI_RE.match(candidate) is None:
         return None
     return candidate
 
@@ -56,38 +53,81 @@ def validate_infohash(value: Any) -> str | None:
     return candidate.lower()
 
 
+def _sanitize_description(value: Any) -> str | None:
+    """Trim description whitespace, drop blank/non-string values, and cap length at MAX_DESCRIPTION_LENGTH."""
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if len(stripped) > MAX_DESCRIPTION_LENGTH:
+        return stripped[:MAX_DESCRIPTION_LENGTH]
+    return stripped
+
+
+def _resolve_magnet_link(
+    raw_link: Any,
+    sanitized_magnet: str | None,
+    sanitized_http_link: str | None,
+    infohash: Any,
+) -> str | None:
+    """
+    Resolve primary Link preserving fallback order:
+    valid MagnetUri -> valid InfoHash (when raw Link is not None) -> valid HTTP Link -> magnet Link.
+    """
+    if sanitized_magnet is not None:
+        return sanitized_magnet
+
+    valid_hash = validate_infohash(infohash)
+    if raw_link is not None and valid_hash is not None:
+        return f"magnet:?xt=urn:btih:{valid_hash}"
+
+    if sanitized_http_link is not None:
+        return sanitized_http_link
+
+    return sanitize_magnet_uri(raw_link)
+
+
 def create_magnet_link(result: dict[str, Any]) -> str | None:
     """
     Creates a validated magnet or download link from a result dictionary.
     Preserves fallback order: valid MagnetUri -> valid InfoHash (when Link is present) -> valid Link.
     """
-    torrenturl = result.get("Link")
-    infohash = result.get("InfoHash")
-    magneturi = result.get("MagnetUri")
-
-    valid_magnet = sanitize_magnet_uri(magneturi)
-    if valid_magnet is not None:
-        return valid_magnet
-
-    valid_hash = validate_infohash(infohash)
-    if torrenturl is not None and valid_hash is not None:
-        return f"magnet:?xt=urn:btih:{valid_hash}"
-
-    return sanitize_download_url(torrenturl)
+    raw_link = result.get("Link")
+    sanitized_magnet = sanitize_magnet_uri(result.get("MagnetUri"))
+    if sanitized_magnet is not None:
+        return sanitized_magnet
+    return _resolve_magnet_link(
+        raw_link,
+        None,
+        sanitize_http_url(raw_link),
+        result.get("InfoHash"),
+    )
 
 
 def trimmed_result(result: dict[str, Any]) -> dict[str, Any]:
     """
     Trims and formats a result dictionary for API response.
-    Emits PascalCase keys aligned with jackett-search-ui, including additive metadata fields.
+    Emits PascalCase keys aligned with jackett-search-ui, omitting keys whose value is None
+    while preserving valid falsy values (0, 0.0, []).
     """
+    raw_link = result.get("Link")
+    sanitized_magnet = sanitize_magnet_uri(result.get("MagnetUri"))
+    sanitized_http_link = sanitize_http_url(raw_link)
+    primary_link = _resolve_magnet_link(
+        raw_link,
+        sanitized_magnet,
+        sanitized_http_link,
+        result.get("InfoHash"),
+    )
+
     leechers = result.get("Leechers")
     if leechers is None:
         leechers = result.get("Peers")
 
-    return {
+    raw_fields: dict[str, Any] = {
         "Title": result.get("Title"),
-        "Link": create_magnet_link(result),
+        "Link": primary_link,
         "Size": result.get("Size"),
         "Seeders": result.get("Seeders"),
         "Leechers": leechers,
@@ -101,8 +141,8 @@ def trimmed_result(result: dict[str, Any]) -> dict[str, Any]:
         "Grabs": result.get("Grabs"),
         "DownloadVolumeFactor": result.get("DownloadVolumeFactor"),
         "UploadVolumeFactor": result.get("UploadVolumeFactor"),
-        "MagnetUri": sanitize_magnet_uri(result.get("MagnetUri")),
-        "DownloadLink": sanitize_http_url(result.get("Link")),
+        "MagnetUri": sanitized_magnet,
+        "DownloadLink": sanitized_http_link,
         "Imdb": result.get("Imdb"),
         "TMDb": result.get("TMDb"),
         "TVDBId": result.get("TVDBId"),
@@ -111,8 +151,9 @@ def trimmed_result(result: dict[str, Any]) -> dict[str, Any]:
         "MinimumRatio": result.get("MinimumRatio"),
         "MinimumSeedTime": result.get("MinimumSeedTime"),
         "TrackerType": result.get("TrackerType"),
-        "Description": result.get("Description"),
+        "Description": _sanitize_description(result.get("Description")),
     }
+    return {key: value for key, value in raw_fields.items() if value is not None}
 
 
 class ResultDeduplicator:

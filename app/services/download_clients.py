@@ -1,7 +1,10 @@
 import asyncio
 import base64
 import logging
-from dataclasses import dataclass
+import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from typing import Any, Literal
 from urllib.parse import urlparse
 
@@ -9,6 +12,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from app.config import Settings, get_settings
+from app.services.http_client import is_secure_url
 from app.services.torrent_proxy import (
     TorrentFetchError,
     TorrentTimeoutError,
@@ -24,6 +28,8 @@ logger = logging.getLogger(__name__)
 
 ClientType = Literal["qbittorrent", "transmission"]
 ItemStatus = Literal["queued", "failed"]
+_ClientSessionKey = tuple[str, str, str]
+_TRANSPORT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.NetworkError)
 
 
 class DownloadClientConfigError(ValueError):
@@ -113,6 +119,26 @@ class _ValidatedItem:
     download_url: str | None
 
 
+@dataclass
+class _QbSessionState:
+    authenticated: bool = False
+    generation: int = 0
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+@dataclass
+class _TransmissionSessionState:
+    """Shared Transmission session ID state coordinated across probes and concurrent batch workers."""
+
+    session_id: str | None = None
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+_download_http_client: httpx.AsyncClient | None = None
+_qb_sessions: dict[_ClientSessionKey, _QbSessionState] = {}
+_transmission_sessions: dict[_ClientSessionKey, _TransmissionSessionState] = {}
+
+
 def _parse_tags(raw_tags: str) -> tuple[str, ...]:
     return tuple(tag.strip() for tag in raw_tags.split(",") if tag.strip())
 
@@ -120,6 +146,99 @@ def _parse_tags(raw_tags: str) -> tuple[str, ...]:
 def _create_download_http_client(timeout: float) -> httpx.AsyncClient:
     """Create an isolated AsyncClient for talking to download clients."""
     return httpx.AsyncClient(verify=True, follow_redirects=False, timeout=timeout)
+
+
+_default_create_download_http_client = _create_download_http_client
+
+
+def init_download_http_client() -> httpx.AsyncClient:
+    """Initialize the dedicated pooled httpx.AsyncClient for download client communication."""
+    global _download_http_client
+    if _download_http_client is not None and not _download_http_client.is_closed:
+        return _download_http_client
+
+    current = get_settings()
+    limits = httpx.Limits(
+        max_connections=current.HTTP_MAX_CONNECTIONS,
+        max_keepalive_connections=current.HTTP_MAX_KEEPALIVE_CONNECTIONS,
+    )
+    _download_http_client = httpx.AsyncClient(
+        verify=True,
+        follow_redirects=False,
+        limits=limits,
+        timeout=current.DOWNLOAD_CLIENT_TIMEOUT_SECONDS,
+    )
+    return _download_http_client
+
+
+async def close_download_http_client() -> None:
+    """Close and clear the shared download httpx.AsyncClient and cached client sessions."""
+    global _download_http_client
+    if _download_http_client is not None:
+        if not _download_http_client.is_closed:
+            await _download_http_client.aclose()
+        _download_http_client = None
+    reset_download_client_state()
+
+
+def get_download_http_client() -> httpx.AsyncClient | None:
+    """Return the active pooled download httpx.AsyncClient if initialized and open."""
+    if _download_http_client is not None and not _download_http_client.is_closed:
+        return _download_http_client
+    return None
+
+
+def reset_download_client_state() -> None:
+    """Clear cached qBittorrent and Transmission session state (for tests and credential resets)."""
+    _qb_sessions.clear()
+    _transmission_sessions.clear()
+
+
+@asynccontextmanager
+async def _acquire_download_http_client(timeout: float) -> AsyncIterator[httpx.AsyncClient]:
+    """
+    Yield the lifespan-managed pooled download client when available.
+    Honors test patches on _create_download_http_client and falls back lazily outside lifespan.
+    """
+    if _create_download_http_client is not _default_create_download_http_client:
+        async with _create_download_http_client(timeout) as mocked_client:
+            yield mocked_client
+        return
+
+    pooled = get_download_http_client()
+    if pooled is not None:
+        yield pooled
+        return
+
+    async with _create_download_http_client(timeout) as temp_client:
+        yield temp_client
+
+
+def _session_key(cfg: _ConfiguredClient) -> _ClientSessionKey:
+    return (cfg.url, cfg.username, cfg.password)
+
+
+def _get_qb_session_state(cfg: _ConfiguredClient, client: httpx.AsyncClient) -> _QbSessionState:
+    key = _session_key(cfg)
+    state = _qb_sessions.get(key)
+    if state is None:
+        if _qb_sessions:
+            _qb_sessions.clear()
+            client.cookies.clear()
+        state = _QbSessionState()
+        _qb_sessions[key] = state
+    return state
+
+
+def _get_transmission_session_state(cfg: _ConfiguredClient) -> _TransmissionSessionState:
+    key = _session_key(cfg)
+    state = _transmission_sessions.get(key)
+    if state is None:
+        if _transmission_sessions:
+            _transmission_sessions.clear()
+        state = _TransmissionSessionState()
+        _transmission_sessions[key] = state
+    return state
 
 
 def _resolve_transmission_rpc_url(raw_url: str) -> str:
@@ -138,41 +257,51 @@ def get_configured_clients(settings: Settings | None = None) -> list[_Configured
 
     qb_url = sanitize_http_url(current.QBITTORRENT_URL)
     if qb_url is not None:
-        clients.append(
-            _ConfiguredClient(
-                id="qbittorrent",
-                type="qbittorrent",
-                name="qBittorrent",
-                url=qb_url.rstrip("/"),
-                username=current.QBITTORRENT_USERNAME,
-                password=current.QBITTORRENT_PASSWORD,
-                default_category=current.QBITTORRENT_DEFAULT_CATEGORY.strip() or None,
-                default_tags=_parse_tags(current.QBITTORRENT_DEFAULT_TAGS),
-                default_paused=current.QBITTORRENT_DEFAULT_PAUSED,
-                supports_categories=True,
-                supports_tags=True,
-                supports_paused=True,
+        if not is_secure_url(qb_url):
+            logger.warning(
+                "Ignoring insecure QBITTORRENT_URL; use HTTPS, localhost, a private IP, or a dotless internal hostname"
             )
-        )
+        else:
+            clients.append(
+                _ConfiguredClient(
+                    id="qbittorrent",
+                    type="qbittorrent",
+                    name="qBittorrent",
+                    url=qb_url.rstrip("/"),
+                    username=current.QBITTORRENT_USERNAME,
+                    password=current.QBITTORRENT_PASSWORD,
+                    default_category=current.QBITTORRENT_DEFAULT_CATEGORY.strip() or None,
+                    default_tags=_parse_tags(current.QBITTORRENT_DEFAULT_TAGS),
+                    default_paused=current.QBITTORRENT_DEFAULT_PAUSED,
+                    supports_categories=True,
+                    supports_tags=True,
+                    supports_paused=True,
+                )
+            )
 
     tr_url = sanitize_http_url(current.TRANSMISSION_URL)
     if tr_url is not None:
-        clients.append(
-            _ConfiguredClient(
-                id="transmission",
-                type="transmission",
-                name="Transmission",
-                url=_resolve_transmission_rpc_url(tr_url),
-                username=current.TRANSMISSION_USERNAME,
-                password=current.TRANSMISSION_PASSWORD,
-                default_category=None,
-                default_tags=(),
-                default_paused=current.TRANSMISSION_DEFAULT_PAUSED,
-                supports_categories=False,
-                supports_tags=False,
-                supports_paused=True,
+        if not is_secure_url(tr_url):
+            logger.warning(
+                "Ignoring insecure TRANSMISSION_URL; use HTTPS, localhost, a private IP, or a dotless internal hostname"
             )
-        )
+        else:
+            clients.append(
+                _ConfiguredClient(
+                    id="transmission",
+                    type="transmission",
+                    name="Transmission",
+                    url=_resolve_transmission_rpc_url(tr_url),
+                    username=current.TRANSMISSION_USERNAME,
+                    password=current.TRANSMISSION_PASSWORD,
+                    default_category=None,
+                    default_tags=(),
+                    default_paused=current.TRANSMISSION_DEFAULT_PAUSED,
+                    supports_categories=False,
+                    supports_tags=False,
+                    supports_paused=True,
+                )
+            )
 
     return clients
 
@@ -208,23 +337,81 @@ def _client_info(cfg: _ConfiguredClient, *, reachable: bool, categories: list[st
     )
 
 
-async def _qb_login(client: httpx.AsyncClient, cfg: _ConfiguredClient) -> bool:
+async def _qb_login(
+    client: httpx.AsyncClient,
+    cfg: _ConfiguredClient,
+    *,
+    timeout: float | None = None,
+) -> bool:
     """Authenticate with qBittorrent Web API when credentials are configured."""
     if not cfg.username and not cfg.password:
         return True
+    if not is_secure_url(cfg.url):
+        logger.warning("Refusing to send qBittorrent credentials over an insecure URL")
+        return False
+    kwargs: dict[str, Any] = {}
+    if timeout is not None:
+        kwargs["timeout"] = timeout
     response = await client.post(
         f"{cfg.url}/api/v2/auth/login",
         data={"username": cfg.username, "password": cfg.password},
+        **kwargs,
     )
     return response.status_code == 200 and response.text.strip().lower() == "ok."
 
 
+async def _qb_ensure_authenticated(
+    client: httpx.AsyncClient,
+    cfg: _ConfiguredClient,
+    state: _QbSessionState,
+    timeout: float,
+) -> bool:
+    if not cfg.username and not cfg.password:
+        return True
+    if state.authenticated:
+        return True
+    async with state.lock:
+        if state.authenticated:
+            return True
+        ok = await _qb_login(client, cfg, timeout=timeout)
+        state.authenticated = ok
+        if ok:
+            state.generation += 1
+        return ok
+
+
+async def _qb_reauthenticate(
+    client: httpx.AsyncClient,
+    cfg: _ConfiguredClient,
+    state: _QbSessionState,
+    failed_generation: int,
+    timeout: float,
+) -> bool:
+    if not cfg.username and not cfg.password:
+        return False
+    async with state.lock:
+        if state.authenticated and state.generation != failed_generation:
+            return True
+        state.authenticated = False
+        ok = await _qb_login(client, cfg, timeout=timeout)
+        state.authenticated = ok
+        if ok:
+            state.generation += 1
+        return ok
+
+
 async def _probe_qbittorrent(cfg: _ConfiguredClient, timeout: float) -> DownloadClientInfo:
     try:
-        async with _create_download_http_client(timeout) as client:
-            if not await _qb_login(client, cfg):
+        async with _acquire_download_http_client(timeout) as client:
+            state = _get_qb_session_state(cfg, client)
+            if not await _qb_ensure_authenticated(client, cfg, state, timeout):
                 return _client_info(cfg, reachable=False, categories=[])
-            response = await client.get(f"{cfg.url}/api/v2/torrents/categories")
+
+            gen = state.generation
+            response = await client.get(f"{cfg.url}/api/v2/torrents/categories", timeout=timeout)
+            if response.status_code in (401, 403) and await _qb_reauthenticate(client, cfg, state, gen, timeout):
+                response = await client.get(f"{cfg.url}/api/v2/torrents/categories", timeout=timeout)
+
             if response.status_code != 200:
                 return _client_info(cfg, reachable=False, categories=[])
             payload = response.json()
@@ -235,10 +422,31 @@ async def _probe_qbittorrent(cfg: _ConfiguredClient, timeout: float) -> Download
         return _client_info(cfg, reachable=False, categories=[])
 
 
-def _transmission_auth(cfg: _ConfiguredClient) -> httpx.BasicAuth | httpx._client.UseClientDefault:
+def _transmission_auth(cfg: _ConfiguredClient) -> httpx.BasicAuth | None:
     if cfg.username or cfg.password:
         return httpx.BasicAuth(cfg.username, cfg.password)
-    return httpx.USE_CLIENT_DEFAULT
+    return None
+
+
+async def _transmission_post(
+    client: httpx.AsyncClient,
+    cfg: _ConfiguredClient,
+    payload: dict[str, Any],
+    headers: dict[str, str],
+    *,
+    timeout: float | None = None,
+) -> httpx.Response:
+    auth = _transmission_auth(cfg)
+    if auth is not None and not is_secure_url(cfg.url):
+        logger.warning("Refusing to send Transmission credentials over an insecure URL")
+        raise DownloadClientConfigError("Refusing to send Transmission credentials over an insecure URL")
+
+    kwargs: dict[str, Any] = {"json": payload, "headers": headers}
+    if auth is not None:
+        kwargs["auth"] = auth
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    return await client.post(cfg.url, **kwargs)
 
 
 async def _transmission_rpc_call(
@@ -246,27 +454,81 @@ async def _transmission_rpc_call(
     cfg: _ConfiguredClient,
     payload: dict[str, Any],
     session_id: str | None,
+    *,
+    timeout: float | None = None,
 ) -> tuple[httpx.Response, str | None]:
     """Perform a Transmission RPC call, transparently handling the 409 X-Transmission-Session-Id handshake."""
     headers: dict[str, str] = {}
     if session_id:
         headers["X-Transmission-Session-Id"] = session_id
 
-    auth = _transmission_auth(cfg)
-    response = await client.post(cfg.url, json=payload, headers=headers, auth=auth)
+    response = await _transmission_post(client, cfg, payload, headers, timeout=timeout)
     if response.status_code == 409:
         new_session_id = response.headers.get("X-Transmission-Session-Id")
         if new_session_id:
             headers["X-Transmission-Session-Id"] = new_session_id
-            response = await client.post(cfg.url, json=payload, headers=headers, auth=auth)
+            response = await _transmission_post(client, cfg, payload, headers, timeout=timeout)
             return response, new_session_id
     return response, session_id
 
 
+async def _transmission_rpc_call_shared(
+    client: httpx.AsyncClient,
+    cfg: _ConfiguredClient,
+    payload: dict[str, Any],
+    state: _TransmissionSessionState,
+    *,
+    timeout: float | None = None,
+) -> httpx.Response:
+    """Execute a Transmission RPC call while coordinating cached/rotated 409 session handshakes."""
+    current_session_id = state.session_id
+    if current_session_id is None:
+        async with state.lock:
+            if state.session_id is None:
+                response, new_session_id = await _transmission_rpc_call(client, cfg, payload, None, timeout=timeout)
+                state.session_id = new_session_id
+                return response
+            current_session_id = state.session_id
+
+    response = await _transmission_post(
+        client,
+        cfg,
+        payload,
+        {"X-Transmission-Session-Id": current_session_id},
+        timeout=timeout,
+    )
+    if response.status_code != 409:
+        return response
+
+    async with state.lock:
+        if state.session_id == current_session_id:
+            refreshed = response.headers.get("X-Transmission-Session-Id")
+            if refreshed:
+                state.session_id = refreshed
+        retry_session_id = state.session_id
+
+    if not retry_session_id:
+        return response
+    return await _transmission_post(
+        client,
+        cfg,
+        payload,
+        {"X-Transmission-Session-Id": retry_session_id},
+        timeout=timeout,
+    )
+
+
 async def _probe_transmission(cfg: _ConfiguredClient, timeout: float) -> DownloadClientInfo:
     try:
-        async with _create_download_http_client(timeout) as client:
-            response, _ = await _transmission_rpc_call(client, cfg, {"method": "session-get"}, None)
+        async with _acquire_download_http_client(timeout) as client:
+            state = _get_transmission_session_state(cfg)
+            response = await _transmission_rpc_call_shared(
+                client,
+                cfg,
+                {"method": "session-get"},
+                state,
+                timeout=timeout,
+            )
             if response.status_code != 200:
                 return _client_info(cfg, reachable=False, categories=[])
             data = response.json()
@@ -350,15 +612,40 @@ def _resolve_target_client(
     raise DownloadClientConfigError("Requested download client is not configured", status_code=400)
 
 
-async def _qb_submit_item(
+def _failed_item(item: _ValidatedItem, error: str) -> DownloadItemResult:
+    return DownloadItemResult(index=item.index, id=item.id, title=item.title, status="failed", error=error)
+
+
+def _remaining_budget(deadline: float, cap: float) -> float | None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.0:
+        return None
+    return min(cap, remaining)
+
+
+async def _qb_post_add(
     client: httpx.AsyncClient,
     cfg: _ConfiguredClient,
+    state: _QbSessionState,
+    data: dict[str, str],
+    files: dict[str, tuple[str, bytes, str]] | None,
+    timeout: float,
+) -> httpx.Response:
+    gen = state.generation
+    response = await client.post(f"{cfg.url}/api/v2/torrents/add", data=data, files=files, timeout=timeout)
+    if response.status_code in (401, 403) and await _qb_reauthenticate(client, cfg, state, gen, timeout):
+        response = await client.post(f"{cfg.url}/api/v2/torrents/add", data=data, files=files, timeout=timeout)
+    return response
+
+
+async def _prepare_qb_payload(
     item: _ValidatedItem,
     category: str | None,
     tags: list[str],
     paused: bool,
     settings: Settings,
-) -> DownloadItemResult:
+    fetch_timeout: float,
+) -> tuple[dict[str, str], dict[str, tuple[str, bytes, str]] | None]:
     data: dict[str, str] = {"paused": "true" if paused else "false"}
     if category:
         data["category"] = category
@@ -367,37 +654,66 @@ async def _qb_submit_item(
         if cleaned_tags:
             data["tags"] = ",".join(cleaned_tags)
 
-    files: dict[str, tuple[str, bytes, str]] | None = None
-    try:
-        if item.magnet_uri is not None:
-            data["urls"] = item.magnet_uri
-        else:
-            assert item.download_url is not None
-            torrent_bytes = await fetch_jackett_torrent(item.download_url, settings=settings)
-            filename = sanitize_torrent_filename(item.title)
-            files = {"torrents": (filename, torrent_bytes, "application/x-bittorrent")}
+    if item.magnet_uri is not None:
+        data["urls"] = item.magnet_uri
+        return data, None
 
-        response = await client.post(f"{cfg.url}/api/v2/torrents/add", data=data, files=files)
+    assert item.download_url is not None
+    fetched = await fetch_jackett_torrent(
+        item.download_url,
+        settings=settings,
+        timeout_override=fetch_timeout,
+    )
+    if fetched.magnet_uri is not None:
+        data["urls"] = fetched.magnet_uri
+        return data, None
+
+    assert fetched.torrent_bytes is not None
+    filename = sanitize_torrent_filename(item.title)
+    return data, {"torrents": (filename, fetched.torrent_bytes, "application/x-bittorrent")}
+
+
+async def _qb_submit_item(
+    client: httpx.AsyncClient,
+    cfg: _ConfiguredClient,
+    item: _ValidatedItem,
+    category: str | None,
+    tags: list[str],
+    paused: bool,
+    state: _QbSessionState,
+    settings: Settings,
+    deadline: float,
+    abort_event: asyncio.Event,
+) -> DownloadItemResult:
+    if abort_event.is_set():
+        return _failed_item(item, "qBittorrent is unreachable")
+
+    fetch_timeout = _remaining_budget(deadline, settings.TORRENT_PROXY_TIMEOUT_SECONDS)
+    if fetch_timeout is None:
+        return _failed_item(item, "Batch download deadline exceeded")
+
+    try:
+        data, files = await _prepare_qb_payload(item, category, tags, paused, settings, fetch_timeout)
+        if abort_event.is_set():
+            return _failed_item(item, "qBittorrent is unreachable")
+
+        client_timeout = _remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
+        if client_timeout is None:
+            return _failed_item(item, "Batch download deadline exceeded")
+
+        response = await _qb_post_add(client, cfg, state, data, files, client_timeout)
         if response.status_code == 200 and "fails" not in response.text.strip().lower():
             return DownloadItemResult(index=item.index, id=item.id, title=item.title, status="queued")
-        return DownloadItemResult(
-            index=item.index,
-            id=item.id,
-            title=item.title,
-            status="failed",
-            error=f"qBittorrent rejected torrent (HTTP {response.status_code})",
-        )
+        return _failed_item(item, f"qBittorrent rejected torrent (HTTP {response.status_code})")
     except (TorrentUrlValidationError, TorrentTooLargeError, TorrentTimeoutError, TorrentFetchError) as exc:
-        return DownloadItemResult(index=item.index, id=item.id, title=item.title, status="failed", error=str(exc))
+        return _failed_item(item, str(exc))
+    except _TRANSPORT_ERRORS as exc:
+        abort_event.set()
+        logger.warning("qBittorrent transport failure; aborting remaining batch items (%s)", type(exc).__name__)
+        return _failed_item(item, "Failed to connect to qBittorrent")
     except Exception as exc:  # noqa: BLE001
         logger.warning("qBittorrent item submission failed (%s)", type(exc).__name__)
-        return DownloadItemResult(
-            index=item.index,
-            id=item.id,
-            title=item.title,
-            status="failed",
-            error="Failed to submit torrent to qBittorrent",
-        )
+        return _failed_item(item, "Failed to submit torrent to qBittorrent")
 
 
 async def _send_batch_qbittorrent(
@@ -410,89 +726,58 @@ async def _send_batch_qbittorrent(
 ) -> list[DownloadItemResult]:
     concurrency = max(1, settings.DOWNLOAD_BATCH_CONCURRENCY)
     semaphore = asyncio.Semaphore(concurrency)
+    deadline = time.monotonic() + settings.DOWNLOAD_BATCH_DEADLINE_SECONDS
+    abort_event = asyncio.Event()
 
-    async def _submit_with_limit(client: httpx.AsyncClient, item: _ValidatedItem) -> DownloadItemResult:
+    async def _submit_with_limit(
+        client: httpx.AsyncClient,
+        state: _QbSessionState,
+        item: _ValidatedItem,
+    ) -> DownloadItemResult:
         async with semaphore:
-            return await _qb_submit_item(client, cfg, item, category, tags, paused, settings)
+            return await _qb_submit_item(
+                client, cfg, item, category, tags, paused, state, settings, deadline, abort_event
+            )
 
     try:
-        async with _create_download_http_client(settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS) as client:
-            if not await _qb_login(client, cfg):
-                return [
-                    DownloadItemResult(
-                        index=item.index,
-                        id=item.id,
-                        title=item.title,
-                        status="failed",
-                        error="Failed to authenticate with qBittorrent",
-                    )
-                    for item in items
-                ]
-            results = await asyncio.gather(*(_submit_with_limit(client, item) for item in items))
+        async with _acquire_download_http_client(settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS) as client:
+            state = _get_qb_session_state(cfg, client)
+            auth_timeout = _remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
+            if auth_timeout is None:
+                return [_failed_item(item, "Batch download deadline exceeded") for item in items]
+            if not await _qb_ensure_authenticated(client, cfg, state, auth_timeout):
+                return [_failed_item(item, "Failed to authenticate with qBittorrent") for item in items]
+            results = await asyncio.gather(*(_submit_with_limit(client, state, item) for item in items))
             return list(results)
     except Exception as exc:  # noqa: BLE001
         logger.warning("qBittorrent batch connection failed (%s)", type(exc).__name__)
-        return [
-            DownloadItemResult(
-                index=item.index,
-                id=item.id,
-                title=item.title,
-                status="failed",
-                error="Failed to connect to qBittorrent",
-            )
-            for item in items
-        ]
+        return [_failed_item(item, "Failed to connect to qBittorrent") for item in items]
 
 
-class _TransmissionSessionState:
-    """Shared Transmission session ID state coordinated across concurrent batch workers."""
+async def _prepare_transmission_arguments(
+    item: _ValidatedItem,
+    paused: bool,
+    settings: Settings,
+    fetch_timeout: float,
+) -> dict[str, Any]:
+    arguments: dict[str, Any] = {"paused": paused}
+    if item.magnet_uri is not None:
+        arguments["filename"] = item.magnet_uri
+        return arguments
 
-    def __init__(self) -> None:
-        self.session_id: str | None = None
-        self.lock = asyncio.Lock()
-
-
-async def _transmission_rpc_call_shared(
-    client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    payload: dict[str, Any],
-    state: _TransmissionSessionState,
-) -> httpx.Response:
-    """Execute a Transmission RPC call while coordinating initial/rotated 409 session handshakes."""
-    current_session_id = state.session_id
-    if current_session_id is None:
-        async with state.lock:
-            if state.session_id is None:
-                response, new_session_id = await _transmission_rpc_call(client, cfg, payload, None)
-                state.session_id = new_session_id
-                return response
-            current_session_id = state.session_id
-
-    auth = _transmission_auth(cfg)
-    response = await client.post(
-        cfg.url,
-        json=payload,
-        headers={"X-Transmission-Session-Id": current_session_id},
-        auth=auth,
+    assert item.download_url is not None
+    fetched = await fetch_jackett_torrent(
+        item.download_url,
+        settings=settings,
+        timeout_override=fetch_timeout,
     )
-    if response.status_code != 409:
-        return response
+    if fetched.magnet_uri is not None:
+        arguments["filename"] = fetched.magnet_uri
+        return arguments
 
-    async with state.lock:
-        if state.session_id == current_session_id:
-            refreshed = response.headers.get("X-Transmission-Session-Id")
-            if refreshed:
-                state.session_id = refreshed
-        retry_session_id = state.session_id
-
-    if not retry_session_id:
-        return response
-    return await client.post(
-        cfg.url,
-        json=payload,
-        headers={"X-Transmission-Session-Id": retry_session_id},
-        auth=auth,
-    )
+    assert fetched.torrent_bytes is not None
+    arguments["metainfo"] = base64.b64encode(fetched.torrent_bytes).decode("ascii")
+    return arguments
 
 
 async def _transmission_submit_item(
@@ -502,52 +787,48 @@ async def _transmission_submit_item(
     paused: bool,
     state: _TransmissionSessionState,
     settings: Settings,
+    deadline: float,
+    abort_event: asyncio.Event,
 ) -> DownloadItemResult:
-    arguments: dict[str, Any] = {"paused": paused}
+    if abort_event.is_set():
+        return _failed_item(item, "Transmission is unreachable")
+
+    fetch_timeout = _remaining_budget(deadline, settings.TORRENT_PROXY_TIMEOUT_SECONDS)
+    if fetch_timeout is None:
+        return _failed_item(item, "Batch download deadline exceeded")
+
     try:
-        if item.magnet_uri is not None:
-            arguments["filename"] = item.magnet_uri
-        else:
-            assert item.download_url is not None
-            torrent_bytes = await fetch_jackett_torrent(item.download_url, settings=settings)
-            arguments["metainfo"] = base64.b64encode(torrent_bytes).decode("ascii")
+        arguments = await _prepare_transmission_arguments(item, paused, settings, fetch_timeout)
+        if abort_event.is_set():
+            return _failed_item(item, "Transmission is unreachable")
+
+        client_timeout = _remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
+        if client_timeout is None:
+            return _failed_item(item, "Batch download deadline exceeded")
 
         response = await _transmission_rpc_call_shared(
             client,
             cfg,
             {"method": "torrent-add", "arguments": arguments},
             state,
+            timeout=client_timeout,
         )
         if response.status_code == 200:
             body = response.json()
             if isinstance(body, dict) and body.get("result") == "success":
                 return DownloadItemResult(index=item.index, id=item.id, title=item.title, status="queued")
             rpc_err = body.get("result") if isinstance(body, dict) else None
-            return DownloadItemResult(
-                index=item.index,
-                id=item.id,
-                title=item.title,
-                status="failed",
-                error=str(rpc_err) if rpc_err else "Transmission rejected torrent",
-            )
-        return DownloadItemResult(
-            index=item.index,
-            id=item.id,
-            title=item.title,
-            status="failed",
-            error=f"Transmission RPC error (HTTP {response.status_code})",
-        )
+            return _failed_item(item, str(rpc_err) if rpc_err else "Transmission rejected torrent")
+        return _failed_item(item, f"Transmission RPC error (HTTP {response.status_code})")
     except (TorrentUrlValidationError, TorrentTooLargeError, TorrentTimeoutError, TorrentFetchError) as exc:
-        return DownloadItemResult(index=item.index, id=item.id, title=item.title, status="failed", error=str(exc))
+        return _failed_item(item, str(exc))
+    except _TRANSPORT_ERRORS as exc:
+        abort_event.set()
+        logger.warning("Transmission transport failure; aborting remaining batch items (%s)", type(exc).__name__)
+        return _failed_item(item, "Failed to connect to Transmission")
     except Exception as exc:  # noqa: BLE001
         logger.warning("Transmission item submission failed (%s)", type(exc).__name__)
-        return DownloadItemResult(
-            index=item.index,
-            id=item.id,
-            title=item.title,
-            status="failed",
-            error="Failed to submit torrent to Transmission",
-        )
+        return _failed_item(item, "Failed to submit torrent to Transmission")
 
 
 async def _send_batch_transmission(
@@ -558,13 +839,15 @@ async def _send_batch_transmission(
 ) -> list[DownloadItemResult]:
     concurrency = max(1, settings.DOWNLOAD_BATCH_CONCURRENCY)
     semaphore = asyncio.Semaphore(concurrency)
-    state = _TransmissionSessionState()
+    state = _get_transmission_session_state(cfg)
+    deadline = time.monotonic() + settings.DOWNLOAD_BATCH_DEADLINE_SECONDS
+    abort_event = asyncio.Event()
 
     async def _submit_with_limit(client: httpx.AsyncClient, item: _ValidatedItem) -> DownloadItemResult:
         async with semaphore:
-            return await _transmission_submit_item(client, cfg, item, paused, state, settings)
+            return await _transmission_submit_item(client, cfg, item, paused, state, settings, deadline, abort_event)
 
-    async with _create_download_http_client(settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS) as client:
+    async with _acquire_download_http_client(settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS) as client:
         results = await asyncio.gather(*(_submit_with_limit(client, item) for item in items))
         return list(results)
 
