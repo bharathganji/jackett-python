@@ -6,6 +6,8 @@ from typing import Any, NotRequired, TypedDict
 
 from diskcache import Cache
 
+from app.config import get_settings
+
 logger = logging.getLogger(__name__)
 
 
@@ -35,6 +37,37 @@ _memory_cache: dict[str, tuple[str, float]] = {}
 _indexer_memory_cache: dict[str, tuple[Any, float]] = {}
 # Stale fallback copy of detailed indexers for transient upstream failures
 _stale_detailed_indexers: list[DetailedIndexer] | None = None
+
+
+def _resolve_cache_dir() -> str:
+    """Resolve diskcache directory lazily from Settings.CACHE_DIR with fallback to module CACHE_DIR."""
+    configured = get_settings().CACHE_DIR.strip()
+    return configured if configured else CACHE_DIR
+
+
+def _remaining_ttl_seconds(expire_time: Any) -> float | None:
+    """
+    Convert a diskcache wall-clock expiry timestamp into remaining monotonic seconds,
+    capped at CACHE_DURATION. Returns None if already expired.
+    """
+    if expire_time is None:
+        return float(CACHE_DURATION)
+    if isinstance(expire_time, (int, float)):
+        remaining = float(expire_time) - time.time()
+        if remaining <= 0.0:
+            return None
+        return min(float(CACHE_DURATION), remaining)
+    return float(CACHE_DURATION)
+
+
+def _read_disk_entry(disk_cache: Any, key: str) -> tuple[Any, float | None]:
+    """Read an entry and its remaining TTL from diskcache using expire_time=True."""
+    raw = disk_cache.get(key, expire_time=True)
+    if isinstance(raw, tuple) and len(raw) == 2:
+        value, expire_ts = raw
+    else:
+        value, expire_ts = raw, None
+    return value, _remaining_ttl_seconds(expire_ts)
 
 
 def _tighten_path_permissions(path: str, mode: int) -> None:
@@ -70,22 +103,23 @@ def _get_disk_cache() -> Any | None:
         if cache is not _UNSET:
             return cache
 
+        cache_dir = _resolve_cache_dir()
         try:
-            os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
-            _tighten_path_permissions(CACHE_DIR, 0o700)
-            disk_cache = Cache(CACHE_DIR)
+            os.makedirs(cache_dir, mode=0o700, exist_ok=True)
+            _tighten_path_permissions(cache_dir, 0o700)
+            disk_cache = Cache(cache_dir)
             # Remove any legacy plaintext cookie persisted by older versions
             disk_cache.delete(CACHE_KEY_COOKIE)
             # Smoke-test the cache
             disk_cache.set("test_key", "test_value", expire=10)
             test_result = disk_cache.get("test_key")
             disk_cache.delete("test_key")
-            _tighten_cache_files_permissions(CACHE_DIR)
+            _tighten_cache_files_permissions(cache_dir)
             if test_result == "test_value":
-                logger.info(f"Cache initialized and tested successfully at {CACHE_DIR}")
+                logger.info(f"Cache initialized and tested successfully at {cache_dir}")
                 cache = disk_cache
             else:
-                logger.warning(f"Cache initialized but test failed at {CACHE_DIR}")
+                logger.warning(f"Cache initialized but test failed at {cache_dir}")
                 disk_cache.close()
                 cache = None
         except Exception as e:  # noqa: BLE001
@@ -128,6 +162,7 @@ def reset_cache_state(reset_disk_cache: bool = False) -> None:
 def get_configured_indexers_from_cache() -> list[str] | None:
     """
     Loads configured indexers from in-memory TTL cache first, falling back to diskcache on miss or expiry.
+    Treats empty lists `[]` as valid cache hits and preserves remaining TTL from diskcache.
     Returns None if not found or unavailable.
     """
     now = time.monotonic()
@@ -145,12 +180,12 @@ def get_configured_indexers_from_cache() -> list[str] | None:
         return None
 
     try:
-        result = disk_cache.get(CACHE_KEY)
-        if result and isinstance(result, list):
+        result, ttl = _read_disk_entry(disk_cache, CACHE_KEY)
+        if isinstance(result, list) and ttl is not None:
             with _cache_lock:
-                _indexer_memory_cache[CACHE_KEY] = (list(result), time.monotonic() + CACHE_DURATION)
+                _indexer_memory_cache[CACHE_KEY] = (list(result), time.monotonic() + ttl)
             logger.debug(f"Retrieved {len(result)} indexers from cache")
-            return result
+            return list(result)
         return None
     except Exception as e:  # noqa: BLE001
         logger.error(f"Error reading from cache: {type(e).__name__}")
@@ -186,6 +221,7 @@ def set_configured_indexers_in_cache(indexers: list[str]) -> bool:
 def get_detailed_configured_indexers_from_cache() -> list[DetailedIndexer] | None:
     """
     Loads detailed configured indexers from in-memory TTL cache first, falling back to diskcache on miss or expiry.
+    Treats empty lists `[]` as valid cache hits and preserves remaining TTL from diskcache.
     Returns None if not found or unavailable.
     """
     global _stale_detailed_indexers
@@ -206,17 +242,17 @@ def get_detailed_configured_indexers_from_cache() -> list[DetailedIndexer] | Non
 
     try:
         logger.info(f"Attempting to read detailed indexers from cache key: {CACHE_KEY_DETAILED}")
-        result = disk_cache.get(CACHE_KEY_DETAILED)
+        result, ttl = _read_disk_entry(disk_cache, CACHE_KEY_DETAILED)
         logger.info(f"Cache get result: {type(result)}, length: {len(result) if isinstance(result, list) else 'N/A'}")
 
-        if result and isinstance(result, list):
+        if isinstance(result, list) and ttl is not None:
             with _cache_lock:
-                _indexer_memory_cache[CACHE_KEY_DETAILED] = (list(result), time.monotonic() + CACHE_DURATION)
-                _stale_detailed_indexers = list(result)
+                _indexer_memory_cache[CACHE_KEY_DETAILED] = (list(result), time.monotonic() + ttl)
+                if result:
+                    _stale_detailed_indexers = list(result)
             logger.info(f"Retrieved {len(result)} detailed indexers from cache")
-            return result
-        else:
-            logger.info("No valid detailed indexers found in cache")
+            return list(result)
+        logger.info("No valid detailed indexers found in cache")
         return None
     except Exception as e:  # noqa: BLE001
         logger.error(f"Error reading detailed indexers from cache: {type(e).__name__}")

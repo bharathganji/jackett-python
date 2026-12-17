@@ -12,7 +12,7 @@ VALID_BASE32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 VALID_SHA256_HEX = "0123456789abcdef" * 4
 
 
-def test_create_magnet_link_prefers_magneturi():
+def test_create_magnet_link_prefers_magneturi() -> None:
     result = {
         "MagnetUri": "magnet:?xt=urn:btih:EXISTING_URI",
         "Link": "https://example.com/torrent.torrent",
@@ -21,7 +21,7 @@ def test_create_magnet_link_prefers_magneturi():
     assert create_magnet_link(result) == "magnet:?xt=urn:btih:EXISTING_URI"
 
 
-def test_create_magnet_link_constructs_from_infohash():
+def test_create_magnet_link_constructs_from_infohash() -> None:
     result = {
         "Link": "https://example.com/torrent.torrent",
         "InfoHash": VALID_SHA1_HEX,
@@ -39,18 +39,18 @@ def test_create_magnet_link_constructs_from_infohash():
     )
 
 
-def test_create_magnet_link_fallback_to_link():
+def test_create_magnet_link_fallback_to_link() -> None:
     result = {
         "Link": "https://example.com/torrent.torrent",
     }
     assert create_magnet_link(result) == "https://example.com/torrent.torrent"
 
 
-def test_create_magnet_link_none_when_empty():
+def test_create_magnet_link_none_when_empty() -> None:
     assert create_magnet_link({}) is None
 
 
-def test_create_magnet_link_handles_empty_whitespace_and_non_string_fields():
+def test_create_magnet_link_handles_empty_whitespace_and_non_string_fields() -> None:
     assert (
         create_magnet_link(
             {
@@ -83,7 +83,7 @@ def test_create_magnet_link_handles_empty_whitespace_and_non_string_fields():
     )
 
 
-def test_url_and_infohash_sanitization_rejects_unsafe_schemes_and_injection():
+def test_url_and_infohash_sanitization_rejects_unsafe_schemes_and_injection() -> None:
     # Unsafe schemes and control characters
     for unsafe in (
         "javascript:alert(1)",
@@ -147,7 +147,7 @@ def test_url_and_infohash_sanitization_rejects_unsafe_schemes_and_injection():
     )
 
 
-def test_trimmed_result_formats_keys():
+def test_trimmed_result_formats_keys() -> None:
     raw = {
         "Title": "Linux ISO 24.04",
         "Link": "https://example.com/linux.torrent",
@@ -189,7 +189,7 @@ def test_trimmed_result_formats_keys():
     assert trimmed["UploadVolumeFactor"] == 1.0
 
 
-def test_trimmed_result_leechers_peers_fallback_and_sanitization():
+def test_trimmed_result_leechers_peers_fallback_and_sanitization() -> None:
     # Falls back to Peers when Leechers is absent/None
     res_peers = trimmed_result({"Title": "T1", "Peers": 17})
     assert res_peers["Leechers"] == 17
@@ -214,7 +214,7 @@ def test_trimmed_result_leechers_peers_fallback_and_sanitization():
     assert res_unsafe["Link"] is None
 
 
-def test_result_deduplicator():
+def test_result_deduplicator() -> None:
     dedup = ResultDeduplicator()
 
     res1 = {"InfoHash": "unique_hash_1"}

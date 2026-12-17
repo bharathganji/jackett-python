@@ -17,6 +17,7 @@ dev = [
     "mypy>=1.11.0",
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",
+    "pytest-cov>=5.0.0",
     "ruff>=0.6.0",
 ]
 
@@ -35,6 +36,10 @@ ignore = ["E501", "W293"]
 
 [tool.mypy]
 python_version = "3.12"
+
+[[tool.mypy.overrides]]
+module = ["app", "app.*"]
+strict = true
 
 [[tool.mypy.overrides]]
 module = ["diskcache", "diskcache.*"]

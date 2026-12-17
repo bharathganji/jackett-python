@@ -36,5 +36,5 @@ USER appuser
 # Expose the default port
 EXPOSE 9889
 
-# Run uvicorn in production mode without --reload
-CMD ["sh", "-c", "uvicorn app:app --host 0.0.0.0 --port ${PORT:-9889}"]
+# Run uvicorn in production mode without --reload; exec ensures PID 1 receives SIGTERM for lifespan shutdown
+CMD ["sh", "-c", "exec uvicorn app:app --host 0.0.0.0 --port ${PORT:-9889}"]
