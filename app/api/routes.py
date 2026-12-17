@@ -13,6 +13,7 @@ from app.api.security import (
     _validate_categories,
     _validate_indexer_id,
     _validate_query,
+    _validate_structured_search_params,
     get_request_settings,
     require_api_auth,
 )
@@ -35,6 +36,7 @@ class IndexerStatusItem(BaseModel):
     name: str | None = None
     type: str | None = None
     last_error: str | None = None
+    search_capabilities: dict[str, list[str]] | None = None
     circuit_state: str
     cooldown_remaining_s: float
     consecutive_failures: int
@@ -61,13 +63,35 @@ def build_router() -> APIRouter:
 
     @router.get("/search", dependencies=[Depends(require_api_auth)])
     async def search(
-        query: str,
+        query: str = "",
         categories: list[str] | None = Query(default=None),
         force: bool = False,
         include_mirrors: bool = False,
+        search_type: str | None = None,
+        imdb_id: str | None = None,
+        tmdb_id: str | None = None,
+        tvdb_id: str | None = None,
+        season: str | None = None,
+        ep: str | None = None,
+        episode: str | None = None,
+        year: str | None = None,
         settings: Settings = Depends(get_request_settings),
     ) -> StreamingResponse:
-        validated_query = _validate_query(query, max_length=settings.MAX_QUERY_LENGTH)
+        structured = _validate_structured_search_params(
+            search_type=search_type,
+            imdb_id=imdb_id,
+            tmdb_id=tmdb_id,
+            tvdb_id=tvdb_id,
+            season=season,
+            ep=ep,
+            episode=episode,
+            year=year,
+        )
+        validated_query = _validate_query(
+            query,
+            max_length=settings.MAX_QUERY_LENGTH,
+            allow_empty=structured.has_media_id,
+        )
         validated_categories = _validate_categories(categories)
         return StreamingResponse(
             event_generator(
@@ -75,6 +99,7 @@ def build_router() -> APIRouter:
                 categories=validated_categories,
                 force=force,
                 include_mirrors=include_mirrors,
+                structured=structured if structured.is_structured else None,
                 settings=settings,
             ),
             media_type=STREAM_MEDIA_TYPE,
@@ -120,14 +145,36 @@ def build_router() -> APIRouter:
     @router.get("/search/{indexer_id}", dependencies=[Depends(require_api_auth)])
     async def search_single_indexer(
         indexer_id: str,
-        query: str,
+        query: str = "",
         categories: list[str] | None = Query(default=None),
         force: bool = False,
+        search_type: str | None = None,
+        imdb_id: str | None = None,
+        tmdb_id: str | None = None,
+        tvdb_id: str | None = None,
+        season: str | None = None,
+        ep: str | None = None,
+        episode: str | None = None,
+        year: str | None = None,
         settings: Settings = Depends(get_request_settings),
     ) -> StreamingResponse:
         """Search a specific indexer."""
         validated_indexer_id = _validate_indexer_id(indexer_id)
-        validated_query = _validate_query(query, max_length=settings.MAX_QUERY_LENGTH)
+        structured = _validate_structured_search_params(
+            search_type=search_type,
+            imdb_id=imdb_id,
+            tmdb_id=tmdb_id,
+            tvdb_id=tvdb_id,
+            season=season,
+            ep=ep,
+            episode=episode,
+            year=year,
+        )
+        validated_query = _validate_query(
+            query,
+            max_length=settings.MAX_QUERY_LENGTH,
+            allow_empty=structured.has_media_id,
+        )
         validated_categories = _validate_categories(categories)
         return StreamingResponse(
             single_indexer_event_generator(
@@ -135,6 +182,7 @@ def build_router() -> APIRouter:
                 validated_query,
                 categories=validated_categories,
                 force=force,
+                structured=structured if structured.is_structured else None,
                 settings=settings,
             ),
             media_type=STREAM_MEDIA_TYPE,
@@ -142,11 +190,19 @@ def build_router() -> APIRouter:
 
     @router.post("/search/multiple", dependencies=[Depends(require_api_auth)])
     async def search_multiple_indexers(
-        query: str,
         request: MultipleIndexerSearchRequest,
+        query: str = "",
         categories: list[str] | None = Query(default=None),
         force: bool = False,
         include_mirrors: bool = False,
+        search_type: str | None = None,
+        imdb_id: str | None = None,
+        tmdb_id: str | None = None,
+        tvdb_id: str | None = None,
+        season: str | None = None,
+        ep: str | None = None,
+        episode: str | None = None,
+        year: str | None = None,
         settings: Settings = Depends(get_request_settings),
     ) -> StreamingResponse:
         """Search multiple specific indexers."""
@@ -154,7 +210,21 @@ def build_router() -> APIRouter:
             request.indexer_ids,
             max_ids=settings.MAX_INDEXER_IDS,
         )
-        validated_query = _validate_query(query, max_length=settings.MAX_QUERY_LENGTH)
+        structured = _validate_structured_search_params(
+            search_type=search_type,
+            imdb_id=imdb_id,
+            tmdb_id=tmdb_id,
+            tvdb_id=tvdb_id,
+            season=season,
+            ep=ep,
+            episode=episode,
+            year=year,
+        )
+        validated_query = _validate_query(
+            query,
+            max_length=settings.MAX_QUERY_LENGTH,
+            allow_empty=structured.has_media_id,
+        )
         validated_categories = _validate_categories(categories)
         return StreamingResponse(
             multiple_indexers_event_generator(
@@ -163,6 +233,7 @@ def build_router() -> APIRouter:
                 categories=validated_categories,
                 force=force,
                 include_mirrors=include_mirrors,
+                structured=structured if structured.is_structured else None,
                 settings=settings,
             ),
             media_type=STREAM_MEDIA_TYPE,
@@ -180,6 +251,8 @@ def build_router() -> APIRouter:
                 "/search/multiple": "Search multiple specific indexers (POST with JSON body)",
                 "/indexers": "Get detailed list of configured indexers with site links and supported categories",
                 "/downloads/clients": "List configured download clients, reachability, and categories",
+                "/downloads/torrents": "List normalized active torrents from a configured download client",
+                "/downloads/torrents/action": "Pause, resume, or remove torrents in a configured download client",
                 "/downloads/torrent": "Proxy a validated Jackett .torrent file download",
                 "/downloads/send": "Send single or batch torrents to a configured download client",
             },

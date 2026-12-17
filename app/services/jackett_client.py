@@ -17,7 +17,7 @@ from app.services.auth import (
     get_jackett_cookie_cached,
     reset_auth_failure_cooldown,
 )
-from app.services.cache import DetailedIndexer
+from app.services.cache import DetailedIndexer, get_indexer_search_capabilities_from_cache
 from app.services.http_client import (
     close_http_client,
     get_http_client,
@@ -33,6 +33,16 @@ from app.services.resilience import (
     compute_retry_delay,
     get_indexer_semaphore,
     reset_indexer_semaphore,
+)
+from app.services.torznab import (
+    StructuredSearchParams,
+    TorznabAuthError,
+    TorznabUnsupportedError,
+    build_torznab_query_params,
+    indexer_supports_structured_search,
+    parse_indexer_search_capabilities,
+    parse_torznab_xml,
+    synthesize_fallback_text_query,
 )
 from app.services.utils import sanitize_http_url
 
@@ -285,6 +295,7 @@ async def get_detailed_configured_indexers(
                 if isinstance(raw_last_error, str) and raw_last_error.strip()
                 else ""
             )
+            categories = _parse_indexer_categories(indexer.get("caps"))
             detailed_indexers.append(
                 {
                     "id": indexer_id,
@@ -292,7 +303,8 @@ async def get_detailed_configured_indexers(
                     "type": raw_type.strip() if isinstance(raw_type, str) else "",
                     "last_error": safe_last_error,
                     "site_link": sanitize_http_url(indexer.get("site_link")) or "",
-                    "categories": _parse_indexer_categories(indexer.get("caps")),
+                    "categories": categories,
+                    "search_capabilities": parse_indexer_search_capabilities(indexer, categories),
                 }
             )
     if not detailed_indexers:
@@ -453,6 +465,206 @@ async def _fetch_results_from_jackett(
         )
 
 
+async def _fetch_torznab_once(
+    client: httpx.AsyncClient,
+    indexer_id: str,
+    url: str,
+    params: dict[str, Any],
+    headers: dict[str, str],
+    cookie: str,
+    timeout: float = 30.0,
+    semaphore: asyncio.Semaphore | None = None,
+) -> list[dict[str, Any]]:
+    response = await _get_with_auth_retry(
+        client,
+        url,
+        params,
+        headers,
+        cookie,
+        timeout=timeout,
+        semaphore=semaphore,
+    )
+    if response.status_code in (400, 501):
+        raise TorznabUnsupportedError(f"Torznab endpoint rejected query (HTTP {response.status_code})")
+    response.raise_for_status()
+    try:
+        return parse_torznab_xml(response.content, indexer_id)
+    except TorznabAuthError as exc:
+        raise JackettAuthError(str(exc)) from exc
+
+
+async def _run_torznab_with_retries(
+    active_client: httpx.AsyncClient,
+    indexer_id: str,
+    url: str,
+    params: dict[str, Any],
+    headers: dict[str, str],
+    cookie: str,
+    *,
+    max_retries: int,
+    base_delay: float,
+    request_timeout: float,
+    total_timeout: float,
+    semaphore: asyncio.Semaphore | None,
+) -> list[dict[str, Any]]:
+    deadline = time.monotonic() + total_timeout
+    attempt = 0
+
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise httpx.TimeoutException(f"Per-indexer timeout budget exhausted for {indexer_id!r}")
+
+        attempt_timeout = min(request_timeout, remaining)
+        try:
+            return await _fetch_torznab_once(
+                active_client,
+                indexer_id,
+                url,
+                params,
+                headers,
+                cookie,
+                timeout=attempt_timeout,
+                semaphore=semaphore,
+            )
+        except (httpx.HTTPStatusError, httpx.TimeoutException, httpx.TransportError) as e:
+            if not _is_retryable_exception(e) or attempt >= max_retries:
+                raise
+            attempt += 1
+            delay = compute_retry_delay(attempt, base_delay)
+            remaining_after = deadline - time.monotonic()
+            if remaining_after <= delay or remaining_after <= 0.0:
+                logger.warning(
+                    f"Skipping retry ({attempt}/{max_retries}) for indexer {indexer_id!r}: "
+                    "insufficient remaining timeout budget"
+                )
+                raise
+            logger.warning(
+                f"Transient {_describe_transient_error(e)} for indexer {indexer_id!r} Torznab search, "
+                f"retrying ({attempt}/{max_retries})..."
+            )
+            await asyncio.sleep(delay)
+
+
+async def _fetch_torznab_results_from_jackett(
+    indexer_id: str,
+    query: str,
+    jackett_cookie: str,
+    structured: StructuredSearchParams,
+    client: httpx.AsyncClient | None = None,
+    categories: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Fetch structured movie/TV results via Jackett's Torznab XML endpoint using the same
+    timeout budgets, concurrency semaphore, and retry policy as JSON manual search.
+    """
+    if not indexer_id or not indexer_id.strip():
+        raise ValueError("Invalid indexer_id provided")
+    if not jackett_cookie or not jackett_cookie.strip():
+        raise ValueError("Invalid jackett_cookie provided")
+
+    current_settings = get_settings()
+    base_url = current_settings.JACKETT_API_URL.rstrip("/")
+    cookie = jackett_cookie.strip()
+    url = f"{base_url}/api/v2.0/indexers/{indexer_id.strip()}/results/torznab/api"
+    params = build_torznab_query_params(
+        api_key=current_settings.API_KEY,
+        query=query,
+        params=structured,
+        categories=categories,
+    )
+    headers = {
+        **_build_jackett_headers(cookie),
+        "Accept": "application/rss+xml, application/xml, text/xml, */*",
+    }
+
+    request_timeout = max(0.001, current_settings.INDEXER_REQUEST_TIMEOUT_SECONDS)
+    total_timeout = max(0.001, current_settings.INDEXER_TOTAL_TIMEOUT_SECONDS)
+    max_retries = max(0, current_settings.RETRY_MAX_ATTEMPTS)
+    base_delay = max(0.0, current_settings.RETRY_BASE_DELAY_SECONDS)
+    semaphore = get_indexer_semaphore()
+
+    shared_client = client or get_http_client()
+    if shared_client is not None:
+        return await _run_torznab_with_retries(
+            shared_client,
+            indexer_id,
+            url,
+            params,
+            headers,
+            cookie,
+            max_retries=max_retries,
+            base_delay=base_delay,
+            request_timeout=request_timeout,
+            total_timeout=total_timeout,
+            semaphore=semaphore,
+        )
+
+    async with httpx.AsyncClient(timeout=request_timeout, follow_redirects=True, verify=True) as fallback_client:
+        return await _run_torznab_with_retries(
+            fallback_client,
+            indexer_id,
+            url,
+            params,
+            headers,
+            cookie,
+            max_retries=max_retries,
+            base_delay=base_delay,
+            request_timeout=request_timeout,
+            total_timeout=total_timeout,
+            semaphore=semaphore,
+        )
+
+
+async def _fetch_structured_with_fallback(
+    indexer_id: str,
+    query: str,
+    jackett_cookie: str,
+    structured: StructuredSearchParams,
+    *,
+    client: httpx.AsyncClient | None = None,
+    categories: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Dispatch a structured search to Torznab XML when supported, falling back gracefully to
+    Jackett's JSON manual search with a synthesized text query when unsupported.
+    """
+    caps = get_indexer_search_capabilities_from_cache(indexer_id)
+    if indexer_supports_structured_search(caps, structured, query):
+        try:
+            return await _fetch_torznab_results_from_jackett(
+                indexer_id,
+                query,
+                jackett_cookie,
+                structured,
+                client=client,
+                categories=categories,
+            )
+        except TorznabUnsupportedError:
+            logger.info(
+                "Torznab structured query unsupported by indexer %r; falling back to JSON text search",
+                indexer_id,
+            )
+    else:
+        logger.debug(
+            "Cached capabilities for indexer %r do not advertise structured search; using JSON fallback",
+            indexer_id,
+        )
+
+    fallback_query = synthesize_fallback_text_query(query, structured)
+    if not fallback_query:
+        return []
+    if categories:
+        return await _fetch_results_from_jackett(
+            indexer_id,
+            fallback_query,
+            jackett_cookie,
+            client=client,
+            categories=categories,
+        )
+    return await _fetch_results_from_jackett(indexer_id, fallback_query, jackett_cookie, client=client)
+
+
 async def _enqueue_message(
     result_queue: asyncio.Queue[dict[str, Any]],
     indexer_id: str,
@@ -511,6 +723,7 @@ async def stream_jackett_results_for_indexer(
     client: httpx.AsyncClient | None = None,
     categories: list[str] | None = None,
     force: bool = False,
+    structured: StructuredSearchParams | None = None,
 ) -> None:
     """
     Fetch results from a single indexer and put them in the queue as they arrive.
@@ -537,7 +750,16 @@ async def stream_jackett_results_for_indexer(
         return
 
     try:
-        if categories:
+        if structured is not None and structured.is_structured:
+            results = await _fetch_structured_with_fallback(
+                indexer_id,
+                query,
+                jackett_cookie,
+                structured,
+                client=client,
+                categories=categories,
+            )
+        elif categories:
             results = await _fetch_results_from_jackett(
                 indexer_id,
                 query,

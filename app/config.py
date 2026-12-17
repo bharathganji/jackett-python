@@ -40,8 +40,10 @@ class Settings(BaseSettings):
     TRANSMISSION_URL: str = ""
     TRANSMISSION_USERNAME: str = ""
     TRANSMISSION_PASSWORD: str = ""
+    TRANSMISSION_DEFAULT_LABELS: str = ""
     TRANSMISSION_DEFAULT_PAUSED: bool = False
     DOWNLOAD_CLIENT_DEFAULT: str = ""
+    DOWNLOAD_ALLOWED_SAVE_PATHS: str = ""
     DOWNLOAD_CLIENT_TIMEOUT_SECONDS: float = 15.0
     DOWNLOAD_BATCH_CONCURRENCY: int = Field(default=5, ge=1)
     DOWNLOAD_BATCH_DEADLINE_SECONDS: float = Field(default=60.0, gt=0.0)

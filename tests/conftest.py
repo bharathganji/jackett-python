@@ -40,8 +40,10 @@ def hermetic_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Ite
     monkeypatch.setenv("TRANSMISSION_URL", "")
     monkeypatch.setenv("TRANSMISSION_USERNAME", "")
     monkeypatch.setenv("TRANSMISSION_PASSWORD", "")
+    monkeypatch.setenv("TRANSMISSION_DEFAULT_LABELS", "")
     monkeypatch.setenv("TRANSMISSION_DEFAULT_PAUSED", "false")
     monkeypatch.setenv("DOWNLOAD_CLIENT_DEFAULT", "")
+    monkeypatch.setenv("DOWNLOAD_ALLOWED_SAVE_PATHS", "")
     reset_settings_cache()
 
     monkeypatch.setattr(cache_module, "CACHE_DIR", str(tmp_path / "cache_dir"))

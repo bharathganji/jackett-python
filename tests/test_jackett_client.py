@@ -304,6 +304,11 @@ async def test_get_detailed_configured_indexers_includes_categories() -> None:
             "last_error": "",
             "site_link": "https://1337x.to/",
             "categories": ["Movies", "TV"],
+            "search_capabilities": {
+                "search": ["q"],
+                "movie_search": ["imdbid", "q", "year"],
+                "tv_search": ["ep", "q", "season", "tvdbid"],
+            },
         }
     ]
 
@@ -333,6 +338,11 @@ async def test_get_detailed_configured_indexers_sanitizes_site_link_and_preserve
             "last_error": "Connection timed out",
             "site_link": "",
             "categories": ["Movies"],
+            "search_capabilities": {
+                "search": ["q"],
+                "movie_search": ["imdbid", "q", "year"],
+                "tv_search": [],
+            },
         }
     ]
 

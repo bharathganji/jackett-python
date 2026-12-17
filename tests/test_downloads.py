@@ -202,12 +202,16 @@ def test_get_download_clients_qbittorrent_and_transmission_reachable(
             "configured": True,
             "reachable": True,
             "categories": ["movies", "tv"],
+            "category_save_paths": {},
+            "available_tags": [],
+            "default_save_path": None,
             "default_category": "movies",
             "default_tags": ["jackett", "hd"],
             "default_paused": True,
             "supports_categories": True,
             "supports_tags": True,
             "supports_paused": True,
+            "supports_save_path": False,
         },
         {
             "id": "transmission",
@@ -216,12 +220,16 @@ def test_get_download_clients_qbittorrent_and_transmission_reachable(
             "configured": True,
             "reachable": True,
             "categories": [],
+            "category_save_paths": {},
+            "available_tags": [],
+            "default_save_path": None,
             "default_category": None,
             "default_tags": [],
             "default_paused": False,
             "supports_categories": False,
             "supports_tags": False,
             "supports_paused": True,
+            "supports_save_path": False,
         },
     ]
 
@@ -409,6 +417,7 @@ def test_send_downloads_qbittorrent_magnet_and_torrent_upload(
     assert data == {
         "client_id": "qbittorrent",
         "queued": 2,
+        "duplicates": 0,
         "failed": 0,
         "results": [
             {"index": 0, "id": "1", "title": "Magnet Release", "status": "queued", "error": None},

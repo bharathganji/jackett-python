@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from app.api.indexers import AuthError, _format_single_line_text, ensure_jackett_auth_and_indexers
 from app.config import Settings, get_settings
 from app.services.jackett_client import stream_jackett_results_for_indexer
+from app.services.torznab import StructuredSearchParams
 from app.services.utils import ResultDeduplicator, trimmed_result
 
 logger = logging.getLogger(__name__)
@@ -67,6 +68,7 @@ async def managed_indexer_tasks(
     max_queue_size: int = DEFAULT_QUEUE_MAXSIZE,
     categories: list[str] | None = None,
     force: bool = False,
+    structured: StructuredSearchParams | None = None,
 ) -> AsyncIterator[asyncio.Queue[dict[str, Any]]]:
     """
     Shared async context manager owning indexer search tasks.
@@ -79,6 +81,8 @@ async def managed_indexer_tasks(
         extra_kwargs["categories"] = categories
     if force:
         extra_kwargs["force"] = True
+    if structured is not None and structured.is_structured:
+        extra_kwargs["structured"] = structured
     tasks: list[asyncio.Task[None]] = [
         asyncio.create_task(
             stream_jackett_results_for_indexer(indexer_id, query, result_queue, jackett_cookie, **extra_kwargs)
@@ -325,6 +329,7 @@ async def event_generator(
     force: bool = False,
     include_mirrors: bool = False,
     *,
+    structured: StructuredSearchParams | None = None,
     settings: Settings | None = None,
 ) -> AsyncGenerator[str | bytes, None]:
     """Stream individual results from all indexers in parallel as they arrive."""
@@ -345,6 +350,7 @@ async def event_generator(
             jackett_cookie,
             categories=categories,
             force=force,
+            structured=structured,
         ) as result_queue:
             async for event in process_results_queue(
                 result_queue, configured_indexers, deduplicator, settings=settings
@@ -373,6 +379,7 @@ async def multiple_indexers_event_generator(
     force: bool = False,
     include_mirrors: bool = False,
     *,
+    structured: StructuredSearchParams | None = None,
     settings: Settings | None = None,
 ) -> AsyncGenerator[str | bytes, None]:
     """Stream individual results from specified indexers in parallel as they arrive."""
@@ -416,6 +423,7 @@ async def multiple_indexers_event_generator(
             jackett_cookie,
             categories=categories,
             force=force,
+            structured=structured,
         ) as result_queue:
             async for event in process_results_queue(
                 result_queue, set(valid_indexers), deduplicator, settings=settings
@@ -444,6 +452,7 @@ async def single_indexer_event_generator(
     categories: list[str] | None = None,
     force: bool = False,
     *,
+    structured: StructuredSearchParams | None = None,
     settings: Settings | None = None,
 ) -> AsyncGenerator[str | bytes, None]:
     """Stream results from a single indexer."""
@@ -471,6 +480,7 @@ async def single_indexer_event_generator(
             jackett_cookie,
             categories=categories,
             force=force,
+            structured=structured,
         ) as result_queue:
             async for event in process_results_queue(result_queue, {indexer_id}, is_single=True, settings=settings):
                 if isinstance(event, dict):

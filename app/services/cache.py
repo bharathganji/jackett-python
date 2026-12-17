@@ -7,6 +7,7 @@ from typing import Any, NotRequired, TypedDict
 from diskcache import Cache
 
 from app.config import get_settings
+from app.services.torznab import IndexerSearchCapabilities
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +19,7 @@ class DetailedIndexer(TypedDict):
     name: NotRequired[str]
     type: NotRequired[str]
     last_error: NotRequired[str]
+    search_capabilities: NotRequired[IndexerSearchCapabilities]
 
 
 CACHE_DIR = os.path.join(os.getcwd(), "cache_dir")
@@ -302,6 +304,17 @@ def set_detailed_configured_indexers_in_cache(indexers: list[DetailedIndexer]) -
         logger.error(f"Error writing detailed indexers to disk cache: {type(e).__name__}")
 
     return True
+
+
+def get_indexer_search_capabilities_from_cache(indexer_id: str) -> IndexerSearchCapabilities | None:
+    """Return cached Torznab search capabilities for a single indexer ID, or None if unavailable."""
+    detailed = get_detailed_configured_indexers_from_cache()
+    if not detailed:
+        return None
+    for item in detailed:
+        if item.get("id") == indexer_id:
+            return item.get("search_capabilities")
+    return None
 
 
 def get_stale_detailed_indexers_from_cache() -> list[DetailedIndexer] | None:

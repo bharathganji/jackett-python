@@ -6,10 +6,18 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
 from app.config import Settings, get_settings
+from app.services.torznab import SearchType, StructuredSearchParams
 
 QUERY_REQUIRED_ERROR = "Query parameter is required and cannot be empty"
 INDEXER_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 CATEGORY_ID_PATTERN = re.compile(r"^[0-9]{1,10}$")
+IMDB_ID_PATTERN = re.compile(r"^(?:tt)?([0-9]{6,10})$", re.IGNORECASE)
+POSITIVE_INT_ID_PATTERN = re.compile(r"^[0-9]{1,10}$")
+VALID_SEARCH_TYPES: frozenset[str] = frozenset({"search", "movie", "tvsearch"})
+MIN_YEAR = 1870
+MAX_YEAR = 2100
+MAX_SEASON = 9999
+MAX_EPISODE = 99999
 MAX_CATEGORY_IDS = 50
 
 _bearer_scheme = HTTPBearer(auto_error=False)
@@ -38,14 +46,116 @@ def _validate_indexer_id(indexer_id: str) -> str:
     return stripped
 
 
-def _validate_query(query: str, *, max_length: int | None = None) -> str:
+def _validate_query(
+    query: str,
+    *,
+    max_length: int | None = None,
+    allow_empty: bool = False,
+) -> str:
     stripped = query.strip()
     if not stripped:
+        if allow_empty:
+            return ""
         raise HTTPException(status_code=400, detail=QUERY_REQUIRED_ERROR)
     max_len = max_length if max_length is not None else get_settings().MAX_QUERY_LENGTH
     if len(stripped) > max_len:
         raise HTTPException(status_code=400, detail=f"Query exceeds maximum length of {max_len} characters")
     return stripped
+
+
+def _validate_search_type(raw_search_type: str | None) -> SearchType:
+    if raw_search_type is None or not raw_search_type.strip():
+        return "search"
+    normalized = raw_search_type.strip().lower()
+    if normalized not in VALID_SEARCH_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid search_type: must be one of 'search', 'movie', or 'tvsearch'",
+        )
+    return normalized  # type: ignore[return-value]
+
+
+def _validate_imdb_id(raw_imdb_id: str | None) -> str | None:
+    if raw_imdb_id is None or not raw_imdb_id.strip():
+        return None
+    match = IMDB_ID_PATTERN.fullmatch(raw_imdb_id.strip())
+    if match is None:
+        raise HTTPException(status_code=400, detail="Invalid imdb_id format (expected e.g. tt0468569)")
+    return f"tt{match.group(1)}"
+
+
+def _validate_positive_numeric_id(raw_value: str | None, field_name: str) -> str | None:
+    if raw_value is None or not raw_value.strip():
+        return None
+    stripped = raw_value.strip()
+    if not POSITIVE_INT_ID_PATTERN.fullmatch(stripped) or int(stripped) <= 0:
+        raise HTTPException(status_code=400, detail=f"Invalid {field_name} format (expected positive integer)")
+    return str(int(stripped))
+
+
+def _validate_bounded_int(
+    raw_value: int | str | None,
+    field_name: str,
+    *,
+    min_value: int,
+    max_value: int,
+) -> int | None:
+    if raw_value is None:
+        return None
+    if isinstance(raw_value, bool):
+        raise HTTPException(status_code=400, detail=f"Invalid {field_name} value")
+    if isinstance(raw_value, str):
+        stripped = raw_value.strip()
+        if not stripped:
+            return None
+        try:
+            parsed = int(stripped)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid {field_name} value") from exc
+    else:
+        parsed = raw_value
+
+    if parsed < min_value or parsed > max_value:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid {field_name}: must be between {min_value} and {max_value}",
+        )
+    return parsed
+
+
+def _validate_structured_search_params(
+    *,
+    search_type: str | None = None,
+    imdb_id: str | None = None,
+    tmdb_id: str | None = None,
+    tvdb_id: str | None = None,
+    season: int | str | None = None,
+    ep: int | str | None = None,
+    episode: int | str | None = None,
+    year: int | str | None = None,
+) -> StructuredSearchParams:
+    """Validate and normalize optional structured movie/TV search parameters."""
+    validated_type = _validate_search_type(search_type)
+    validated_imdb = _validate_imdb_id(imdb_id)
+    validated_tmdb = _validate_positive_numeric_id(tmdb_id, "tmdb_id")
+    validated_tvdb = _validate_positive_numeric_id(tvdb_id, "tvdb_id")
+    validated_season = _validate_bounded_int(season, "season", min_value=0, max_value=MAX_SEASON)
+    validated_ep = _validate_bounded_int(ep, "ep", min_value=0, max_value=MAX_EPISODE)
+    validated_episode = _validate_bounded_int(episode, "episode", min_value=0, max_value=MAX_EPISODE)
+    if validated_ep is not None and validated_episode is not None and validated_ep != validated_episode:
+        raise HTTPException(status_code=400, detail="Conflicting ep and episode parameters provided")
+    effective_ep = validated_ep if validated_ep is not None else validated_episode
+    validated_year = _validate_bounded_int(year, "year", min_value=MIN_YEAR, max_value=MAX_YEAR)
+
+    return StructuredSearchParams(
+        search_type=validated_type,
+        imdb_id=validated_imdb,
+        tmdb_id=validated_tmdb,
+        tvdb_id=validated_tvdb,
+        season=validated_season,
+        ep=effective_ep,
+        year=validated_year,
+    )
 
 
 def _validate_categories(raw_categories: list[str] | None) -> list[str] | None:
