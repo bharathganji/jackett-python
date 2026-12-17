@@ -4,6 +4,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import ORJSONResponse, StreamingResponse
 
+from app.api.downloads import build_downloads_router
 from app.api.indexers import load_detailed_indexers
 from app.api.security import (
     MultipleIndexerSearchRequest,
@@ -37,11 +38,17 @@ def build_router() -> APIRouter:
         query: str,
         categories: list[str] | None = Query(default=None),
         force: bool = False,
+        include_mirrors: bool = False,
     ) -> StreamingResponse:
         validated_query = _validate_query(query)
         validated_categories = _validate_categories(categories)
         return StreamingResponse(
-            event_generator(validated_query, categories=validated_categories, force=force),
+            event_generator(
+                validated_query,
+                categories=validated_categories,
+                force=force,
+                include_mirrors=include_mirrors,
+            ),
             media_type=STREAM_MEDIA_TYPE,
         )
 
@@ -99,6 +106,7 @@ def build_router() -> APIRouter:
         request: MultipleIndexerSearchRequest,
         categories: list[str] | None = Query(default=None),
         force: bool = False,
+        include_mirrors: bool = False,
     ) -> StreamingResponse:
         """Search multiple specific indexers."""
         unique_indexer_ids = _validate_and_deduplicate_indexer_ids(request.indexer_ids)
@@ -110,6 +118,7 @@ def build_router() -> APIRouter:
                 validated_query,
                 categories=validated_categories,
                 force=force,
+                include_mirrors=include_mirrors,
             ),
             media_type=STREAM_MEDIA_TYPE,
         )
@@ -125,6 +134,9 @@ def build_router() -> APIRouter:
                 "/search/{indexer_id}": "Search a specific indexer",
                 "/search/multiple": "Search multiple specific indexers (POST with JSON body)",
                 "/indexers": "Get detailed list of configured indexers with site links and supported categories",
+                "/downloads/clients": "List configured download clients, reachability, and categories",
+                "/downloads/torrent": "Proxy a validated Jackett .torrent file download",
+                "/downloads/send": "Send single or batch torrents to a configured download client",
             },
             "enhancements": {
                 "multiple_indexer_search": "POST endpoint at /search/multiple accepts array of indexer IDs",
@@ -144,4 +156,5 @@ def build_router() -> APIRouter:
             },
         }
 
+    router.include_router(build_downloads_router())
     return router

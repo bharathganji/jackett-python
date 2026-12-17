@@ -103,6 +103,15 @@ def trimmed_result(result: dict[str, Any]) -> dict[str, Any]:
         "UploadVolumeFactor": result.get("UploadVolumeFactor"),
         "MagnetUri": sanitize_magnet_uri(result.get("MagnetUri")),
         "DownloadLink": sanitize_http_url(result.get("Link")),
+        "Imdb": result.get("Imdb"),
+        "TMDb": result.get("TMDb"),
+        "TVDBId": result.get("TVDBId"),
+        "Poster": sanitize_http_url(result.get("Poster")),
+        "Files": result.get("Files"),
+        "MinimumRatio": result.get("MinimumRatio"),
+        "MinimumSeedTime": result.get("MinimumSeedTime"),
+        "TrackerType": result.get("TrackerType"),
+        "Description": result.get("Description"),
     }
 
 

@@ -28,6 +28,22 @@ class Settings(BaseSettings):
     RETRY_BASE_DELAY_SECONDS: float = 0.25
     AUTH_FAILURE_COOLDOWN_SECONDS: float = 5.0
 
+    # Download client bridge & .torrent proxy settings
+    QBITTORRENT_URL: str = ""
+    QBITTORRENT_USERNAME: str = ""
+    QBITTORRENT_PASSWORD: str = ""
+    QBITTORRENT_DEFAULT_CATEGORY: str = ""
+    QBITTORRENT_DEFAULT_TAGS: str = ""
+    QBITTORRENT_DEFAULT_PAUSED: bool = False
+    TRANSMISSION_URL: str = ""
+    TRANSMISSION_USERNAME: str = ""
+    TRANSMISSION_PASSWORD: str = ""
+    TRANSMISSION_DEFAULT_PAUSED: bool = False
+    DOWNLOAD_CLIENT_DEFAULT: str = ""
+    DOWNLOAD_CLIENT_TIMEOUT_SECONDS: float = 15.0
+    TORRENT_PROXY_TIMEOUT_SECONDS: float = 15.0
+    TORRENT_PROXY_MAX_BYTES: int = 10 * 1024 * 1024
+
 
 @functools.lru_cache(maxsize=1)
 def get_settings() -> Settings:

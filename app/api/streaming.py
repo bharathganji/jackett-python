@@ -222,6 +222,7 @@ async def event_generator(
     query: str,
     categories: list[str] | None = None,
     force: bool = False,
+    include_mirrors: bool = False,
 ) -> AsyncGenerator[str | bytes, None]:
     """Stream individual results from all indexers in parallel as they arrive."""
     try:
@@ -231,7 +232,7 @@ async def event_generator(
             yield format_sse_event(_format_single_line_text(str(e)), event="error")
             return
 
-        deduplicator = ResultDeduplicator()
+        deduplicator = None if include_mirrors else ResultDeduplicator()
         stats: dict[str, Any] = {}
 
         async with managed_indexer_tasks(
@@ -264,6 +265,7 @@ async def multiple_indexers_event_generator(
     query: str,
     categories: list[str] | None = None,
     force: bool = False,
+    include_mirrors: bool = False,
 ) -> AsyncGenerator[str | bytes, None]:
     """Stream individual results from specified indexers in parallel as they arrive."""
     try:
@@ -296,7 +298,7 @@ async def multiple_indexers_event_generator(
             yield _format_search_complete(payload)
             return
 
-        deduplicator = ResultDeduplicator()
+        deduplicator = None if include_mirrors else ResultDeduplicator()
         stats: dict[str, Any] = {}
 
         async with managed_indexer_tasks(
