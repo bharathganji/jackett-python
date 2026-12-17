@@ -11,7 +11,7 @@ from app.services.cache import DetailedIndexer
 
 
 def test_cache_key_detailed_is_versioned():
-    assert cache_module.CACHE_KEY_DETAILED == "configured_indexers_detailed_v3"
+    assert cache_module.CACHE_KEY_DETAILED == "configured_indexers_detailed_v4"
 
 
 def test_set_detailed_configured_indexers_validates_categories():
@@ -27,7 +27,7 @@ def test_set_detailed_configured_indexers_validates_categories():
     with patch.object(cache_module, "cache", mock_cache):
         assert cache_module.set_detailed_configured_indexers_in_cache(payload) is True
         mock_cache.set.assert_called_once_with(
-            "configured_indexers_detailed_v3",
+            "configured_indexers_detailed_v4",
             payload,
             expire=cache_module.CACHE_DURATION,
         )
@@ -130,3 +130,54 @@ def test_legacy_diskcache_cookie_is_purged_on_startup(tmp_path: Path):
     disk_cache = cache_module._get_disk_cache()
     assert disk_cache is not None
     assert disk_cache.get(cache_module.CACHE_KEY_COOKIE) is None
+
+
+def test_memory_cache_and_stale_fallback_work_when_diskcache_unavailable():
+    payload: list[DetailedIndexer] = [
+        {"id": "1337x", "site_link": "https://1337x.to/", "categories": ["Movies"]}
+    ]
+    with patch.object(cache_module, "cache", None):
+        assert cache_module.set_configured_indexers_in_cache(["1337x"]) is True
+        assert cache_module.get_configured_indexers_from_cache() == ["1337x"]
+
+        assert cache_module.set_detailed_configured_indexers_in_cache(payload) is True
+        assert cache_module.get_detailed_configured_indexers_from_cache() == payload
+        assert cache_module.get_stale_detailed_indexers_from_cache() == payload
+
+        # Writing an empty list preserves prior stale fallback
+        assert cache_module.set_detailed_configured_indexers_in_cache([]) is True
+        assert cache_module.get_stale_detailed_indexers_from_cache() == payload
+
+
+def test_memory_cache_succeeds_when_diskcache_set_raises():
+    mock_cache = MagicMock()
+    mock_cache.set.side_effect = OSError("disk full")
+    payload: list[DetailedIndexer] = [
+        {"id": "yts", "site_link": "https://yts.mx/", "categories": ["Movies"]}
+    ]
+
+    with patch.object(cache_module, "cache", mock_cache):
+        assert cache_module.set_configured_indexers_in_cache(["yts"]) is True
+        assert cache_module.get_configured_indexers_from_cache() == ["yts"]
+
+        assert cache_module.set_detailed_configured_indexers_in_cache(payload) is True
+        assert cache_module.get_detailed_configured_indexers_from_cache() == payload
+        assert cache_module.get_stale_detailed_indexers_from_cache() == payload
+
+
+def test_close_cache_closes_handle_and_is_idempotent():
+    mock_cache = MagicMock()
+    with patch.object(cache_module, "cache", mock_cache):
+        cache_module.close_cache()
+        mock_cache.close.assert_called_once()
+        assert cache_module.cache is cache_module._UNSET
+        # Second call is a safe no-op
+        cache_module.close_cache()
+        mock_cache.close.assert_called_once()
+
+    # Safe when cache is None or close raises
+    failing_cache = MagicMock()
+    failing_cache.close.side_effect = RuntimeError("already closed")
+    with patch.object(cache_module, "cache", failing_cache):
+        cache_module.close_cache()
+        assert cache_module.cache is cache_module._UNSET

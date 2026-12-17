@@ -19,6 +19,7 @@ from app.services.cache import (
     get_jackett_cookie_from_cache,
     set_jackett_cookie_in_cache,
 )
+from app.services.utils import sanitize_http_url
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -30,6 +31,7 @@ TRANSIENT_HTTP_STATUSES = frozenset({502, 503, 504})
 
 _APIKEY_PARAM_RE = re.compile(r"(?i)(apikey=)([^&\s'\"]+)")
 _cookie_lock = asyncio.Lock()
+_last_auth_failure_time: float | None = None
 _http_client: httpx.AsyncClient | None = None
 _indexer_semaphore: asyncio.Semaphore | None = None
 _indexer_semaphore_limit: int = 0
@@ -58,6 +60,7 @@ class Settings(BaseSettings):
     HTTP_MAX_KEEPALIVE_CONNECTIONS: int = 20
     RETRY_MAX_ATTEMPTS: int = 2
     RETRY_BASE_DELAY_SECONDS: float = 0.25
+    AUTH_FAILURE_COOLDOWN_SECONDS: float = 5.0
 
 
 def get_settings() -> Settings:
@@ -134,11 +137,19 @@ def reset_indexer_semaphore() -> None:
     _indexer_semaphore_limit = 0
 
 
+def reset_auth_failure_cooldown() -> None:
+    """Reset the login failure cooldown timestamp and cookie lock (useful in tests)."""
+    global _last_auth_failure_time, _cookie_lock
+    _last_auth_failure_time = None
+    _cookie_lock = asyncio.Lock()
+
+
 @dataclass
 class _CircuitState:
     consecutive_failures: int = 0
     opened_at: float | None = None
     state: str = "closed"  # "closed" | "open" | "half_open"
+    half_open_in_flight: bool = False
 
 
 class CircuitBreaker:
@@ -154,7 +165,7 @@ class CircuitBreaker:
             self._states[indexer_id] = state
         return state
 
-    def allow_request(self, indexer_id: str) -> bool:
+    def allow_request(self, indexer_id: str, *, force: bool = False) -> bool:
         state = self._states.get(indexer_id)
         if state is None or state.state == "closed":
             return True
@@ -163,10 +174,18 @@ class CircuitBreaker:
             cooldown = get_settings().CIRCUIT_BREAKER_COOLDOWN_SECONDS
             if state.opened_at is not None and (time.monotonic() - state.opened_at) >= cooldown:
                 state.state = "half_open"
+                state.half_open_in_flight = True
+                return True
+            if force:
+                state.state = "half_open"
+                state.half_open_in_flight = True
                 return True
             return False
 
-        # half_open: allow probe request
+        # half_open: admit only one concurrent probe at a time
+        if state.half_open_in_flight:
+            return False
+        state.half_open_in_flight = True
         return True
 
     def record_success(self, indexer_id: str) -> None:
@@ -174,14 +193,26 @@ class CircuitBreaker:
         state.consecutive_failures = 0
         state.opened_at = None
         state.state = "closed"
+        state.half_open_in_flight = False
 
     def record_failure(self, indexer_id: str) -> None:
         state = self._get_or_create(indexer_id)
         threshold = max(1, get_settings().CIRCUIT_BREAKER_FAILURE_THRESHOLD)
         state.consecutive_failures += 1
+        state.half_open_in_flight = False
         if state.state == "half_open" or state.consecutive_failures >= threshold:
             state.state = "open"
             state.opened_at = time.monotonic()
+
+    def release_probe(self, indexer_id: str) -> None:
+        """Release an in-flight half-open probe slot without recording a failure."""
+        state = self._states.get(indexer_id)
+        if state is not None and state.state == "half_open":
+            state.half_open_in_flight = False
+            if state.opened_at is not None:
+                cooldown = get_settings().CIRCUIT_BREAKER_COOLDOWN_SECONDS
+                if (time.monotonic() - state.opened_at) < cooldown:
+                    state.state = "open"
 
     def get_state(self, indexer_id: str) -> str:
         state = self._states.get(indexer_id)
@@ -192,6 +223,28 @@ class CircuitBreaker:
             if (time.monotonic() - state.opened_at) >= cooldown:
                 return "half_open"
         return state.state
+
+    def get_status(self, indexer_id: str) -> dict[str, Any]:
+        """Return live circuit breaker status metadata for an indexer."""
+        state = self._states.get(indexer_id)
+        if state is None:
+            return {
+                "circuit_state": "closed",
+                "cooldown_remaining_s": 0.0,
+                "consecutive_failures": 0,
+            }
+
+        effective_state = self.get_state(indexer_id)
+        remaining = 0.0
+        if effective_state == "open" and state.opened_at is not None:
+            cooldown = max(0.0, get_settings().CIRCUIT_BREAKER_COOLDOWN_SECONDS)
+            remaining = max(0.0, round(cooldown - (time.monotonic() - state.opened_at), 1))
+
+        return {
+            "circuit_state": effective_state,
+            "cooldown_remaining_s": remaining,
+            "consecutive_failures": state.consecutive_failures,
+        }
 
     def reset(self) -> None:
         self._states.clear()
@@ -250,7 +303,7 @@ def _is_auth_failure_response(response: httpx.Response) -> bool:
         return True
 
     content_type = response.headers.get("content-type", "")
-    if "text/html" in content_type:
+    if 200 <= response.status_code < 300 and "text/html" in content_type.lower():
         return True
 
     return False
@@ -259,7 +312,7 @@ def _is_auth_failure_response(response: httpx.Response) -> bool:
 async def _get_with_auth_retry(
     client: httpx.AsyncClient,
     url: str,
-    params: dict[str, str],
+    params: dict[str, Any],
     headers: dict[str, str],
     current_cookie: str,
     timeout: float,
@@ -324,16 +377,46 @@ async def fetch_indexers_data(
         "Accept-Language": "en-US,en;q=0.9",
     }
     url = f"{base_url}/api/v2.0/indexers"
+    max_retries = max(0, current_settings.RETRY_MAX_ATTEMPTS)
+    base_delay = max(0.0, current_settings.RETRY_BASE_DELAY_SECONDS)
+
+    async def _fetch_once_with_retries(active_client: httpx.AsyncClient) -> httpx.Response:
+        attempt = 0
+        while True:
+            try:
+                resp = await _get_with_auth_retry(active_client, url, params, headers, cookie, timeout=30.0)
+                resp.raise_for_status()
+                return resp
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code in TRANSIENT_HTTP_STATUSES and attempt < max_retries:
+                    attempt += 1
+                    delay = base_delay * (2 ** (attempt - 1)) + random.uniform(0, base_delay * 0.5)
+                    logger.warning(
+                        f"Transient HTTP {e.response.status_code} fetching indexers, "
+                        f"retrying ({attempt}/{max_retries})..."
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                raise
+            except (httpx.TimeoutException, httpx.TransportError) as e:
+                if attempt < max_retries:
+                    attempt += 1
+                    delay = base_delay * (2 ** (attempt - 1)) + random.uniform(0, base_delay * 0.5)
+                    logger.warning(
+                        f"Transient {type(e).__name__} fetching indexers, "
+                        f"retrying ({attempt}/{max_retries})..."
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                raise
 
     try:
         active_client = client or get_http_client()
         if active_client is not None:
-            response = await _get_with_auth_retry(active_client, url, params, headers, cookie, timeout=30.0)
+            response = await _fetch_once_with_retries(active_client)
         else:
             async with httpx.AsyncClient(timeout=30.0, follow_redirects=True, verify=True) as fallback_client:
-                response = await _get_with_auth_retry(fallback_client, url, params, headers, cookie, timeout=30.0)
-
-        response.raise_for_status()
+                response = await _fetch_once_with_retries(fallback_client)
 
         try:
             indexers_data = response.json()
@@ -437,18 +520,33 @@ async def get_detailed_configured_indexers(
     client: httpx.AsyncClient | None = None,
 ) -> list[DetailedIndexer]:
     """
-    Get detailed information about configured indexers including id, site_link, and categories.
-    Returns a list of dictionaries with 'id', 'site_link', and 'categories' fields.
+    Get detailed information about configured indexers including id, name, type, last_error,
+    site_link, and categories.
     """
+    current_settings = get_settings()
+    base_url = current_settings.JACKETT_API_URL.rstrip("/")
+    api_key = current_settings.API_KEY
+
     indexers_data = await fetch_indexers_data(jackett_cookie, client=client)
     detailed_indexers: list[DetailedIndexer] = []
     for indexer in indexers_data:
         if isinstance(indexer, dict) and indexer.get("configured", False) and indexer.get("id"):
-            site_link = indexer.get("site_link", "")
+            indexer_id = str(indexer["id"])
+            raw_name = indexer.get("name")
+            raw_type = indexer.get("type")
+            raw_last_error = indexer.get("last_error")
+            safe_last_error = (
+                sanitize_error_text(raw_last_error, api_key=api_key, base_url=base_url)
+                if isinstance(raw_last_error, str) and raw_last_error.strip()
+                else ""
+            )
             detailed_indexers.append(
                 {
-                    "id": str(indexer["id"]),
-                    "site_link": str(site_link) if site_link is not None else "",
+                    "id": indexer_id,
+                    "name": raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else indexer_id,
+                    "type": raw_type.strip() if isinstance(raw_type, str) else "",
+                    "last_error": safe_last_error,
+                    "site_link": sanitize_http_url(indexer.get("site_link")) or "",
                     "categories": _parse_indexer_categories(indexer.get("caps")),
                 }
             )
@@ -460,7 +558,7 @@ async def get_detailed_configured_indexers(
 async def _fetch_results_once(
     client: httpx.AsyncClient,
     url: str,
-    params: dict[str, str],
+    params: dict[str, Any],
     headers: dict[str, str],
     cookie: str,
 ) -> list[dict[str, Any]]:
@@ -487,6 +585,7 @@ async def _fetch_results_from_jackett(
     query: str,
     jackett_cookie: str,
     client: httpx.AsyncClient | None = None,
+    categories: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Fetch results from the Jackett API for a single indexer with bounded retries on transient errors.
@@ -509,7 +608,9 @@ async def _fetch_results_from_jackett(
 
     cookie = jackett_cookie.strip()
     url = f"{base_url}/api/v2.0/indexers/{indexer_id.strip()}/results"
-    params = {"apikey": api_key, "Query": query.strip()}
+    params: dict[str, Any] = {"apikey": api_key, "Query": query.strip()}
+    if categories:
+        params["Category[]"] = list(categories)
     headers = {
         "Cookie": f"Jackett={cookie}",
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
@@ -580,6 +681,8 @@ async def stream_jackett_results_for_indexer(
     result_queue: asyncio.Queue[dict[str, Any]],
     jackett_cookie: str,
     client: httpx.AsyncClient | None = None,
+    categories: list[str] | None = None,
+    force: bool = False,
 ) -> None:
     """
     Fetch results from a single indexer and put them in the queue as they arrive.
@@ -595,7 +698,7 @@ async def stream_jackett_results_for_indexer(
         await _enqueue_message(result_queue, indexer_id, "indexer_error", {"error": error_msg})
         return
 
-    if not circuit_breaker.allow_request(indexer_id):
+    if not circuit_breaker.allow_request(indexer_id, force=force):
         logger.warning(f"Circuit breaker open for indexer {indexer_id!r}; skipping upstream call")
         await _enqueue_message(
             result_queue,
@@ -607,7 +710,16 @@ async def stream_jackett_results_for_indexer(
 
     try:
         async with get_indexer_semaphore():
-            results = await _fetch_results_from_jackett(indexer_id, query, jackett_cookie, client=client)
+            if categories:
+                results = await _fetch_results_from_jackett(
+                    indexer_id,
+                    query,
+                    jackett_cookie,
+                    client=client,
+                    categories=categories,
+                )
+            else:
+                results = await _fetch_results_from_jackett(indexer_id, query, jackett_cookie, client=client)
 
         circuit_breaker.record_success(indexer_id)
 
@@ -618,9 +730,10 @@ async def stream_jackett_results_for_indexer(
         await _enqueue_message(result_queue, indexer_id, "indexer_complete", None)
 
     except asyncio.CancelledError:
+        circuit_breaker.release_probe(indexer_id)
         raise
     except JackettAuthError:
-        circuit_breaker.record_failure(indexer_id)
+        circuit_breaker.release_probe(indexer_id)
         logger.warning(f"Authentication failed fetching from indexer {indexer_id!r}")
         await _enqueue_message(
             result_queue,
@@ -683,6 +796,8 @@ async def get_jackett_cookie_cached(
     if another task already replaced `failed_cookie`, the newly cached cookie is returned immediately
     without running another login flow.
     """
+    global _last_auth_failure_time
+
     if not force_refresh and failed_cookie is None:
         cached_cookie = get_jackett_cookie_from_cache()
         if cached_cookie:
@@ -701,10 +816,19 @@ async def get_jackett_cookie_cached(
             logger.info("Using cached Jackett cookie")
             return cached_cookie
 
+        cooldown = max(0.0, get_settings().AUTH_FAILURE_COOLDOWN_SECONDS)
+        if _last_auth_failure_time is not None and cooldown > 0.0:
+            if (time.monotonic() - _last_auth_failure_time) < cooldown:
+                logger.warning("Skipping Jackett login during auth failure cooldown window")
+                return None
+
         logger.info(f"Fetching new Jackett cookie (force_refresh={force_refresh})")
         cookie = await get_jackett_cookie()
         if cookie:
+            _last_auth_failure_time = None
             set_jackett_cookie_in_cache(cookie)
+        else:
+            _last_auth_failure_time = time.monotonic()
 
         return cookie
 
@@ -717,18 +841,22 @@ async def _perform_jackett_login_flow(dashboard_url: str, login_url: str) -> str
         logger.info("Step 1: Requesting Dashboard (expecting redirect to Login)")
         response = await client.get(dashboard_url)
         logger.debug(f"Dashboard response status: {response.status_code}")
+        response.raise_for_status()
 
         logger.info("Step 2: Requesting Login with TestCookie")
         response = await client.get(login_url, cookies={"TestCookie": "1"})
         logger.debug(f"Login with TestCookie response status: {response.status_code}")
+        response.raise_for_status()
 
         logger.info("Step 3: Requesting Login with cookiesChecked")
         response = await client.get(f"{login_url}?cookiesChecked=1")
         logger.debug(f"Login with cookiesChecked response status: {response.status_code}")
+        response.raise_for_status()
 
         logger.info("Step 4: Final request to Dashboard with Jackett cookie")
         response = await client.get(dashboard_url)
         logger.debug(f"Final Dashboard response status: {response.status_code}")
+        response.raise_for_status()
 
         return client.cookies.get("Jackett")
 
