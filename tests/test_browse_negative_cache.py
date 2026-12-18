@@ -1,3 +1,4 @@
+import time
 from collections.abc import Iterator
 from unittest.mock import AsyncMock, patch
 
@@ -8,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from app.api import app
 from app.api.indexers import load_detailed_indexers
+from app.config import get_settings
 from app.services import jackett_client as jc
 from app.services.cache import (
     clear_browse_negative_cache,
@@ -234,7 +236,8 @@ def test_api_test_indexer_returns_502_on_auth_error_without_mutating_circuit_bre
     circuit_breaker.reset()
     for _ in range(5):
         circuit_breaker.record_failure("idx_half")
-    circuit_breaker._states["idx_half"].opened_at = 0.0  # force transition to half_open
+    cooldown = get_settings().CIRCUIT_BREAKER_COOLDOWN_SECONDS
+    circuit_breaker._states["idx_half"].opened_at = time.monotonic() - (cooldown + 1.0)
     assert circuit_breaker.get_state("idx_half") == "half_open"
     with (
         patch(
