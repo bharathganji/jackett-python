@@ -639,11 +639,15 @@ async def test_empty_indexer_list_cache_hit_avoids_redundant_upstream_fetch() ->
         mock_fetch.assert_not_awaited()
 
 
-def _assert_security_headers(headers: Any) -> None:
+def _assert_security_headers(headers: Any, *, is_sse: bool = False) -> None:
     assert headers.get("x-content-type-options") == "nosniff"
     assert headers.get("x-frame-options") == "DENY"
     assert headers.get("referrer-policy") == "no-referrer"
-    assert headers.get("cache-control") == "no-store"
+    if is_sse:
+        assert headers.get("cache-control") == "no-cache, no-store, no-transform"
+        assert headers.get("x-accel-buffering") == "no"
+    else:
+        assert headers.get("cache-control") == "no-store"
 
 
 def test_security_headers_present_on_all_endpoints_and_preserve_cors(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -688,7 +692,7 @@ def test_security_headers_present_on_all_endpoints_and_preserve_cors(monkeypatch
             resp_sse = test_client.get("/search?query=test", headers=AUTH_HEADERS)
             assert resp_sse.status_code == 200
             assert "text/event-stream" in resp_sse.headers.get("content-type", "")
-            _assert_security_headers(resp_sse.headers)
+            _assert_security_headers(resp_sse.headers, is_sse=True)
 
         # 5. CORS preflight OPTIONS preserves Access-Control-* and attaches security headers
         resp_opt = test_client.options(
@@ -1136,6 +1140,204 @@ def test_indexers_openapi_schema_exposes_typed_indexers_response() -> None:
         "cooldown_remaining_s",
         "consecutive_failures",
     }
-    for optional_field in ("name", "type", "last_error"):
+    for optional_field in ("name", "type", "last_error", "subcategories", "tags", "language", "description"):
         assert optional_field in item_schema["properties"]
         assert optional_field not in item_schema["required"]
+
+
+# ---------------------------------------------------------------------------
+# Wave 9: SSE keepalives, indexer metadata & live test, and queryless browse
+# ---------------------------------------------------------------------------
+
+
+def test_sse_keepalive_setting_validation() -> None:
+    from pydantic import ValidationError
+
+    default_settings = Settings()
+    assert default_settings.SSE_KEEPALIVE_INTERVAL_SECONDS == 15.0
+    disabled = Settings(SSE_KEEPALIVE_INTERVAL_SECONDS=0.0)
+    assert disabled.SSE_KEEPALIVE_INTERVAL_SECONDS == 0.0
+    with pytest.raises(ValidationError):
+        Settings(SSE_KEEPALIVE_INTERVAL_SECONDS=-1.0)
+
+
+@pytest.mark.asyncio
+async def test_process_results_queue_emits_keepalives_without_extending_deadline() -> None:
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+    async def delayed_producer() -> None:
+        await asyncio.sleep(0.08)
+        await queue.put({"type": "result", "indexer_id": "idx1", "data": {"Title": "Late Hit"}})
+        await queue.put({"type": "indexer_complete", "indexer_id": "idx1", "data": None})
+
+    producer = asyncio.create_task(delayed_producer())
+    try:
+        emitted: list[str | bytes] = []
+        async for ev in process_results_queue(
+            queue,
+            {"idx1"},
+            deadline_seconds=1.0,
+            keepalive_interval_seconds=0.025,
+        ):
+            if not isinstance(ev, dict):
+                emitted.append(ev)
+        assert emitted.count(": keepalive\n\n") >= 1
+        assert any(isinstance(ev, bytes) and b"Late Hit" in ev for ev in emitted)
+    finally:
+        await producer
+
+    # Keepalive=0 disables keepalive emission while still enforcing deadline
+    silent_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    emitted_disabled: list[str | bytes] = []
+    stats_disabled: dict[str, Any] = {}
+    async for ev in process_results_queue(
+        silent_queue,
+        {"slow"},
+        deadline_seconds=0.06,
+        keepalive_interval_seconds=0.0,
+    ):
+        if isinstance(ev, dict):
+            stats_disabled = ev
+        else:
+            emitted_disabled.append(ev)
+    assert ": keepalive\n\n" not in emitted_disabled
+    assert "slow" in stats_disabled["failed"]
+
+
+def test_sse_headers_present_on_all_three_streaming_routes(client: TestClient) -> None:
+    async def empty_stream(
+        indexer_id: str,
+        query: str,
+        queue: asyncio.Queue[dict[str, Any]],
+        cookie: str,
+        **kwargs: Any,
+    ) -> None:
+        await queue.put({"type": "indexer_complete", "indexer_id": indexer_id, "data": None})
+
+    with (
+        patch(
+            "app.api.streaming.ensure_jackett_auth_and_indexers",
+            new_callable=AsyncMock,
+            return_value=("cookie", {"idx1", "idx2"}),
+        ),
+        patch("app.api.streaming.stream_jackett_results_for_indexer", side_effect=empty_stream),
+    ):
+        r1 = client.get("/search?query=ubuntu", headers=AUTH_HEADERS)
+        r2 = client.get("/search/idx1?query=ubuntu", headers=AUTH_HEADERS)
+        r3 = client.post("/search/multiple?query=ubuntu", json={"indexer_ids": ["idx1", "idx2"]}, headers=AUTH_HEADERS)
+
+    for resp in (r1, r2, r3):
+        assert resp.status_code == 200
+        assert "text/event-stream" in resp.headers.get("content-type", "")
+        _assert_security_headers(resp.headers, is_sse=True)
+
+
+def test_get_indexers_exposes_subcategories_tags_language_description(client: TestClient) -> None:
+    cached = [
+        {
+            "id": "priv1",
+            "name": "Private Tracker",
+            "type": "private",
+            "site_link": "https://priv.test/",
+            "categories": ["Movies", "Other"],
+            "subcategories": [
+                {"id": 2045, "name": "Movies/UHD", "group": "Movies"},
+                {"id": 100001, "name": "Custom 4K", "group": "Other"},
+            ],
+            "tags": ["4k", "private"],
+            "language": "en-US",
+            "description": "High-definition tracker",
+        }
+    ]
+    with patch("app.api.indexers.get_detailed_configured_indexers_from_cache", return_value=cached):
+        resp = client.get("/indexers", headers=AUTH_HEADERS)
+
+    assert resp.status_code == 200
+    items = resp.json()["indexers"]
+    assert len(items) == 1
+    assert items[0]["subcategories"] == cached[0]["subcategories"]
+    assert items[0]["tags"] == ["4k", "private"]
+    assert items[0]["language"] == "en-US"
+    assert items[0]["description"] == "High-definition tracker"
+
+
+def test_post_indexer_test_endpoint_updates_circuit_breaker_and_validates_id(client: TestClient) -> None:
+    # Unauthenticated -> 401
+    assert client.post("/indexers/idx1/test").status_code == 401
+
+    # Invalid indexer ID -> 400
+    assert client.post("/indexers/bad!id/test", headers=AUTH_HEADERS).status_code == 400
+
+    with patch(
+        "app.api.routes.ensure_jackett_auth_and_indexers",
+        new_callable=AsyncMock,
+        return_value=("cookie", {"idx1"}),
+    ):
+        # Unknown/unconfigured indexer -> 404
+        not_found = client.post("/indexers/unknown_idx/test", headers=AUTH_HEADERS)
+        assert not_found.status_code == 404
+
+        # Failure records failure & sanitizes error
+        with patch(
+            "app.api.routes.test_jackett_indexer",
+            new_callable=AsyncMock,
+            return_value=(False, 42.5, "Tracker timed out"),
+        ):
+            fail_resp = client.post("/indexers/idx1/test", headers=AUTH_HEADERS)
+        assert fail_resp.status_code == 200
+        fail_body = fail_resp.json()
+        assert fail_body["id"] == "idx1"
+        assert fail_body["status"] == "error"
+        assert fail_body["latency_ms"] == 42.5
+        assert fail_body["error"] == "Tracker timed out"
+        assert fail_body["consecutive_failures"] == 1
+
+        # Success resets circuit breaker to closed with 0 failures
+        with patch(
+            "app.api.routes.test_jackett_indexer",
+            new_callable=AsyncMock,
+            return_value=(True, 18.2, None),
+        ):
+            ok_resp = client.post("/indexers/idx1/test", headers=AUTH_HEADERS)
+        assert ok_resp.status_code == 200
+        ok_body = ok_resp.json()
+        assert ok_body["status"] == "ok"
+        assert ok_body["error"] is None
+        assert ok_body["circuit_state"] == "closed"
+        assert ok_body["consecutive_failures"] == 0
+
+
+def test_queryless_browse_mode_allowed_and_bare_search_still_rejected(client: TestClient) -> None:
+    # Bare GET /search with no query, no categories, no media ID, no mode=browse -> 400
+    assert client.get("/search", headers=AUTH_HEADERS).status_code == 400
+    assert client.get("/search?mode=search", headers=AUTH_HEADERS).status_code == 400
+
+    received_queries: list[str] = []
+
+    async def capture_browse_stream(
+        indexer_id: str,
+        query: str,
+        queue: asyncio.Queue[dict[str, Any]],
+        cookie: str,
+        **kwargs: Any,
+    ) -> None:
+        received_queries.append(query)
+        await queue.put({"type": "indexer_complete", "indexer_id": indexer_id, "data": None})
+
+    with (
+        patch(
+            "app.api.streaming.ensure_jackett_auth_and_indexers",
+            new_callable=AsyncMock,
+            return_value=("cookie", {"idx1", "idx2"}),
+        ),
+        patch("app.api.streaming.stream_jackett_results_for_indexer", side_effect=capture_browse_stream),
+    ):
+        r_browse = client.get("/search?mode=browse", headers=AUTH_HEADERS)
+        r_cat = client.get("/search?categories=2000", headers=AUTH_HEADERS)
+        r_single = client.get("/search/idx1?mode=browse", headers=AUTH_HEADERS)
+        r_multi = client.post("/search/multiple?mode=browse", json={"indexer_ids": ["idx1"]}, headers=AUTH_HEADERS)
+
+    for resp in (r_browse, r_cat, r_single, r_multi):
+        assert resp.status_code == 200
+        assert "text/event-stream" in resp.headers.get("content-type", "")
+    assert received_queries and all(q == "" for q in received_queries)

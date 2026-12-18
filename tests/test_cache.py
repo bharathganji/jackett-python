@@ -13,7 +13,7 @@ from app.services.cache import DetailedIndexer
 
 
 def test_cache_key_detailed_is_versioned() -> None:
-    assert cache_module.CACHE_KEY_DETAILED == "configured_indexers_detailed_v5"
+    assert cache_module.CACHE_KEY_DETAILED == "configured_indexers_detailed_v6"
 
 
 def test_set_detailed_configured_indexers_validates_categories() -> None:
@@ -29,7 +29,7 @@ def test_set_detailed_configured_indexers_validates_categories() -> None:
     with patch.object(cache_module, "cache", mock_cache):
         assert cache_module.set_detailed_configured_indexers_in_cache(payload) is True
         mock_cache.set.assert_called_once_with(
-            "configured_indexers_detailed_v5",
+            "configured_indexers_detailed_v6",
             payload,
             expire=cache_module.CACHE_DURATION,
         )

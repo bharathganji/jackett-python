@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import time
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -32,6 +33,8 @@ from app.services.jackett_client import (
     reset_auth_failure_cooldown,
     stream_jackett_results_for_indexer,
 )
+from app.services.jackett_client import test_jackett_indexer as probe_jackett_indexer
+from app.services.resilience import get_indexer_semaphore, reset_indexer_semaphore
 
 
 def test_get_settings_is_cached_immutable_and_defaults_port_9889(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -304,6 +307,13 @@ async def test_get_detailed_configured_indexers_includes_categories() -> None:
             "last_error": "",
             "site_link": "https://1337x.to/",
             "categories": ["Movies", "TV"],
+            "subcategories": [
+                {"id": 2000, "name": "Movies", "group": "Movies"},
+                {"id": 5000, "name": "TV", "group": "TV"},
+            ],
+            "tags": [],
+            "language": None,
+            "description": None,
             "search_capabilities": {
                 "search": ["q"],
                 "movie_search": ["imdbid", "q", "tmdbid", "year"],
@@ -338,6 +348,10 @@ async def test_get_detailed_configured_indexers_sanitizes_site_link_and_preserve
             "last_error": "Connection timed out",
             "site_link": "",
             "categories": ["Movies"],
+            "subcategories": [{"id": 2040, "name": "Movies/HD", "group": "Movies"}],
+            "tags": [],
+            "language": None,
+            "description": None,
             "search_capabilities": {
                 "search": ["q"],
                 "movie_search": ["imdbid", "q", "tmdbid", "year"],
@@ -1120,3 +1134,221 @@ async def test_torznab_xml_process_pool_dispatches_large_payloads_and_preserves_
     finally:
         close_torznab_xml_pool()
         assert get_torznab_xml_pool() is None
+
+
+# ---------------------------------------------------------------------------
+# Wave 9: Post-acquire indexer timeout, subcategory/tag parsing & browse mode
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_queued_healthy_indexer_gets_full_retry_budget_after_slot_acquisition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MAX_CONCURRENT_INDEXERS", "1")
+    monkeypatch.setenv("INDEXER_TOTAL_TIMEOUT_SECONDS", "0.25")
+    monkeypatch.setenv("INDEXER_REQUEST_TIMEOUT_SECONDS", "0.20")
+    monkeypatch.setenv("SEARCH_DEADLINE_SECONDS", "3.0")
+    monkeypatch.setenv("RETRY_MAX_ATTEMPTS", "2")
+    monkeypatch.setenv("RETRY_BASE_DELAY_SECONDS", "0.02")
+    reset_settings_cache()
+    reset_indexer_semaphore()
+
+    slow_acquired = asyncio.Event()
+    healthy_attempts = 0
+    observed_timeouts: list[float] = []
+
+    async def fake_get(url: str, **kwargs: Any) -> httpx.Response:
+        nonlocal healthy_attempts
+        req = httpx.Request("GET", url)
+        if "/slow/" in url:
+            slow_acquired.set()
+            await asyncio.sleep(0.30)  # Longer than healthy's 0.25s active timeout!
+            return httpx.Response(200, json={"Results": [{"Title": "Slow Hit"}]}, request=req)
+        healthy_attempts += 1
+        observed_timeouts.append(float(kwargs["timeout"]))
+        if healthy_attempts == 1:
+            return httpx.Response(503, text="Service Unavailable", request=req)
+        return httpx.Response(200, json={"Results": [{"Title": "Healthy Retry Hit"}]}, request=req)
+
+    mock_client = MagicMock(spec=httpx.AsyncClient)
+    mock_client.get = AsyncMock(side_effect=fake_get)
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    search_deadline = time.monotonic() + 3.0
+
+    slow_task = asyncio.create_task(
+        stream_jackett_results_for_indexer(
+            "slow", "ubuntu", queue, "cookie", client=mock_client, search_deadline=search_deadline
+        )
+    )
+    await slow_acquired.wait()
+    healthy_task = asyncio.create_task(
+        stream_jackett_results_for_indexer(
+            "healthy", "ubuntu", queue, "cookie", client=mock_client, search_deadline=search_deadline
+        )
+    )
+    await asyncio.gather(slow_task, healthy_task)
+
+    assert healthy_attempts == 2
+    assert circuit_breaker.get_status("healthy")["consecutive_failures"] == 0
+    assert all(0.0 < t <= 0.20 for t in observed_timeouts)
+
+
+@pytest.mark.asyncio
+async def test_expired_queue_wait_makes_zero_http_calls_and_keeps_circuit_breaker_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MAX_CONCURRENT_INDEXERS", "1")
+    monkeypatch.setenv("INDEXER_TOTAL_TIMEOUT_SECONDS", "5.0")
+    monkeypatch.setenv("INDEXER_REQUEST_TIMEOUT_SECONDS", "5.0")
+    reset_settings_cache()
+    reset_indexer_semaphore()
+
+    sem = get_indexer_semaphore()
+    await sem.acquire()
+    mock_client = MagicMock(spec=httpx.AsyncClient)
+    mock_client.get = AsyncMock(side_effect=AssertionError("client.get must not be called on queue timeout"))
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+    try:
+        short_deadline = time.monotonic() + 0.05
+        await stream_jackett_results_for_indexer(
+            "queued_idx",
+            "ubuntu",
+            queue,
+            "cookie",
+            client=mock_client,
+            search_deadline=short_deadline,
+        )
+    finally:
+        sem.release()
+
+    mock_client.get.assert_not_awaited()
+    assert circuit_breaker.get_status("queued_idx")["consecutive_failures"] == 0
+    assert circuit_breaker.get_status("queued_idx")["circuit_state"] == "closed"
+    event = await queue.get()
+    assert event["type"] == "indexer_error"
+    assert "slot" in str(event["data"]["error"]).lower()
+
+
+@pytest.mark.asyncio
+async def test_torznab_clamps_timeout_post_acquire_to_remaining_search_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.jackett_client import _fetch_torznab_results_from_jackett
+    from app.services.torznab import StructuredSearchParams
+
+    monkeypatch.setenv("MAX_CONCURRENT_INDEXERS", "1")
+    monkeypatch.setenv("INDEXER_REQUEST_TIMEOUT_SECONDS", "30.0")
+    monkeypatch.setenv("INDEXER_TOTAL_TIMEOUT_SECONDS", "60.0")
+    reset_settings_cache()
+    reset_indexer_semaphore()
+
+    recorded_timeouts: list[float] = []
+    xml_body = b'<?xml version="1.0"?><rss version="2.0"><channel><item><title>Movie Hit</title></item></channel></rss>'
+
+    async def fake_get(url: str, **kwargs: Any) -> httpx.Response:
+        recorded_timeouts.append(float(kwargs["timeout"]))
+        return httpx.Response(
+            200, content=xml_body, headers={"content-type": "application/xml"}, request=httpx.Request("GET", url)
+        )
+
+    mock_client = MagicMock(spec=httpx.AsyncClient)
+    mock_client.get = AsyncMock(side_effect=fake_get)
+
+    sem = get_indexer_semaphore()
+    await sem.acquire()
+
+    async def release_soon() -> None:
+        await asyncio.sleep(0.08)
+        sem.release()
+
+    releaser = asyncio.create_task(release_soon())
+    try:
+        tight_deadline = time.monotonic() + 0.30
+        items = await _fetch_torznab_results_from_jackett(
+            "idx1",
+            "matrix",
+            "cookie",
+            StructuredSearchParams(search_type="movie", imdb_id="tt0133093"),
+            client=mock_client,
+            search_deadline=tight_deadline,
+        )
+    finally:
+        await releaser
+
+    assert len(items) == 1
+    assert len(recorded_timeouts) == 1
+    # Timeout was recomputed AFTER the 0.08s semaphore wait, so it must be well below 0.25s (not 30.0s)
+    assert 0.0 < recorded_timeouts[0] < 0.25
+
+
+def test_parse_subcategories_and_tags_and_queryless_browse_fallback() -> None:
+    from app.services.jackett_client import _parse_indexer_subcategories, _parse_indexer_tags
+
+    subs = _parse_indexer_subcategories(
+        [
+            {"ID": "100042", "Name": "Custom 4K Remux"},
+            {"ID": "2045", "Name": "Movies/UHD"},
+            {"ID": "2045", "Name": "Duplicate Ignored"},
+            {"ID": "bad", "Name": "Invalid ID"},
+        ]
+    )
+    assert subs == [
+        {"id": 2045, "name": "Movies/UHD", "group": "Movies"},
+        {"id": 100042, "name": "Custom 4K Remux", "group": "Other"},
+    ]
+    assert _parse_indexer_tags(["private", "4k", "private", "  "]) == ["4k", "private"]
+    assert _parse_indexer_tags("anime, 4K, anime") == ["4K", "anime"]
+
+
+@pytest.mark.asyncio
+async def test_queryless_fetch_omits_query_param_and_falls_back_to_torznab_on_400() -> None:
+    captured_params: list[dict[str, Any]] = []
+    xml_body = (
+        b'<?xml version="1.0"?><rss version="2.0"><channel><item><title>Latest Release</title></item></channel></rss>'
+    )
+
+    async def fake_get(url: str, **kwargs: Any) -> httpx.Response:
+        params = dict(kwargs.get("params") or {})
+        captured_params.append(params)
+        req = httpx.Request("GET", url)
+        if "/torznab/api" in url:
+            return httpx.Response(200, content=xml_body, headers={"content-type": "application/xml"}, request=req)
+        return httpx.Response(400, text="Query required", request=req)
+
+    mock_client = MagicMock(spec=httpx.AsyncClient)
+    mock_client.get = AsyncMock(side_effect=fake_get)
+
+    results = await _fetch_results_from_jackett("idx1", "", "cookie", client=mock_client, categories=["2000"])
+    assert len(results) == 1
+    assert results[0]["Title"] == "Latest Release"
+    assert "Query" not in captured_params[0]
+    assert captured_params[0]["Category[]"] == ["2000"]
+    assert captured_params[1]["t"] == "search"
+    assert "q" not in captured_params[1]
+    assert captured_params[1]["cat"] == "2000"
+
+
+@pytest.mark.asyncio
+async def test_test_jackett_indexer_handles_ok_http_error_and_timeout() -> None:
+    req = httpx.Request("POST", "https://jackett.test/api/v2.0/indexers/idx1/test")
+    mock_client = MagicMock(spec=httpx.AsyncClient)
+    mock_client.post = AsyncMock(return_value=httpx.Response(200, json={"result": "ok"}, request=req))
+
+    ok, latency_ms, err = await probe_jackett_indexer("idx1", "cookie", client=mock_client)
+    assert ok is True
+    assert latency_ms >= 0.0
+    assert err is None
+
+    mock_client.post = AsyncMock(
+        return_value=httpx.Response(500, json={"error": "Failed at https://jackett.test?apikey=secret"}, request=req)
+    )
+    ok_fail, _, err_fail = await probe_jackett_indexer("idx1", "cookie", client=mock_client)
+    assert ok_fail is False
+    assert err_fail is not None
+
+    mock_client.post = AsyncMock(side_effect=httpx.ReadTimeout("timed out"))
+    ok_timeout, _, err_timeout = await probe_jackett_indexer("idx1", "cookie", client=mock_client)
+    assert ok_timeout is False
+    assert err_timeout == "Timeout testing upstream indexer"

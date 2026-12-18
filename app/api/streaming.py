@@ -1,10 +1,13 @@
 import asyncio
+import inspect
 import json
 import logging
-from collections.abc import AsyncGenerator, AsyncIterator, Iterable
+import time
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from typing import Any
 
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from app.api.indexers import AuthError, _format_single_line_text, ensure_jackett_auth_and_indexers
@@ -19,9 +22,24 @@ logger = logging.getLogger(__name__)
 SEARCH_ERROR = "Unexpected error occurred during search"
 CRITICAL_ERROR = "Critical error occurred"
 STREAM_MEDIA_TYPE = "text/event-stream"
+SSE_KEEPALIVE_FRAME = ": keepalive\n\n"
+SSE_RESPONSE_HEADERS: dict[str, str] = {
+    "X-Accel-Buffering": "no",
+    "Cache-Control": "no-cache, no-store, no-transform",
+}
 DEFAULT_QUEUE_MAXSIZE = 1000
 DEFAULT_SSE_BATCH_MAX_FRAMES = 50
 DEFAULT_SSE_BATCH_MAX_BYTES = 65536
+_KEEPALIVE_SENTINEL: Any = object()
+
+
+def create_sse_response(content: AsyncIterable[str | bytes]) -> StreamingResponse:
+    """Create a StreamingResponse configured with SSE media type and anti-buffering headers."""
+    return StreamingResponse(
+        content,
+        media_type=STREAM_MEDIA_TYPE,
+        headers=dict(SSE_RESPONSE_HEADERS),
+    )
 
 
 class SearchCompletePayload(BaseModel):
@@ -62,6 +80,19 @@ def _format_search_complete(payload: SearchCompletePayload) -> str:
     return format_sse_event(encoded, event="search_complete")
 
 
+def _accepts_search_deadline(target: Any) -> bool:
+    """Return True if target (or a mock's callable side_effect) accepts search_deadline."""
+    func = getattr(target, "side_effect", None)
+    check_target = func if callable(func) else target
+    try:
+        sig = inspect.signature(check_target)
+    except (TypeError, ValueError):
+        return True
+    if "search_deadline" in sig.parameters:
+        return True
+    return any(param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())
+
+
 @asynccontextmanager
 async def managed_indexer_tasks(
     indexer_ids: Iterable[str],
@@ -71,6 +102,7 @@ async def managed_indexer_tasks(
     categories: list[str] | None = None,
     force: bool = False,
     structured: StructuredSearchParams | None = None,
+    search_deadline: float | None = None,
 ) -> AsyncIterator[asyncio.Queue[dict[str, Any]]]:
     """
     Shared async context manager owning indexer search tasks.
@@ -86,6 +118,8 @@ async def managed_indexer_tasks(
     if structured is not None and structured.is_structured:
         extra_kwargs["structured"] = structured
         extra_kwargs["capabilities_snapshot"] = await asyncio.to_thread(get_all_indexer_search_capabilities_from_cache)
+    if search_deadline is not None and _accepts_search_deadline(stream_jackett_results_for_indexer):
+        extra_kwargs["search_deadline"] = search_deadline
     tasks: list[asyncio.Task[None]] = [
         asyncio.create_task(
             stream_jackett_results_for_indexer(indexer_id, query, result_queue, jackett_cookie, **extra_kwargs)
@@ -108,11 +142,13 @@ async def _dequeue_next_item(
     loop: asyncio.AbstractEventLoop,
     *,
     has_buffered: bool = False,
-) -> dict[str, Any] | None:
+    keepalive_interval: float = 0.0,
+) -> Any:
     """
     Check deadline and drain buffered items via get_nowait().
     When has_buffered is True and the queue is empty, return None so the caller flushes immediately.
-    Otherwise await the next item up to the remaining deadline.
+    Otherwise await the next item up to min(remaining, keepalive_interval), returning
+    _KEEPALIVE_SENTINEL on idle keepalive wake without extending the total deadline.
     """
     remaining = deadline - loop.time()
     if remaining <= 0:
@@ -123,6 +159,11 @@ async def _dequeue_next_item(
     except asyncio.QueueEmpty:
         if has_buffered:
             return None
+        if keepalive_interval > 0.0 and keepalive_interval < remaining:
+            try:
+                return await asyncio.wait_for(result_queue.get(), timeout=keepalive_interval)
+            except TimeoutError:
+                return _KEEPALIVE_SENTINEL
         return await asyncio.wait_for(result_queue.get(), timeout=remaining)
 
 
@@ -275,11 +316,13 @@ async def process_results_queue(
     *,
     max_batch_frames: int = DEFAULT_SSE_BATCH_MAX_FRAMES,
     max_batch_bytes: int = DEFAULT_SSE_BATCH_MAX_BYTES,
+    keepalive_interval_seconds: float | None = None,
     settings: Settings | None = None,
 ) -> AsyncIterator[str | bytes | dict[str, Any]]:
     """
     Common queue polling loop for SSE generators with bounded total search deadline,
-    get_nowait() fast path, bounded SSE frame coalescing, and per-item error isolation.
+    periodic SSE comment keepalives, get_nowait() fast path, bounded SSE frame coalescing,
+    and per-item error isolation.
     """
     completed_indexers: set[str] = set()
     failed_indexers: set[str] = set()
@@ -288,13 +331,27 @@ async def process_results_queue(
 
     current_settings = settings or get_settings()
     total_timeout = deadline_seconds if deadline_seconds is not None else current_settings.SEARCH_DEADLINE_SECONDS
+    keepalive_interval = (
+        keepalive_interval_seconds
+        if keepalive_interval_seconds is not None
+        else current_settings.SSE_KEEPALIVE_INTERVAL_SECONDS
+    )
     loop = asyncio.get_running_loop()
     deadline = loop.time() + max(0.0, total_timeout)
     buffer = _FrameBuffer(max_batch_frames, max_batch_bytes)
 
     while len(completed_indexers) + len(failed_indexers) < total_indexers:
         try:
-            item = await _dequeue_next_item(result_queue, deadline, loop, has_buffered=bool(buffer))
+            item = await _dequeue_next_item(
+                result_queue,
+                deadline,
+                loop,
+                has_buffered=bool(buffer),
+                keepalive_interval=max(0.0, keepalive_interval),
+            )
+            if item is _KEEPALIVE_SENTINEL:
+                yield SSE_KEEPALIVE_FRAME
+                continue
             events, delta = _handle_queue_item(
                 item, buffer, deduplicator, completed_indexers, failed_indexers, settings
             )
@@ -344,6 +401,8 @@ async def event_generator(
             yield format_sse_event(_format_single_line_text(str(e), settings=settings), event="error")
             return
 
+        current_settings = settings or get_settings()
+        search_deadline = time.monotonic() + max(0.0, current_settings.SEARCH_DEADLINE_SECONDS)
         deduplicator = None if include_mirrors else ResultDeduplicator()
         stats: dict[str, Any] = {}
 
@@ -354,6 +413,7 @@ async def event_generator(
             categories=categories,
             force=force,
             structured=structured,
+            search_deadline=search_deadline,
         ) as result_queue:
             async for event in process_results_queue(
                 result_queue, configured_indexers, deduplicator, settings=settings
@@ -417,6 +477,8 @@ async def multiple_indexers_event_generator(
             yield _format_search_complete(payload)
             return
 
+        current_settings = settings or get_settings()
+        search_deadline = time.monotonic() + max(0.0, current_settings.SEARCH_DEADLINE_SECONDS)
         deduplicator = None if include_mirrors else ResultDeduplicator()
         stats: dict[str, Any] = {}
 
@@ -427,6 +489,7 @@ async def multiple_indexers_event_generator(
             categories=categories,
             force=force,
             structured=structured,
+            search_deadline=search_deadline,
         ) as result_queue:
             async for event in process_results_queue(
                 result_queue, set(valid_indexers), deduplicator, settings=settings
@@ -475,6 +538,8 @@ async def single_indexer_event_generator(
             )
             return
 
+        current_settings = settings or get_settings()
+        search_deadline = time.monotonic() + max(0.0, current_settings.SEARCH_DEADLINE_SECONDS)
         stats: dict[str, Any] = {}
 
         async with managed_indexer_tasks(
@@ -484,6 +549,7 @@ async def single_indexer_event_generator(
             categories=categories,
             force=force,
             structured=structured,
+            search_deadline=search_deadline,
         ) as result_queue:
             async for event in process_results_queue(result_queue, {indexer_id}, is_single=True, settings=settings):
                 if isinstance(event, dict):

@@ -1,9 +1,11 @@
 import inspect
 import json
 from collections.abc import AsyncIterator
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
 from app.api.security import get_request_settings, require_api_auth
@@ -15,6 +17,8 @@ from app.services.download_clients import (
     DownloadItemValidationError,
     DownloadSendRequest,
     DownloadSendResponse,
+    DownloadSpeedLimitRequest,
+    DownloadSpeedLimitResponse,
     DownloadTorrentActionRequest,
     DownloadTorrentActionResponse,
     DownloadTorrentsResponse,
@@ -22,6 +26,7 @@ from app.services.download_clients import (
     list_download_torrents,
     perform_download_torrent_action,
     send_to_download_client,
+    set_download_speed_limit,
 )
 from app.services.torrent_proxy import (
     TorrentFetchError,
@@ -29,9 +34,39 @@ from app.services.torrent_proxy import (
     TorrentTimeoutError,
     TorrentTooLargeError,
     TorrentUrlValidationError,
+    inspect_jackett_torrent,
     open_jackett_torrent_stream,
     sanitize_torrent_filename,
 )
+
+
+class TorrentInspectFileItem(BaseModel):
+    path: str
+    size: int
+
+
+class TorrentInspectExtensionItem(BaseModel):
+    extension: str
+    count: int
+    size: int
+
+
+class TorrentInspectResponse(BaseModel):
+    source: Literal["torrent", "magnet"]
+    name: str | None = None
+    total_size: int = 0
+    total_files: int = 0
+    truncated: bool = False
+    files: list[TorrentInspectFileItem] = Field(default_factory=list)
+    extensions: list[TorrentInspectExtensionItem] = Field(default_factory=list)
+    suspicious_files: list[str] = Field(default_factory=list)
+    is_private: bool = False
+    comment: str | None = None
+    creation_date: int | None = None
+    piece_length: int | None = None
+    piece_count: int | None = None
+    trackers: list[str] = Field(default_factory=list)
+    info_hash: str | None = None
 
 
 async def _close_stream_if_possible(stream: AsyncIterator[bytes] | None) -> None:
@@ -127,6 +162,35 @@ async def _torrent_action_handler(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+async def _inspect_torrent_handler(
+    url: str,
+    settings: Settings = Depends(get_request_settings),
+) -> TorrentInspectResponse:
+    """Fetch a validated Jackett .torrent (or magnet redirect) and return parsed file tree and metadata."""
+    try:
+        payload = await inspect_jackett_torrent(url, settings=settings)
+        return TorrentInspectResponse.model_validate(payload)
+    except TorrentUrlValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except TorrentTooLargeError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
+    except TorrentTimeoutError as exc:
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
+    except TorrentFetchError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+async def _speed_limit_handler(
+    request: DownloadSpeedLimitRequest,
+    settings: Settings = Depends(get_request_settings),
+) -> DownloadSpeedLimitResponse:
+    """Toggle or set alternate speed limits on a configured download client."""
+    try:
+        return await set_download_speed_limit(request, settings=settings)
+    except (DownloadClientConfigError, DownloadClientUpstreamError) as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
 async def _send_downloads_handler(
     request: DownloadSendRequest,
     settings: Settings = Depends(get_request_settings),
@@ -148,6 +212,12 @@ def build_downloads_router() -> APIRouter:
     )
     router.add_api_route("/torrent", _proxy_torrent_handler, methods=["GET"])
     router.add_api_route(
+        "/torrent/inspect",
+        _inspect_torrent_handler,
+        methods=["GET"],
+        response_model=TorrentInspectResponse,
+    )
+    router.add_api_route(
         "/torrents", _get_download_torrents_handler, methods=["GET"], response_model=DownloadTorrentsResponse
     )
     router.add_api_route(
@@ -155,6 +225,12 @@ def build_downloads_router() -> APIRouter:
         _torrent_action_handler,
         methods=["POST"],
         response_model=DownloadTorrentActionResponse,
+    )
+    router.add_api_route(
+        "/speed-limit",
+        _speed_limit_handler,
+        methods=["POST"],
+        response_model=DownloadSpeedLimitResponse,
     )
     router.add_api_route("/send", _send_downloads_handler, methods=["POST"], response_model=DownloadSendResponse)
     return router

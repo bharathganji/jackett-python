@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     MAX_INDEXER_IDS: int = 100
     MAX_QUERY_LENGTH: int = 500
     SEARCH_DEADLINE_SECONDS: float = 120.0
+    SSE_KEEPALIVE_INTERVAL_SECONDS: float = Field(default=15.0, ge=0.0)
     INDEXER_REQUEST_TIMEOUT_SECONDS: float = 30.0
     INDEXER_TOTAL_TIMEOUT_SECONDS: float = 60.0
     REFRESH_COOLDOWN_SECONDS: float = 5.0

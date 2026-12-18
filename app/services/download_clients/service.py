@@ -11,9 +11,10 @@ from app.services.download_clients.config import (
     resolve_default_client_id,
 )
 from app.services.download_clients.qbittorrent import (
-    _list_qb_torrents,
+    _list_qb_torrents_with_telemetry,
     _probe_qbittorrent,
     _qb_perform_action,
+    _qb_set_speed_limit,
     _send_batch_qbittorrent,
 )
 from app.services.download_clients.schemas import (
@@ -24,15 +25,18 @@ from app.services.download_clients.schemas import (
     DownloadItemValidationError,
     DownloadSendRequest,
     DownloadSendResponse,
+    DownloadSpeedLimitRequest,
+    DownloadSpeedLimitResponse,
     DownloadTorrentActionRequest,
     DownloadTorrentActionResponse,
     _ValidatedItem,
 )
 from app.services.download_clients.transmission import (
-    _list_transmission_torrents,
+    _list_transmission_torrents_with_telemetry,
     _probe_transmission,
     _send_batch_transmission,
     _transmission_perform_action,
+    _transmission_set_speed_limit,
 )
 from app.services.download_helpers import extract_magnet_infohash, validate_save_path
 from app.services.torrent_proxy import TorrentUrlValidationError, validate_jackett_torrent_url
@@ -154,23 +158,48 @@ async def list_download_torrents(
     *,
     settings: Settings | None = None,
 ) -> dict[str, Any]:
-    """List normalized active torrents from the selected configured download client."""
+    """List normalized active torrents and best-effort transfer telemetry from the selected download client."""
     current = settings or get_settings()
     target = _resolve_target_client(client_id, current)
     timeout = current.DOWNLOAD_CLIENT_TIMEOUT_SECONDS
 
     try:
         if target.type == "qbittorrent":
-            torrents = await _list_qb_torrents(target, timeout)
+            torrents, telemetry = await _list_qb_torrents_with_telemetry(target, timeout)
         else:
-            torrents = await _list_transmission_torrents(target, timeout)
-        return {"client_id": target.id, "torrents": torrents}
+            torrents, telemetry = await _list_transmission_torrents_with_telemetry(target, timeout)
+        return {"client_id": target.id, "torrents": torrents, **telemetry}
     except (DownloadClientConfigError, DownloadClientUpstreamError):
         raise
     except httpx.TimeoutException as exc:
         raise DownloadClientUpstreamError(f"Timeout connecting to {target.name}", status_code=504) from exc
     except Exception as exc:  # noqa: BLE001
         logger.warning("Failed to list torrents from %s (%s)", target.name, type(exc).__name__)
+        raise DownloadClientUpstreamError(f"Failed to connect to {target.name}", status_code=502) from exc
+
+
+async def set_download_speed_limit(
+    request: DownloadSpeedLimitRequest,
+    *,
+    settings: Settings | None = None,
+) -> DownloadSpeedLimitResponse:
+    """Toggle or explicitly set alternate speed limits on the selected download client."""
+    current = settings or get_settings()
+    target = _resolve_target_client(request.client_id, current)
+    timeout = current.DOWNLOAD_CLIENT_TIMEOUT_SECONDS
+
+    try:
+        if target.type == "qbittorrent":
+            enabled = await _qb_set_speed_limit(target, request.alt_speed_enabled, timeout)
+        else:
+            enabled = await _transmission_set_speed_limit(target, request.alt_speed_enabled, timeout)
+        return DownloadSpeedLimitResponse(client_id=target.id, alt_speed_enabled=enabled)
+    except (DownloadClientConfigError, DownloadClientUpstreamError):
+        raise
+    except httpx.TimeoutException as exc:
+        raise DownloadClientUpstreamError(f"Timeout connecting to {target.name}", status_code=504) from exc
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to update speed limit on %s (%s)", target.name, type(exc).__name__)
         raise DownloadClientUpstreamError(f"Failed to connect to {target.name}", status_code=502) from exc
 
 

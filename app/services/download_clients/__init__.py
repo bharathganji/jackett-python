@@ -28,6 +28,7 @@ from app.services.download_clients.http import (
 from app.services.download_clients.qbittorrent import (
     _extract_qb_category_save_paths,
     _list_qb_torrents,
+    _list_qb_torrents_with_telemetry,
     _parse_qb_add_response,
     _prepare_qb_payload,
     _probe_qbittorrent,
@@ -41,6 +42,7 @@ from app.services.download_clients.qbittorrent import (
     _qb_post_add,
     _qb_post_authed,
     _qb_reauthenticate,
+    _qb_set_speed_limit,
     _send_batch_qbittorrent,
 )
 from app.services.download_clients.schemas import (
@@ -54,6 +56,8 @@ from app.services.download_clients.schemas import (
     DownloadItemValidationError,
     DownloadSendRequest,
     DownloadSendResponse,
+    DownloadSpeedLimitRequest,
+    DownloadSpeedLimitResponse,
     DownloadTorrentActionRequest,
     DownloadTorrentActionResponse,
     DownloadTorrentItem,
@@ -73,9 +77,11 @@ from app.services.download_clients.service import (
     list_download_torrents,
     perform_download_torrent_action,
     send_to_download_client,
+    set_download_speed_limit,
 )
 from app.services.download_clients.transmission import (
     _list_transmission_torrents,
+    _list_transmission_torrents_with_telemetry,
     _parse_transmission_add_response,
     _prepare_transmission_arguments,
     _probe_transmission,
@@ -86,6 +92,7 @@ from app.services.download_clients.transmission import (
     _transmission_post,
     _transmission_rpc_call,
     _transmission_rpc_call_shared,
+    _transmission_set_speed_limit,
     _transmission_submit_item,
     _transmission_supports_labels,
 )
@@ -104,6 +111,8 @@ __all__ = [
     "DownloadItemValidationError",
     "DownloadSendRequest",
     "DownloadSendResponse",
+    "DownloadSpeedLimitRequest",
+    "DownloadSpeedLimitResponse",
     "DownloadTorrentActionRequest",
     "DownloadTorrentActionResponse",
     "DownloadTorrentItem",
@@ -126,7 +135,9 @@ __all__ = [
     "_get_qb_session_state",
     "_get_transmission_session_state",
     "_list_qb_torrents",
+    "_list_qb_torrents_with_telemetry",
     "_list_transmission_torrents",
+    "_list_transmission_torrents_with_telemetry",
     "_parse_qb_add_response",
     "_parse_tags",
     "_parse_transmission_add_response",
@@ -145,6 +156,7 @@ __all__ = [
     "_qb_post_authed",
     "_qb_reauthenticate",
     "_qb_sessions",
+    "_qb_set_speed_limit",
     "_remaining_budget",
     "_resolve_target_client",
     "_resolve_transmission_rpc_url",
@@ -158,6 +170,7 @@ __all__ = [
     "_transmission_rpc_call",
     "_transmission_rpc_call_shared",
     "_transmission_sessions",
+    "_transmission_set_speed_limit",
     "_transmission_submit_item",
     "_transmission_supports_labels",
     "_validate_action_hashes",
@@ -172,4 +185,5 @@ __all__ = [
     "reset_download_client_state",
     "resolve_default_client_id",
     "send_to_download_client",
+    "set_download_speed_limit",
 ]

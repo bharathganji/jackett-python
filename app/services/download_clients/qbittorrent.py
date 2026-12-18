@@ -548,12 +548,106 @@ async def _send_batch_qbittorrent(
         return [_failed_item(item, "Failed to connect to qBittorrent") for item in items]
 
 
-async def _list_qb_torrents(cfg: _ConfiguredClient, timeout: float) -> list[dict[str, Any]]:
+def _safe_non_negative_metric(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed >= 0 else None
+
+
+async def _qb_fetch_transfer_info_best_effort(
+    client: httpx.AsyncClient,
+    cfg: _ConfiguredClient,
+    state: _QbSessionState,
+    timeout: float,
+) -> tuple[int | None, int | None]:
+    try:
+        response = await _qb_get_authed(client, cfg, state, "/api/v2/transfer/info", timeout)
+        if response.status_code != 200:
+            return None, None
+        payload = json.loads(response.content)
+        if not isinstance(payload, dict):
+            return None, None
+        return (
+            _safe_non_negative_metric(payload.get("dl_info_speed")),
+            _safe_non_negative_metric(payload.get("up_info_speed")),
+        )
+    except Exception:  # noqa: BLE001
+        return None, None
+
+
+async def _qb_fetch_speed_limit_mode_best_effort(
+    client: httpx.AsyncClient,
+    cfg: _ConfiguredClient,
+    state: _QbSessionState,
+    timeout: float,
+) -> bool | None:
+    try:
+        response = await _qb_get_authed(client, cfg, state, "/api/v2/transfer/speedLimitsMode", timeout)
+        if response.status_code != 200:
+            return None
+        text = response.text.strip()
+        if text == "1":
+            return True
+        if text == "0":
+            return False
+        return None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+async def _qb_fetch_free_space_best_effort(
+    client: httpx.AsyncClient,
+    cfg: _ConfiguredClient,
+    state: _QbSessionState,
+    timeout: float,
+) -> int | None:
+    try:
+        response = await _qb_get_authed(client, cfg, state, "/api/v2/sync/maindata", timeout, params={"rid": "0"})
+        if response.status_code != 200:
+            return None
+        payload = json.loads(response.content)
+        server_state = payload.get("server_state") if isinstance(payload, dict) else None
+        if not isinstance(server_state, dict):
+            return None
+        return _safe_non_negative_metric(server_state.get("free_space_on_disk"))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _build_qb_telemetry(
+    free_space_bytes: int | None,
+    dl_speed: int | None,
+    up_speed: int | None,
+    alt_speed_enabled: bool | None,
+) -> dict[str, Any]:
+    candidates: dict[str, Any] = {
+        "free_space_bytes": free_space_bytes,
+        "download_speed": dl_speed,
+        "upload_speed": up_speed,
+        "alt_speed_enabled": alt_speed_enabled,
+    }
+    return {key: val for key, val in candidates.items() if val is not None}
+
+
+async def _list_qb_torrents_with_telemetry(
+    cfg: _ConfiguredClient,
+    timeout: float,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     async with _acquire_download_http_client(timeout, client_type="qbittorrent") as client:
         state = _get_qb_session_state(cfg, client)
         if not await _qb_ensure_authenticated(client, cfg, state, timeout):
             raise DownloadClientUpstreamError("Failed to authenticate with qBittorrent", status_code=502)
-        response = await _qb_get_authed(client, cfg, state, "/api/v2/torrents/info", timeout)
+
+        response, transfer_speeds, alt_speed_enabled, free_space_bytes = await asyncio.gather(
+            _qb_get_authed(client, cfg, state, "/api/v2/torrents/info", timeout),
+            _qb_fetch_transfer_info_best_effort(client, cfg, state, timeout),
+            _qb_fetch_speed_limit_mode_best_effort(client, cfg, state, timeout),
+            _qb_fetch_free_space_best_effort(client, cfg, state, timeout),
+        )
         if response.status_code != 200:
             raise DownloadClientUpstreamError(
                 f"qBittorrent returned HTTP {response.status_code} while listing torrents",
@@ -573,7 +667,48 @@ async def _list_qb_torrents(cfg: _ConfiguredClient, timeout: float) -> list[dict
                 normalized = normalize_qb_torrent(entry)
                 if normalized is not None:
                     torrents.append(normalized)
-        return torrents
+
+        dl_speed, up_speed = transfer_speeds
+        telemetry = _build_qb_telemetry(free_space_bytes, dl_speed, up_speed, alt_speed_enabled)
+        return torrents, telemetry
+
+
+async def _list_qb_torrents(cfg: _ConfiguredClient, timeout: float) -> list[dict[str, Any]]:
+    torrents, _ = await _list_qb_torrents_with_telemetry(cfg, timeout)
+    return torrents
+
+
+async def _qb_set_speed_limit(
+    cfg: _ConfiguredClient,
+    alt_speed_enabled: bool | None,
+    timeout: float,
+) -> bool:
+    async with _acquire_download_http_client(timeout, client_type="qbittorrent") as client:
+        state = _get_qb_session_state(cfg, client)
+        if not await _qb_ensure_authenticated(client, cfg, state, timeout):
+            raise DownloadClientUpstreamError("Failed to authenticate with qBittorrent", status_code=502)
+
+        mode_resp = await _qb_get_authed(client, cfg, state, "/api/v2/transfer/speedLimitsMode", timeout)
+        if mode_resp.status_code != 200 or mode_resp.text.strip() not in ("0", "1"):
+            raise DownloadClientUpstreamError("Failed to query qBittorrent speed limit mode", status_code=502)
+        current_enabled = mode_resp.text.strip() == "1"
+
+        target_enabled = (not current_enabled) if alt_speed_enabled is None else alt_speed_enabled
+        if target_enabled != current_enabled:
+            toggle_resp = await _qb_post_authed(
+                client,
+                cfg,
+                state,
+                "/api/v2/transfer/toggleSpeedLimitsMode",
+                {},
+                timeout,
+            )
+            if toggle_resp.status_code != 200:
+                raise DownloadClientUpstreamError(
+                    f"qBittorrent rejected speed-limit toggle (HTTP {toggle_resp.status_code})",
+                    status_code=502,
+                )
+        return target_enabled
 
 
 async def _qb_perform_action(
@@ -606,6 +741,10 @@ async def _qb_perform_action(
                 response = await _qb_post_authed(
                     client, cfg, state, "/api/v2/torrents/stop", {"hashes": hashes_param}, timeout
                 )
+        elif action == "recheck":
+            response = await _qb_post_authed(
+                client, cfg, state, "/api/v2/torrents/recheck", {"hashes": hashes_param}, timeout
+            )
         else:
             response = await _qb_post_authed(
                 client, cfg, state, "/api/v2/torrents/resume", {"hashes": hashes_param}, timeout

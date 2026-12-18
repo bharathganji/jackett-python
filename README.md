@@ -52,6 +52,7 @@ Optional tuning environment variables (with defaults):
 | `MAX_INDEXER_IDS` | `100` | Maximum indexer IDs accepted by `POST /search/multiple` |
 | `MAX_QUERY_LENGTH` | `500` | Maximum allowed length of the `query` parameter |
 | `SEARCH_DEADLINE_SECONDS` | `120.0` | Total wall-clock deadline for a streaming search request |
+| `SSE_KEEPALIVE_INTERVAL_SECONDS` | `15.0` | Interval in seconds between `: keepalive` SSE comment frames during idle waits (`0.0` disables keepalives) |
 | `INDEXER_REQUEST_TIMEOUT_SECONDS` | `30.0` | Per-attempt HTTP timeout for an individual indexer search |
 | `INDEXER_TOTAL_TIMEOUT_SECONDS` | `60.0` | Total monotonic timeout budget per indexer across retries |
 | `REFRESH_COOLDOWN_SECONDS` | `5.0` | Minimum interval between explicit `GET /indexers?refresh=true` upstream refreshes |

@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import time
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -21,6 +22,32 @@ _last_auth_failure_time: float | None = None
 
 class JackettAuthError(Exception):
     """Raised when Jackett authentication or cookie refresh fails."""
+
+
+class IndexerQueueTimeoutError(TimeoutError):
+    """Raised when waiting for an indexer concurrency slot exceeds the remaining deadline."""
+
+
+@dataclass
+class IndexerExecutionBudget:
+    """Tracks monotonic search deadline and active execution deadline started on first semaphore admission."""
+
+    total_timeout: float
+    search_deadline: float
+    active_deadline: float | None = None
+
+    def mark_admitted(self, now: float) -> None:
+        if self.active_deadline is None:
+            self.active_deadline = now + self.total_timeout
+
+    def remaining_budget(self, now: float) -> float:
+        remaining = self.search_deadline - now
+        if self.active_deadline is not None:
+            remaining = min(remaining, self.active_deadline - now)
+        return remaining
+
+    def compute_request_timeout(self, request_timeout: float, now: float) -> float:
+        return min(request_timeout, self.remaining_budget(now))
 
 
 def reset_auth_failure_cooldown() -> None:
@@ -56,6 +83,76 @@ def _is_auth_failure_response(response: httpx.Response) -> bool:
     return 200 <= response.status_code < 300 and "text/html" in content_type.lower()
 
 
+def _resolve_post_acquire_timeout(budget: IndexerExecutionBudget | None, timeout: float) -> float:
+    if budget is None:
+        return timeout
+    now = time.monotonic()
+    budget.mark_admitted(now)
+    effective_timeout = budget.compute_request_timeout(timeout, now)
+    if effective_timeout <= 0.0:
+        raise IndexerQueueTimeoutError("Timed out waiting for available indexer concurrency slot")
+    return effective_timeout
+
+
+async def _dispatch_http_request(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    params: dict[str, Any],
+    headers: dict[str, str],
+    timeout: float,
+) -> httpx.Response:
+    if method == "POST":
+        return await client.post(url, params=params, headers=headers, timeout=timeout)
+    return await client.get(url, params=params, headers=headers, timeout=timeout)
+
+
+async def _acquire_semaphore_with_budget(
+    semaphore: asyncio.Semaphore,
+    budget: IndexerExecutionBudget | None,
+) -> None:
+    if budget is None:
+        await semaphore.acquire()
+        return
+    wait_timeout = budget.remaining_budget(time.monotonic())
+    if wait_timeout <= 0.0:
+        raise IndexerQueueTimeoutError("Timed out waiting for available indexer concurrency slot")
+    try:
+        await asyncio.wait_for(semaphore.acquire(), timeout=wait_timeout)
+    except TimeoutError as exc:
+        raise IndexerQueueTimeoutError("Timed out waiting for available indexer concurrency slot") from exc
+
+
+async def _send_request(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    params: dict[str, Any],
+    headers: dict[str, str],
+    timeout: float,
+    semaphore: asyncio.Semaphore | None = None,
+    budget: IndexerExecutionBudget | None = None,
+) -> httpx.Response:
+    """
+    Execute a single HTTP request, acquiring the optional concurrency semaphore only during the HTTP call.
+    When `budget` is provided, bounds semaphore acquisition with asyncio.wait_for, starts the active
+    per-indexer deadline upon first slot admission, and recomputes the HTTP timeout post-acquire.
+    """
+    if semaphore is None:
+        effective_timeout = _resolve_post_acquire_timeout(budget, timeout)
+        return await _dispatch_http_request(client, method, url, params, headers, effective_timeout)
+
+    acquired = False
+    try:
+        await _acquire_semaphore_with_budget(semaphore, budget)
+        acquired = True
+        effective_timeout = _resolve_post_acquire_timeout(budget, timeout)
+        return await _dispatch_http_request(client, method, url, params, headers, effective_timeout)
+    finally:
+        if acquired:
+            semaphore.release()
+
+
 async def _send_get(
     client: httpx.AsyncClient,
     url: str,
@@ -63,29 +160,47 @@ async def _send_get(
     headers: dict[str, str],
     timeout: float,
     semaphore: asyncio.Semaphore | None = None,
+    budget: IndexerExecutionBudget | None = None,
 ) -> httpx.Response:
     """Execute a single GET request, acquiring the optional concurrency semaphore only during the HTTP call."""
-    if semaphore is not None:
-        async with semaphore:
-            return await client.get(url, params=params, headers=headers, timeout=timeout)
-    return await client.get(url, params=params, headers=headers, timeout=timeout)
+    return await _send_request(
+        client,
+        "GET",
+        url,
+        params,
+        headers,
+        timeout,
+        semaphore=semaphore,
+        budget=budget,
+    )
 
 
-async def _get_with_auth_retry(
+async def _request_with_auth_retry(
     client: httpx.AsyncClient,
+    method: str,
     url: str,
     params: dict[str, Any],
     headers: dict[str, str],
     current_cookie: str,
     timeout: float,
     semaphore: asyncio.Semaphore | None = None,
+    budget: IndexerExecutionBudget | None = None,
 ) -> httpx.Response:
     """
-    Perform an authenticated GET request with coalesced single-retry cookie refresh on auth failure.
+    Perform an authenticated HTTP request with coalesced single-retry cookie refresh on auth failure.
     Releases any semaphore before awaiting cookie refresh / _cookie_lock, and re-acquires it only for the retry.
     Raises JackettAuthError if re-authentication fails or auth still fails after retry.
     """
-    response = await _send_get(client, url, params, headers, timeout, semaphore=semaphore)
+    response = await _send_request(
+        client,
+        method,
+        url,
+        params,
+        headers,
+        timeout,
+        semaphore=semaphore,
+        budget=budget,
+    )
 
     if _is_auth_failure_response(response):
         logger.warning(
@@ -98,13 +213,70 @@ async def _get_with_auth_retry(
 
         retry_headers = dict(headers)
         retry_headers["Cookie"] = f"Jackett={new_cookie.strip()}"
-        response = await _send_get(client, url, params, retry_headers, timeout, semaphore=semaphore)
+        response = await _send_request(
+            client,
+            method,
+            url,
+            params,
+            retry_headers,
+            timeout,
+            semaphore=semaphore,
+            budget=budget,
+        )
 
         if _is_auth_failure_response(response):
             logger.error(f"Authentication failed even after refreshing cookie: status={response.status_code}")
             raise JackettAuthError("Authentication failed with Jackett API after cookie refresh")
 
     return response
+
+
+async def _get_with_auth_retry(
+    client: httpx.AsyncClient,
+    url: str,
+    params: dict[str, Any],
+    headers: dict[str, str],
+    current_cookie: str,
+    timeout: float,
+    semaphore: asyncio.Semaphore | None = None,
+    budget: IndexerExecutionBudget | None = None,
+) -> httpx.Response:
+    """Perform an authenticated GET request with coalesced single-retry cookie refresh on auth failure."""
+    return await _request_with_auth_retry(
+        client,
+        "GET",
+        url,
+        params,
+        headers,
+        current_cookie,
+        timeout,
+        semaphore=semaphore,
+        budget=budget,
+    )
+
+
+async def _post_with_auth_retry(
+    client: httpx.AsyncClient,
+    url: str,
+    params: dict[str, Any],
+    headers: dict[str, str],
+    current_cookie: str,
+    timeout: float,
+    semaphore: asyncio.Semaphore | None = None,
+    budget: IndexerExecutionBudget | None = None,
+) -> httpx.Response:
+    """Perform an authenticated POST request with coalesced single-retry cookie refresh on auth failure."""
+    return await _request_with_auth_retry(
+        client,
+        "POST",
+        url,
+        params,
+        headers,
+        current_cookie,
+        timeout,
+        semaphore=semaphore,
+        budget=budget,
+    )
 
 
 async def get_jackett_cookie_cached(

@@ -68,7 +68,7 @@ def test_validate_jackett_torrent_url_accepts_matching_origin_and_default_port()
             "HTTPS://JACKETT.TEST:443/dl/tracker/file.torrent",
             "https://jackett.test/",
         )
-        == "HTTPS://JACKETT.TEST:443/dl/tracker/file.torrent"
+        == "https://jackett.test:443/dl/tracker/file.torrent"
     )
     assert (
         validate_jackett_torrent_url(
@@ -1775,3 +1775,194 @@ def test_qbittorrent_send_uses_filtered_hashes_and_deduplicates_within_batch(
     # Never call /api/v2/torrents/info without a non-empty hashes query parameter
     assert len(info_queries) == 2
     assert all(q and len(q) >= 40 for q in info_queries)
+
+
+# ---------------------------------------------------------------------------
+# Wave 9: RFC 3986 semicolon path traversal & torrent metadata inspector tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_url,jackett_url",
+    [
+        ("https://jackett.test/dl/tracker;param/../../api/v2.0/server/config", "https://jackett.test"),
+        ("https://jackett.test/dl/tracker;/../api/v2.0/indexers", "https://jackett.test"),
+        ("https://jackett.test/dl/tracker;x/%2e%2e/%2e%2e/api/v2.0/indexers", "https://jackett.test"),
+        ("https://jackett.test/dl/tracker%3bfoo/file.torrent", "https://jackett.test"),
+        ("https://jackett.test/dl/tracker%3Bfoo/file.torrent", "https://jackett.test"),
+        ("https://jackett.test/jackett/dl/tracker;foo/../../secret", "https://jackett.test/jackett"),
+    ],
+)
+def test_validate_jackett_torrent_url_rejects_semicolon_path_smuggling(bad_url: str, jackett_url: str) -> None:
+    with pytest.raises(TorrentUrlValidationError):
+        validate_jackett_torrent_url(bad_url, jackett_url)
+
+
+def test_validate_jackett_torrent_url_accepts_base_path_dl_url() -> None:
+    validated = validate_jackett_torrent_url(
+        "https://jackett.test/jackett/dl/tracker/?jackett_apikey=abc&file=test.torrent",
+        "https://jackett.test/jackett",
+    )
+    assert validated == "https://jackett.test/jackett/dl/tracker/?jackett_apikey=abc&file=test.torrent"
+
+
+def test_downloads_torrent_rejects_redirect_location_with_semicolon(client: TestClient) -> None:
+    def redirect_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            302,
+            headers={"Location": "/dl/tracker;smuggle/../../api/v2.0/server/config"},
+        )
+
+    with patch(
+        "app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(redirect_handler)
+    ):
+        resp = client.get(
+            "/downloads/torrent",
+            params={"url": f"{TEST_JACKETT_URL}/dl/tracker/start.torrent"},
+            headers=AUTH_HEADERS,
+        )
+
+    assert resp.status_code == 400
+
+
+def _bencode(value: Any) -> bytes:
+    if isinstance(value, int):
+        return f"i{value}e".encode()
+    if isinstance(value, bytes):
+        return f"{len(value)}:".encode() + value
+    if isinstance(value, str):
+        encoded = value.encode("utf-8")
+        return f"{len(encoded)}:".encode() + encoded
+    if isinstance(value, list):
+        return b"l" + b"".join(_bencode(item) for item in value) + b"e"
+    if isinstance(value, dict):
+        items = sorted(
+            ((k.encode("utf-8") if isinstance(k, str) else k, v) for k, v in value.items()),
+            key=lambda kv: kv[0],
+        )
+        return b"d" + b"".join(_bencode(k) + _bencode(v) for k, v in items) + b"e"
+    raise TypeError(f"Unsupported bencode type: {type(value)}")
+
+
+def test_inspect_torrent_endpoint_single_and_multifile_with_redaction_and_suspicious_files(
+    client: TestClient,
+) -> None:
+    # Unauthenticated -> 401
+    unauth = client.get("/downloads/torrent/inspect", params={"url": f"{TEST_JACKETT_URL}/dl/tracker/a.torrent"})
+    assert unauth.status_code == 401
+
+    # Invalid / off-origin URL -> 400
+    bad_url = client.get(
+        "/downloads/torrent/inspect",
+        params={"url": "https://evil.example/dl/tracker/a.torrent"},
+        headers=AUTH_HEADERS,
+    )
+    assert bad_url.status_code == 400
+
+    # Multi-file torrent with tracker passkeys and suspicious files
+    multifile_torrent = _bencode(
+        {
+            "announce": "https://tracker.private.example:8443/announce?passkey=SUPER_SECRET_KEY&uid=42",
+            "announce-list": [
+                ["udp://open.tracker.example:6969/announce/secret_token"],
+                ["https://tracker.private.example:8443/announce?passkey=SUPER_SECRET_KEY"],
+            ],
+            "comment": "Release pack comment",
+            "creation date": 1700000123,
+            "info": {
+                "name": "Season.Pack.S01",
+                "piece length": 262144,
+                "pieces": b"1" * 60,
+                "private": 1,
+                "files": [
+                    {"length": 1000, "path": ["Season 1", "ep01.mkv"]},
+                    {"length": 2000, "path": ["Season 1", "ep02.mkv"]},
+                    {"length": 500, "path": ["Extras", "readme.txt"]},
+                    {"length": 128, "path": ["Extras", "codec_installer.exe"]},
+                    {"length": 64, "path": ["run_me.ps1"]},
+                ],
+            },
+        }
+    )
+
+    def torrent_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=multifile_torrent)
+
+    with patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(torrent_handler)):
+        resp = client.get(
+            "/downloads/torrent/inspect",
+            params={"url": f"{TEST_JACKETT_URL}/dl/tracker/pack.torrent"},
+            headers=AUTH_HEADERS,
+        )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["source"] == "torrent"
+    assert body["name"] == "Season.Pack.S01"
+    assert body["total_size"] == 3692
+    assert body["total_files"] == 5
+    assert body["truncated"] is False
+    assert len(body["files"]) == 5
+    assert body["suspicious_files"] == ["Extras/codec_installer.exe", "run_me.ps1"]
+    assert body["is_private"] is True
+    assert body["comment"] == "Release pack comment"
+    assert body["creation_date"] == 1700000123
+    assert body["piece_length"] == 262144
+    assert body["piece_count"] == 3
+    assert len(body["info_hash"]) == 40
+    # Trackers must ONLY contain scheme://host without passkeys, ports, or paths
+    assert body["trackers"] == ["https://tracker.private.example", "udp://open.tracker.example"]
+    assert "SUPER_SECRET_KEY" not in json.dumps(body)
+    assert "secret_token" not in json.dumps(body)
+    ext_map = {entry["extension"]: entry for entry in body["extensions"]}
+    assert ext_map[".mkv"] == {"extension": ".mkv", "count": 2, "size": 3000}
+
+
+def test_inspect_torrent_endpoint_truncates_at_500_files_and_handles_magnet_redirect(client: TestClient) -> None:
+    many_files = [{"length": 10, "path": [f"file_{i:04d}.txt"]} for i in range(510)]
+    large_torrent = _bencode(
+        {
+            "info": {
+                "name": "HugePack",
+                "piece length": 16384,
+                "pieces": b"a" * 20,
+                "files": many_files,
+            }
+        }
+    )
+
+    with patch(
+        "app.services.torrent_proxy.get_torrent_proxy_client",
+        return_value=_mock_async_client(lambda req: httpx.Response(200, content=large_torrent)),
+    ):
+        resp = client.get(
+            "/downloads/torrent/inspect",
+            params={"url": f"{TEST_JACKETT_URL}/dl/tracker/huge.torrent"},
+            headers=AUTH_HEADERS,
+        )
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["total_files"] == 510
+    assert len(data["files"]) == 500
+    assert data["truncated"] is True
+    assert data["total_size"] == 5100
+
+    # Magnet redirect returns HTTP 200 with source="magnet" instead of 502
+    magnet_target = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu%2024.04%20ISO"
+    with patch(
+        "app.services.torrent_proxy.get_torrent_proxy_client",
+        return_value=_mock_async_client(lambda req: httpx.Response(302, headers={"Location": magnet_target})),
+    ):
+        mag_resp = client.get(
+            "/downloads/torrent/inspect",
+            params={"url": f"{TEST_JACKETT_URL}/dl/tracker/magnet_redirect"},
+            headers=AUTH_HEADERS,
+        )
+
+    assert mag_resp.status_code == 200
+    mag_data = mag_resp.json()
+    assert mag_data["source"] == "magnet"
+    assert mag_data["info_hash"] == "0123456789abcdef0123456789abcdef01234567"
+    assert mag_data["name"] == "Ubuntu 24.04 ISO"
+    assert mag_data["files"] == []
