@@ -12,16 +12,20 @@ from fastapi import HTTPException
 
 from app.config import Settings, get_settings, reset_settings_cache
 from app.services.auth import (
+    IndexerExecutionBudget,
+    IndexerQueueTimeoutError,
     JackettAuthError,
     _get_with_auth_retry,
     _is_auth_failure_response,
     _perform_jackett_login_flow,
+    _post_with_auth_retry,
     get_jackett_cookie,
     get_jackett_cookie_cached,
     reset_auth_failure_cooldown,
 )
 from app.services.cache import (
     DetailedIndexer,
+    IndexerSubcategory,
     get_indexer_search_capabilities_from_cache,
     is_torznab_query_unsupported_in_cache,
     record_torznab_unsupported_in_cache,
@@ -60,6 +64,20 @@ from app.services.utils import sanitize_http_url
 logger = logging.getLogger(__name__)
 
 _torznab_xml_pool: ProcessPoolExecutor | None = None
+_indexer_test_locks: dict[str, asyncio.Lock] = {}
+
+
+def reset_indexer_test_locks() -> None:
+    """Clear per-indexer live test locks (useful in tests across event loops)."""
+    _indexer_test_locks.clear()
+
+
+def _get_indexer_test_lock(indexer_id: str) -> asyncio.Lock:
+    lock = _indexer_test_locks.get(indexer_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _indexer_test_locks[indexer_id] = lock
+    return lock
 
 
 def init_torznab_xml_pool(settings: Settings | None = None) -> ProcessPoolExecutor | None:
@@ -112,6 +130,8 @@ TORZNAB_PARENT_GROUPS: dict[int, str] = {
 __all__ = [
     "CircuitBreaker",
     "INVALID_RESPONSE_FORMAT",
+    "IndexerExecutionBudget",
+    "IndexerQueueTimeoutError",
     "JackettAuthError",
     "NO_CONFIGURED_INDEXERS",
     "Settings",
@@ -122,6 +142,8 @@ __all__ = [
     "_get_with_auth_retry",
     "_is_auth_failure_response",
     "_parse_indexer_categories",
+    "_parse_indexer_subcategories",
+    "_parse_indexer_tags",
     "_perform_jackett_login_flow",
     "circuit_breaker",
     "close_http_client",
@@ -137,9 +159,11 @@ __all__ = [
     "redact_url",
     "reset_auth_failure_cooldown",
     "reset_indexer_semaphore",
+    "reset_indexer_test_locks",
     "reset_settings_cache",
     "sanitize_error_text",
     "stream_jackett_results_for_indexer",
+    "test_jackett_indexer",
 ]
 
 
@@ -279,6 +303,59 @@ async def fetch_indexers_data(
         raise _raise_indexers_http_error(exc) from exc
 
 
+def _resolve_torznab_parent_group(num_id: int | None) -> str:
+    if num_id is not None and 1000 <= num_id <= 8999:
+        return TORZNAB_PARENT_GROUPS.get((num_id // 1000) * 1000, "Other")
+    return "Other"
+
+
+def _parse_indexer_subcategories(caps: Any) -> list[IndexerSubcategory]:
+    """Extract exact numeric subcategory IDs, labels, and parent groups from Jackett `caps`."""
+    if not isinstance(caps, list):
+        return []
+
+    by_id: dict[int, IndexerSubcategory] = {}
+    for item in caps:
+        if not isinstance(item, dict):
+            continue
+
+        raw_id = item.get("ID", item.get("id"))
+        raw_name = item.get("Name", item.get("name"))
+        if not isinstance(raw_id, (int, str)) or isinstance(raw_id, bool) or not isinstance(raw_name, str):
+            continue
+
+        id_str = str(raw_id).strip()
+        name = raw_name.strip()
+        if not id_str or not name:
+            continue
+
+        try:
+            num_id = int(id_str)
+        except ValueError:
+            continue
+        if num_id <= 0 or num_id in by_id:
+            continue
+
+        by_id[num_id] = {
+            "id": num_id,
+            "name": name,
+            "group": _resolve_torznab_parent_group(num_id),
+        }
+
+    return [by_id[sub_id] for sub_id in sorted(by_id)]
+
+
+def _parse_indexer_tags(raw_tags: Any) -> list[str]:
+    """Normalize Jackett indexer `tags` into unique, sorted non-empty strings."""
+    if isinstance(raw_tags, str):
+        tokens = [token.strip() for token in raw_tags.split(",") if token.strip()]
+    elif isinstance(raw_tags, list):
+        tokens = [item.strip() for item in raw_tags if isinstance(item, str) and item.strip()]
+    else:
+        return []
+    return sorted(set(tokens), key=str.lower)
+
+
 def _parse_indexer_categories(caps: Any) -> list[str]:
     """Normalize Jackett indexer `caps` entries into unique, sorted top-level category groups."""
     if not isinstance(caps, list):
@@ -298,16 +375,12 @@ def _parse_indexer_categories(caps: Any) -> list[str]:
         if not id_str or not raw_name.strip():
             continue
 
-        group = "Other"
         try:
             num_id: int | None = int(id_str)
         except ValueError:
             num_id = None
 
-        if num_id is not None and 1000 <= num_id <= 8999:
-            group = TORZNAB_PARENT_GROUPS.get((num_id // 1000) * 1000, "Other")
-
-        groups.add(group)
+        groups.add(_resolve_torznab_parent_group(num_id))
 
     return sorted(groups, key=lambda g: (g == "Other", g))
 
@@ -318,7 +391,7 @@ async def get_detailed_configured_indexers(
 ) -> list[DetailedIndexer]:
     """
     Get detailed information about configured indexers including id, name, type, last_error,
-    site_link, and categories.
+    site_link, categories, subcategories, tags, language, and description.
     """
     current_settings = get_settings()
     base_url = current_settings.JACKETT_API_URL.rstrip("/")
@@ -332,12 +405,23 @@ async def get_detailed_configured_indexers(
             raw_name = indexer.get("name")
             raw_type = indexer.get("type")
             raw_last_error = indexer.get("last_error")
+            raw_language = indexer.get("language")
+            raw_description = indexer.get("description")
             safe_last_error = (
                 sanitize_error_text(raw_last_error, api_key=api_key, base_url=base_url)
                 if isinstance(raw_last_error, str) and raw_last_error.strip()
                 else ""
             )
-            categories = _parse_indexer_categories(indexer.get("caps"))
+            safe_description = (
+                sanitize_error_text(raw_description, api_key=api_key, base_url=base_url) or None
+                if isinstance(raw_description, str) and raw_description.strip()
+                else None
+            )
+            language = raw_language.strip() if isinstance(raw_language, str) and raw_language.strip() else None
+            caps = indexer.get("caps")
+            categories = _parse_indexer_categories(caps)
+            subcategories = _parse_indexer_subcategories(caps)
+            tags = _parse_indexer_tags(indexer.get("tags"))
             detailed_indexers.append(
                 {
                     "id": indexer_id,
@@ -346,12 +430,95 @@ async def get_detailed_configured_indexers(
                     "last_error": safe_last_error,
                     "site_link": sanitize_http_url(indexer.get("site_link")) or "",
                     "categories": categories,
+                    "subcategories": subcategories,
+                    "tags": tags,
+                    "language": language,
+                    "description": safe_description,
                     "search_capabilities": parse_indexer_search_capabilities(indexer, categories),
                 }
             )
     if not detailed_indexers:
         logger.warning(NO_CONFIGURED_INDEXERS)
     return detailed_indexers
+
+
+async def test_jackett_indexer(
+    indexer_id: str,
+    jackett_cookie: str,
+    *,
+    client: httpx.AsyncClient | None = None,
+    settings: Settings | None = None,
+) -> tuple[bool, float, str | None]:
+    """
+    Probe a single configured Jackett indexer via `/api/v2.0/indexers/{indexer_id}/test`
+    with bounded timeout and per-indexer concurrency guard.
+    Returns (ok, latency_ms, sanitized_error).
+    """
+    current_settings = settings or get_settings()
+    base_url = current_settings.JACKETT_API_URL.rstrip("/")
+    api_key = current_settings.API_KEY
+    if not is_secure_url(base_url):
+        return False, 0.0, "Insecure JACKETT_API_URL: HTTPS or localhost is required"
+
+    cookie = jackett_cookie.strip()
+    url = f"{base_url}/api/v2.0/indexers/{indexer_id.strip()}/test"
+    params = {"apikey": api_key}
+    headers = _build_jackett_headers(cookie)
+    timeout = max(0.001, current_settings.INDEXER_REQUEST_TIMEOUT_SECONDS)
+
+    lock = _get_indexer_test_lock(indexer_id)
+    async with lock:
+        started = time.monotonic()
+        try:
+            active_client = client or get_http_client()
+            if active_client is not None:
+                response = await _post_with_auth_retry(
+                    active_client,
+                    url,
+                    params,
+                    headers,
+                    cookie,
+                    timeout=timeout,
+                    semaphore=None,
+                )
+            else:
+                async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, verify=True) as fallback_client:
+                    response = await _post_with_auth_retry(
+                        fallback_client,
+                        url,
+                        params,
+                        headers,
+                        cookie,
+                        timeout=timeout,
+                        semaphore=None,
+                    )
+            latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+            if 200 <= response.status_code < 300:
+                return True, latency_ms, None
+
+            raw_detail = ""
+            try:
+                body = json.loads(response.content)
+                if isinstance(body, dict):
+                    raw_detail = str(body.get("error") or body.get("result") or body.get("message") or "")
+            except (json.JSONDecodeError, ValueError, TypeError):
+                raw_detail = response.text[:300]
+            safe_detail = sanitize_error_text(raw_detail, api_key=api_key, base_url=base_url)
+            error_msg = safe_detail or f"Upstream indexer test failed (HTTP {response.status_code})"
+            return False, latency_ms, error_msg
+        except JackettAuthError:
+            latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+            return False, latency_ms, "Authentication failed with Jackett API"
+        except httpx.TimeoutException:
+            latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+            return False, latency_ms, "Timeout testing upstream indexer"
+        except httpx.HTTPError:
+            latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+            return False, latency_ms, "Error connecting to upstream indexer"
+        except Exception as exc:  # noqa: BLE001
+            latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+            safe_msg = sanitize_error_text(str(exc), api_key=api_key, base_url=base_url)
+            return False, latency_ms, safe_msg or "Unexpected error testing upstream indexer"
 
 
 async def _fetch_results_once(
@@ -362,6 +529,7 @@ async def _fetch_results_once(
     cookie: str,
     timeout: float = 30.0,
     semaphore: asyncio.Semaphore | None = None,
+    budget: IndexerExecutionBudget | None = None,
 ) -> list[dict[str, Any]]:
     response = await _get_with_auth_retry(
         client,
@@ -371,6 +539,7 @@ async def _fetch_results_once(
         cookie,
         timeout=timeout,
         semaphore=semaphore,
+        budget=budget,
     )
     response.raise_for_status()
 
@@ -392,31 +561,35 @@ async def _fetch_results_once(
 async def _run_indexer_fetch_with_retries(
     active_client: httpx.AsyncClient,
     indexer_id: str,
-    fetch_once: Callable[[httpx.AsyncClient, float], Awaitable[list[dict[str, Any]]]],
+    fetch_once: Callable[[httpx.AsyncClient, float, IndexerExecutionBudget], Awaitable[list[dict[str, Any]]]],
     *,
     mode_label: str,
     max_retries: int,
     base_delay: float,
     request_timeout: float,
     total_timeout: float,
+    search_deadline: float,
 ) -> list[dict[str, Any]]:
-    deadline = time.monotonic() + total_timeout
+    budget = IndexerExecutionBudget(total_timeout=total_timeout, search_deadline=search_deadline)
     attempt = 0
 
     while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0.0:
+        now = time.monotonic()
+        if budget.active_deadline is not None and (budget.active_deadline - now) <= 0.0:
             raise httpx.TimeoutException(f"Per-indexer timeout budget exhausted for {indexer_id!r}")
+        if (budget.search_deadline - now) <= 0.0:
+            if budget.active_deadline is None:
+                raise IndexerQueueTimeoutError("Timed out waiting for available indexer concurrency slot")
+            raise httpx.TimeoutException(f"Search deadline exhausted for {indexer_id!r}")
 
-        attempt_timeout = min(request_timeout, remaining)
         try:
-            return await fetch_once(active_client, attempt_timeout)
+            return await fetch_once(active_client, request_timeout, budget)
         except (httpx.HTTPStatusError, httpx.TimeoutException, httpx.TransportError) as e:
             if not _is_retryable_exception(e) or attempt >= max_retries:
                 raise
             attempt += 1
             delay = compute_retry_delay(attempt, base_delay)
-            remaining_after = deadline - time.monotonic()
+            remaining_after = budget.remaining_budget(time.monotonic())
             if remaining_after <= delay or remaining_after <= 0.0:
                 logger.warning(
                     f"Skipping retry ({attempt}/{max_retries}) for indexer {indexer_id!r}: "
@@ -433,17 +606,23 @@ async def _run_indexer_fetch_with_retries(
 
 async def _execute_indexer_fetch(
     indexer_id: str,
-    fetch_once: Callable[[httpx.AsyncClient, float], Awaitable[list[dict[str, Any]]]],
+    fetch_once: Callable[[httpx.AsyncClient, float, IndexerExecutionBudget], Awaitable[list[dict[str, Any]]]],
     *,
     mode_label: str,
     client: httpx.AsyncClient | None = None,
     settings: Settings | None = None,
+    search_deadline: float | None = None,
 ) -> list[dict[str, Any]]:
     current_settings = settings or get_settings()
     request_timeout = max(0.001, current_settings.INDEXER_REQUEST_TIMEOUT_SECONDS)
     total_timeout = max(0.001, current_settings.INDEXER_TOTAL_TIMEOUT_SECONDS)
     max_retries = max(0, current_settings.RETRY_MAX_ATTEMPTS)
     base_delay = max(0.0, current_settings.RETRY_BASE_DELAY_SECONDS)
+    effective_search_deadline = (
+        search_deadline
+        if search_deadline is not None
+        else time.monotonic() + max(0.001, current_settings.SEARCH_DEADLINE_SECONDS)
+    )
 
     shared_client = client or get_http_client()
     if shared_client is not None:
@@ -456,6 +635,7 @@ async def _execute_indexer_fetch(
             base_delay=base_delay,
             request_timeout=request_timeout,
             total_timeout=total_timeout,
+            search_deadline=effective_search_deadline,
         )
 
     async with httpx.AsyncClient(timeout=request_timeout, follow_redirects=True, verify=True) as fallback_client:
@@ -468,6 +648,7 @@ async def _execute_indexer_fetch(
             base_delay=base_delay,
             request_timeout=request_timeout,
             total_timeout=total_timeout,
+            search_deadline=effective_search_deadline,
         )
 
 
@@ -477,30 +658,37 @@ async def _fetch_results_from_jackett(
     jackett_cookie: str,
     client: httpx.AsyncClient | None = None,
     categories: list[str] | None = None,
+    *,
+    search_deadline: float | None = None,
 ) -> list[dict[str, Any]]:
     """
     Fetch results from the Jackett API for a single indexer with bounded retries,
-    per-attempt concurrency semaphore acquisition, and a bounded per-indexer timeout budget.
-    Raises ValueError, JackettAuthError, or httpx exceptions on failure.
+    per-attempt concurrency semaphore acquisition, and a post-acquire per-indexer timeout budget.
+    Supports queryless browse mode by omitting `Query` when empty, with graceful Torznab fallback.
     """
     if not indexer_id or not indexer_id.strip():
         raise ValueError("Invalid indexer_id provided")
-    if not query or not query.strip():
-        raise ValueError("Invalid query provided")
     if not jackett_cookie or not jackett_cookie.strip():
         raise ValueError("Invalid jackett_cookie provided")
 
     current_settings = get_settings()
     base_url = current_settings.JACKETT_API_URL.rstrip("/")
     cookie = jackett_cookie.strip()
+    cleaned_query = query.strip() if isinstance(query, str) else ""
     url = f"{base_url}/api/v2.0/indexers/{indexer_id.strip()}/results"
-    params: dict[str, Any] = {"apikey": current_settings.API_KEY, "Query": query.strip()}
+    params: dict[str, Any] = {"apikey": current_settings.API_KEY}
+    if cleaned_query:
+        params["Query"] = cleaned_query
     if categories:
         params["Category[]"] = list(categories)
     headers = _build_jackett_headers(cookie)
     semaphore = get_indexer_semaphore()
 
-    async def _attempt(active_client: httpx.AsyncClient, attempt_timeout: float) -> list[dict[str, Any]]:
+    async def _attempt(
+        active_client: httpx.AsyncClient,
+        attempt_timeout: float,
+        budget: IndexerExecutionBudget,
+    ) -> list[dict[str, Any]]:
         return await _fetch_results_once(
             active_client,
             url,
@@ -509,15 +697,38 @@ async def _fetch_results_from_jackett(
             cookie,
             timeout=attempt_timeout,
             semaphore=semaphore,
+            budget=budget,
         )
 
-    return await _execute_indexer_fetch(
-        indexer_id,
-        _attempt,
-        mode_label="",
-        client=client,
-        settings=current_settings,
-    )
+    try:
+        return await _execute_indexer_fetch(
+            indexer_id,
+            _attempt,
+            mode_label="",
+            client=client,
+            settings=current_settings,
+            search_deadline=search_deadline,
+        )
+    except httpx.HTTPStatusError as exc:
+        if not cleaned_query and exc.response.status_code in (400, 501):
+            logger.info(
+                "JSON queryless browse rejected by indexer %r (HTTP %s); falling back to Torznab XML browse",
+                indexer_id,
+                exc.response.status_code,
+            )
+            try:
+                return await _fetch_torznab_results_from_jackett(
+                    indexer_id,
+                    "",
+                    jackett_cookie,
+                    StructuredSearchParams(),
+                    client=client,
+                    categories=categories,
+                    search_deadline=search_deadline,
+                )
+            except TorznabUnsupportedError:
+                return []
+        raise
 
 
 async def _parse_torznab_xml_offloaded(
@@ -546,6 +757,7 @@ async def _fetch_torznab_once(
     cookie: str,
     timeout: float = 30.0,
     semaphore: asyncio.Semaphore | None = None,
+    budget: IndexerExecutionBudget | None = None,
 ) -> list[dict[str, Any]]:
     response = await _get_with_auth_retry(
         client,
@@ -555,6 +767,7 @@ async def _fetch_torznab_once(
         cookie,
         timeout=timeout,
         semaphore=semaphore,
+        budget=budget,
     )
     if response.status_code in (400, 501):
         raise TorznabUnsupportedError(
@@ -575,9 +788,11 @@ async def _fetch_torznab_results_from_jackett(
     structured: StructuredSearchParams,
     client: httpx.AsyncClient | None = None,
     categories: list[str] | None = None,
+    *,
+    search_deadline: float | None = None,
 ) -> list[dict[str, Any]]:
     """
-    Fetch structured movie/TV results via Jackett's Torznab XML endpoint using the same
+    Fetch structured movie/TV or browse results via Jackett's Torznab XML endpoint using the same
     timeout budgets, concurrency semaphore, and retry policy as JSON manual search.
     """
     if not indexer_id or not indexer_id.strip():
@@ -601,7 +816,11 @@ async def _fetch_torznab_results_from_jackett(
     }
     semaphore = get_indexer_semaphore()
 
-    async def _attempt(active_client: httpx.AsyncClient, attempt_timeout: float) -> list[dict[str, Any]]:
+    async def _attempt(
+        active_client: httpx.AsyncClient,
+        attempt_timeout: float,
+        budget: IndexerExecutionBudget,
+    ) -> list[dict[str, Any]]:
         return await _fetch_torznab_once(
             active_client,
             indexer_id,
@@ -611,6 +830,7 @@ async def _fetch_torznab_results_from_jackett(
             cookie,
             timeout=attempt_timeout,
             semaphore=semaphore,
+            budget=budget,
         )
 
     return await _execute_indexer_fetch(
@@ -619,6 +839,7 @@ async def _fetch_torznab_results_from_jackett(
         mode_label="Torznab search",
         client=client,
         settings=current_settings,
+        search_deadline=search_deadline,
     )
 
 
@@ -631,6 +852,7 @@ async def _fetch_structured_with_fallback(
     client: httpx.AsyncClient | None = None,
     categories: list[str] | None = None,
     capabilities_snapshot: dict[str, IndexerSearchCapabilities] | None = None,
+    search_deadline: float | None = None,
 ) -> list[dict[str, Any]]:
     """
     Dispatch a structured search to Torznab XML when supported, falling back gracefully to
@@ -660,6 +882,7 @@ async def _fetch_structured_with_fallback(
                 structured,
                 client=client,
                 categories=categories,
+                search_deadline=search_deadline,
             )
         except TorznabUnsupportedError as exc:
             cache_scope = () if exc.is_function_level else param_scope
@@ -684,8 +907,15 @@ async def _fetch_structured_with_fallback(
             jackett_cookie,
             client=client,
             categories=categories,
+            search_deadline=search_deadline,
         )
-    return await _fetch_results_from_jackett(indexer_id, fallback_query, jackett_cookie, client=client)
+    return await _fetch_results_from_jackett(
+        indexer_id,
+        fallback_query,
+        jackett_cookie,
+        client=client,
+        search_deadline=search_deadline,
+    )
 
 
 async def _enqueue_message(
@@ -718,6 +948,10 @@ def _classify_stream_error(
     Classify an upstream indexer exception into (should_record_circuit_failure, safe_error_message)
     and emit the corresponding structured log entry.
     """
+    if isinstance(exc, IndexerQueueTimeoutError):
+        logger.warning(f"Queue timeout waiting for concurrency slot for indexer {indexer_id!r}")
+        safe_msg = sanitize_error_text(str(exc), api_key=api_key, base_url=base_url)
+        return False, safe_msg or "Timed out waiting for available indexer concurrency slot"
     if isinstance(exc, JackettAuthError):
         logger.warning(f"Authentication failed fetching from indexer {indexer_id!r}")
         return False, "Authentication failed with Jackett API"
@@ -748,6 +982,7 @@ async def stream_jackett_results_for_indexer(
     force: bool = False,
     structured: StructuredSearchParams | None = None,
     capabilities_snapshot: dict[str, IndexerSearchCapabilities] | None = None,
+    search_deadline: float | None = None,
 ) -> None:
     """
     Fetch results from a single indexer and put them in the queue as they arrive.
@@ -783,6 +1018,7 @@ async def stream_jackett_results_for_indexer(
                 client=client,
                 categories=categories,
                 capabilities_snapshot=capabilities_snapshot,
+                search_deadline=search_deadline,
             )
         elif categories:
             results = await _fetch_results_from_jackett(
@@ -791,9 +1027,16 @@ async def stream_jackett_results_for_indexer(
                 jackett_cookie,
                 client=client,
                 categories=categories,
+                search_deadline=search_deadline,
             )
         else:
-            results = await _fetch_results_from_jackett(indexer_id, query, jackett_cookie, client=client)
+            results = await _fetch_results_from_jackett(
+                indexer_id,
+                query,
+                jackett_cookie,
+                client=client,
+                search_deadline=search_deadline,
+            )
 
         circuit_breaker.record_success(indexer_id)
 

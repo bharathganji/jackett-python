@@ -1,16 +1,19 @@
 import asyncio
+import hashlib
 import logging
+import posixpath
 import re
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
-from typing import Self
-from urllib.parse import unquote, urljoin, urlparse
+from typing import Any, Self
+from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 
 import httpx
 
 from app.config import Settings, get_settings
-from app.services.bencode import find_bencoded_info_span
+from app.services.bencode import decode_bencode, find_bencoded_info_span
+from app.services.download_helpers import extract_magnet_infohash
 from app.services.http_client import create_cookieless_jar, get_torrent_proxy_client, redact_url
 from app.services.utils import sanitize_http_url, sanitize_magnet_uri
 
@@ -18,11 +21,28 @@ logger = logging.getLogger(__name__)
 
 MAX_REDIRECT_HOPS = 3
 MAX_FILENAME_LENGTH = 180
+MAX_INSPECT_FILES = 500
 STREAM_CHUNK_SIZE = 65536
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._ -]+")
 _WHITESPACE_RE = re.compile(r"\s+")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
-_ENCODED_TRAVERSAL_RE = re.compile(r"%(?:2e|2f|5c|00)", re.IGNORECASE)
+_ENCODED_TRAVERSAL_RE = re.compile(r"%(?:2e|2f|5c|3b|00)", re.IGNORECASE)
+SUSPICIOUS_EXTENSIONS = frozenset(
+    {
+        ".exe",
+        ".bat",
+        ".scr",
+        ".lnk",
+        ".msi",
+        ".vbs",
+        ".ps1",
+        ".cmd",
+        ".com",
+        ".pif",
+        ".jar",
+        ".sh",
+    }
+)
 _REJECTED_MEDIA_TYPES = frozenset(
     {
         "application/json",
@@ -73,7 +93,7 @@ def _extract_origin(raw_url: str) -> tuple[str, str, int]:
     if sanitized is None:
         raise TorrentUrlValidationError("URL must be a valid http or https URL")
 
-    parsed = urlparse(sanitized)
+    parsed = urlsplit(sanitized)
     if parsed.username is not None or parsed.password is not None:
         raise TorrentUrlValidationError("URL must not contain embedded credentials")
 
@@ -96,30 +116,54 @@ def _build_required_dl_prefix(jackett_api_url: str) -> str:
     sanitized_base = sanitize_http_url(jackett_api_url)
     if sanitized_base is None:
         raise TorrentUrlValidationError("Jackett API URL is not valid")
-    base_path = urlparse(sanitized_base).path.rstrip("/")
+    base_path = urlsplit(sanitized_base).path.rstrip("/")
     return f"{base_path}/dl/"
 
 
 def _validate_torrent_path(raw_path: str, required_prefix: str) -> None:
-    """Reject traversal, encoded separators, backslashes, control chars, and non-/dl/ paths."""
-    if "\\" in raw_path or _CONTROL_CHARS_RE.search(raw_path) or _ENCODED_TRAVERSAL_RE.search(raw_path):
+    """Reject traversal, semicolons, encoded separators, backslashes, control chars, and non-/dl/ paths."""
+    if (
+        "\\" in raw_path
+        or ";" in raw_path
+        or _CONTROL_CHARS_RE.search(raw_path)
+        or _ENCODED_TRAVERSAL_RE.search(raw_path)
+    ):
         raise TorrentUrlValidationError("Torrent URL path contains disallowed characters or encoding")
 
     if ".." in raw_path.split("/"):
         raise TorrentUrlValidationError("Torrent URL path must not contain dot-segment traversal")
 
     decoded_path = unquote(raw_path)
-    if "\\" in decoded_path or _CONTROL_CHARS_RE.search(decoded_path) or ".." in decoded_path.split("/"):
+    if (
+        "\\" in decoded_path
+        or ";" in decoded_path
+        or _CONTROL_CHARS_RE.search(decoded_path)
+        or ".." in decoded_path.split("/")
+    ):
         raise TorrentUrlValidationError("Torrent URL path contains disallowed traversal or control characters")
 
     if not raw_path.startswith(required_prefix):
         raise TorrentUrlValidationError("Torrent URL path must be under the configured Jackett /dl/ endpoint")
 
 
+def _extract_httpx_origin(parsed_url: httpx.URL) -> tuple[str, str, int]:
+    """Extract normalized (scheme, host, effective_port) from httpx.URL and reject embedded credentials."""
+    if parsed_url.username or parsed_url.password:
+        raise TorrentUrlValidationError("URL must not contain embedded credentials")
+    scheme = parsed_url.scheme.lower()
+    host = (parsed_url.host or "").lower()
+    if scheme not in ("http", "https") or not host:
+        raise TorrentUrlValidationError("URL must be a valid http or https URL")
+    port = parsed_url.port
+    effective_port = port if port is not None else (443 if scheme == "https" else 80)
+    return scheme, host, effective_port
+
+
 def validate_jackett_torrent_url(url: str, jackett_api_url: str) -> str:
     """
     Validate that url is an HTTP(S) URL matching the configured JACKETT_API_URL
     scheme, hostname, effective port, and normalized '<base_path>/dl/' path prefix to prevent SSRF.
+    Uses both urlsplit and httpx.URL so the exact RFC 3986 path sent by httpx is validated and returned.
     """
     if not jackett_api_url or not jackett_api_url.strip():
         raise TorrentUrlValidationError("Jackett API URL is not configured")
@@ -133,8 +177,24 @@ def validate_jackett_torrent_url(url: str, jackett_api_url: str) -> str:
     assert sanitized is not None
 
     required_prefix = _build_required_dl_prefix(jackett_api_url)
-    _validate_torrent_path(urlparse(sanitized).path, required_prefix)
-    return sanitized
+    _validate_torrent_path(urlsplit(sanitized).path, required_prefix)
+
+    try:
+        parsed_httpx = httpx.URL(sanitized)
+    except httpx.InvalidURL as exc:
+        raise TorrentUrlValidationError("URL is not a valid HTTP URL") from exc
+
+    if _extract_httpx_origin(parsed_httpx) != expected_origin:
+        raise TorrentUrlValidationError("Torrent URL does not match configured Jackett origin")
+
+    try:
+        raw_httpx_path = parsed_httpx.raw_path.decode("ascii").split("?", 1)[0]
+    except UnicodeDecodeError as exc:
+        raise TorrentUrlValidationError("Torrent URL path contains invalid non-ASCII bytes") from exc
+
+    _validate_torrent_path(raw_httpx_path, required_prefix)
+    _validate_torrent_path(parsed_httpx.path, required_prefix)
+    return str(parsed_httpx)
 
 
 def sanitize_torrent_filename(filename: str | None) -> str:
@@ -624,3 +684,205 @@ async def open_jackett_torrent_stream(
     finally:
         if not handed_off:
             await _close_stream_resources(response, owned_client)
+
+
+def _decode_bencode_text(raw: object) -> str | None:
+    if not isinstance(raw, bytes):
+        return None
+    text = _CONTROL_CHARS_RE.sub("", raw.decode("utf-8", errors="replace")).strip()
+    return text or None
+
+
+def _redact_tracker_url(raw: object) -> str | None:
+    text = _decode_bencode_text(raw)
+    if not text:
+        return None
+    try:
+        parsed = urlsplit(text)
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if not scheme or not host:
+        return None
+    return f"{scheme}://{host}"
+
+
+def _extract_redacted_trackers(root: dict[bytes, object]) -> list[str]:
+    trackers: set[str] = set()
+    primary = _redact_tracker_url(root.get(b"announce"))
+    if primary:
+        trackers.add(primary)
+
+    announce_list = root.get(b"announce-list")
+    if isinstance(announce_list, list):
+        for tier in announce_list:
+            if isinstance(tier, list):
+                for entry in tier:
+                    redacted = _redact_tracker_url(entry)
+                    if redacted:
+                        trackers.add(redacted)
+            else:
+                redacted = _redact_tracker_url(tier)
+                if redacted:
+                    trackers.add(redacted)
+    return sorted(trackers)
+
+
+def _extract_file_extension(path: str) -> str:
+    basename = path.rsplit("/", 1)[-1]
+    _, ext = posixpath.splitext(basename)
+    return ext.lower() if ext else "(none)"
+
+
+def _parse_multifile_entries(raw_files: list[object]) -> list[tuple[str, int]]:
+    entries: list[tuple[str, int]] = []
+    for item in raw_files:
+        if not isinstance(item, dict):
+            continue
+        raw_len = item.get(b"length")
+        size = raw_len if isinstance(raw_len, int) and not isinstance(raw_len, bool) and raw_len >= 0 else 0
+        raw_path = item.get(b"path.utf-8") or item.get(b"path")
+        if not isinstance(raw_path, list):
+            continue
+        segments = [_decode_bencode_text(seg) for seg in raw_path]
+        cleaned = [seg.replace("\\", "/").strip("/") for seg in segments if seg]
+        joined = "/".join(seg for seg in cleaned if seg)
+        if joined:
+            entries.append((joined, size))
+    return entries
+
+
+def _summarize_torrent_files(
+    entries: list[tuple[str, int]],
+) -> tuple[int, int, bool, list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    total_files = len(entries)
+    total_size = 0
+    ext_stats: dict[str, list[int]] = {}
+    suspicious_files: list[str] = []
+    bounded_files: list[dict[str, Any]] = []
+
+    for index, (path, size) in enumerate(entries):
+        total_size += size
+        ext = _extract_file_extension(path)
+        bucket = ext_stats.get(ext)
+        if bucket is None:
+            ext_stats[ext] = [1, size]
+        else:
+            bucket[0] += 1
+            bucket[1] += size
+
+        if ext in SUSPICIOUS_EXTENSIONS and len(suspicious_files) < MAX_INSPECT_FILES:
+            suspicious_files.append(path)
+        if index < MAX_INSPECT_FILES:
+            bounded_files.append({"path": path, "size": size})
+
+    extensions = [
+        {"extension": ext, "count": stats[0], "size": stats[1]}
+        for ext, stats in sorted(ext_stats.items(), key=lambda kv: (-kv[1][1], -kv[1][0], kv[0]))
+    ]
+    return total_size, total_files, total_files > MAX_INSPECT_FILES, bounded_files, extensions, suspicious_files
+
+
+def inspect_torrent_bytes(payload: bytes) -> dict[str, Any]:
+    """Decode validated .torrent bytes into bounded file-tree and metadata inspection output."""
+    try:
+        info_span = find_bencoded_info_span(payload)
+        decoded = decode_bencode(payload)
+    except ValueError as exc:
+        raise TorrentFetchError("Upstream Jackett response is not a valid .torrent file") from exc
+
+    if info_span is None or not isinstance(decoded, dict):
+        raise TorrentFetchError("Upstream Jackett response is missing a valid torrent info dictionary")
+
+    info = decoded.get(b"info")
+    if not isinstance(info, dict):
+        raise TorrentFetchError("Upstream Jackett response is missing a valid torrent info dictionary")
+
+    info_hash = hashlib.sha1(payload[info_span[0] : info_span[1]], usedforsecurity=False).hexdigest().lower()
+    name = _decode_bencode_text(info.get(b"name.utf-8") or info.get(b"name")) or "Unknown"
+
+    raw_files = info.get(b"files")
+    if isinstance(raw_files, list):
+        entries = _parse_multifile_entries(raw_files)
+    else:
+        raw_len = info.get(b"length")
+        single_size = raw_len if isinstance(raw_len, int) and not isinstance(raw_len, bool) and raw_len >= 0 else 0
+        entries = [(name, single_size)]
+
+    total_size, total_files, truncated, files, extensions, suspicious_files = _summarize_torrent_files(entries)
+
+    raw_piece_len = info.get(b"piece length")
+    piece_length = (
+        raw_piece_len
+        if isinstance(raw_piece_len, int) and not isinstance(raw_piece_len, bool) and raw_piece_len > 0
+        else None
+    )
+    raw_pieces = info.get(b"pieces")
+    piece_count = len(raw_pieces) // 20 if isinstance(raw_pieces, bytes) and len(raw_pieces) >= 20 else None
+    raw_creation = decoded.get(b"creation date")
+    creation_date = (
+        raw_creation
+        if isinstance(raw_creation, int) and not isinstance(raw_creation, bool) and raw_creation > 0
+        else None
+    )
+    raw_private = info.get(b"private")
+    is_private = isinstance(raw_private, int) and not isinstance(raw_private, bool) and raw_private == 1
+
+    return {
+        "source": "torrent",
+        "name": name,
+        "total_size": total_size,
+        "total_files": total_files,
+        "truncated": truncated,
+        "files": files,
+        "extensions": extensions,
+        "suspicious_files": suspicious_files,
+        "is_private": is_private,
+        "comment": _decode_bencode_text(decoded.get(b"comment")),
+        "creation_date": creation_date,
+        "piece_length": piece_length,
+        "piece_count": piece_count,
+        "trackers": _extract_redacted_trackers(decoded),
+        "info_hash": info_hash,
+    }
+
+
+def inspect_magnet_uri(magnet_uri: str) -> dict[str, Any]:
+    """Return structured inspection metadata for a URL that resolved to a magnet: redirect."""
+    parsed = urlsplit(magnet_uri)
+    params = parse_qs(parsed.query)
+    raw_dn = params.get("dn", [None])[0]
+    name = _CONTROL_CHARS_RE.sub("", raw_dn).strip() if isinstance(raw_dn, str) and raw_dn.strip() else None
+
+    return {
+        "source": "magnet",
+        "name": name,
+        "total_size": 0,
+        "total_files": 0,
+        "truncated": False,
+        "files": [],
+        "extensions": [],
+        "suspicious_files": [],
+        "is_private": False,
+        "comment": None,
+        "creation_date": None,
+        "piece_length": None,
+        "piece_count": None,
+        "trackers": [],
+        "info_hash": extract_magnet_infohash(magnet_uri),
+    }
+
+
+async def inspect_jackett_torrent(
+    url: str,
+    *,
+    settings: Settings | None = None,
+    http_client: httpx.AsyncClient | None = None,
+) -> dict[str, Any]:
+    """Fetch a validated Jackett .torrent (or magnet redirect) and return parsed metadata."""
+    fetched = await fetch_jackett_torrent(url, settings=settings, http_client=http_client)
+    if fetched.magnet_uri is not None:
+        return inspect_magnet_uri(fetched.magnet_uri)
+    assert fetched.torrent_bytes is not None
+    return inspect_torrent_bytes(fetched.torrent_bytes)

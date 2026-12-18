@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 
 ClientType = Literal["qbittorrent", "transmission"]
 ItemStatus = Literal["queued", "duplicate", "failed"]
-TorrentAction = Literal["pause", "resume", "remove"]
+TorrentAction = Literal["pause", "resume", "recheck", "remove"]
 _ClientSessionKey = tuple[str, str, str]
 _TRANSPORT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.NetworkError)
 _TRANSMISSION_LABELS_MIN_RPC = 16
@@ -23,6 +23,12 @@ _TRANSMISSION_TORRENT_FIELDS = [
     "labels",
     "downloadDir",
     "error",
+    "uploadRatio",
+    "secondsSeeding",
+    "peersSendingToUs",
+    "peersGettingFromUs",
+    "addedDate",
+    "errorString",
 ]
 
 
@@ -116,11 +122,31 @@ class DownloadTorrentItem(BaseModel):
     category: str | None = None
     tags: list[str] = Field(default_factory=list)
     save_path: str | None = None
+    ratio: float | None = None
+    seeding_time: int | None = None
+    num_seeds: int | None = None
+    num_leechs: int | None = None
+    added_on: int | None = None
+    error_message: str | None = None
 
 
 class DownloadTorrentsResponse(BaseModel):
     client_id: str
     torrents: list[DownloadTorrentItem]
+    free_space_bytes: int | None = None
+    download_speed: int | None = None
+    upload_speed: int | None = None
+    alt_speed_enabled: bool | None = None
+
+
+class DownloadSpeedLimitRequest(BaseModel):
+    client_id: str | None = None
+    alt_speed_enabled: bool | None = None
+
+
+class DownloadSpeedLimitResponse(BaseModel):
+    client_id: str
+    alt_speed_enabled: bool
 
 
 class DownloadTorrentActionRequest(BaseModel):

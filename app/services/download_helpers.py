@@ -155,6 +155,35 @@ def _safe_int(value: Any, default: int = 0) -> int:
         return default
 
 
+def _safe_non_negative_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed >= 0 else None
+
+
+def _safe_non_negative_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num) or num < 0.0:
+        return None
+    return round(num, 4)
+
+
+def _safe_optional_str(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = _CONTROL_RE.sub("", value).strip()
+    return cleaned or None
+
+
 def normalize_qb_torrent(raw: dict[str, Any]) -> dict[str, Any] | None:
     """Normalize a qBittorrent /api/v2/torrents/info entry into the API response shape."""
     info_hash = str(raw.get("hash") or "").strip().lower()
@@ -178,6 +207,8 @@ def normalize_qb_torrent(raw: dict[str, Any]) -> dict[str, Any] | None:
     save_path = raw_save.strip() if isinstance(raw_save, str) and raw_save.strip() else None
 
     size = _safe_int(raw.get("size")) or _safe_int(raw.get("total_size"))
+    added_on = _safe_non_negative_int(raw.get("added_on"))
+    error_message = _safe_optional_str(raw.get("error_message")) or _safe_optional_str(raw.get("tracker_msg"))
 
     return {
         "info_hash": info_hash,
@@ -192,6 +223,12 @@ def normalize_qb_torrent(raw: dict[str, Any]) -> dict[str, Any] | None:
         "category": category,
         "tags": tags,
         "save_path": save_path,
+        "ratio": _safe_non_negative_float(raw.get("ratio")),
+        "seeding_time": _safe_non_negative_int(raw.get("seeding_time")),
+        "num_seeds": _safe_non_negative_int(raw.get("num_seeds")),
+        "num_leechs": _safe_non_negative_int(raw.get("num_leechs")),
+        "added_on": added_on if added_on and added_on > 0 else None,
+        "error_message": error_message,
     }
 
 
@@ -218,6 +255,7 @@ def normalize_transmission_torrent(raw: dict[str, Any]) -> dict[str, Any] | None
 
     raw_dir = raw.get("downloadDir")
     save_path = raw_dir.strip() if isinstance(raw_dir, str) and raw_dir.strip() else None
+    added_on = _safe_non_negative_int(raw.get("addedDate"))
 
     return {
         "info_hash": info_hash,
@@ -232,4 +270,10 @@ def normalize_transmission_torrent(raw: dict[str, Any]) -> dict[str, Any] | None
         "category": None,
         "tags": tags,
         "save_path": save_path,
+        "ratio": _safe_non_negative_float(raw.get("uploadRatio")),
+        "seeding_time": _safe_non_negative_int(raw.get("secondsSeeding")),
+        "num_seeds": _safe_non_negative_int(raw.get("peersSendingToUs")),
+        "num_leechs": _safe_non_negative_int(raw.get("peersGettingFromUs")),
+        "added_on": added_on if added_on and added_on > 0 else None,
+        "error_message": _safe_optional_str(raw.get("errorString")),
     }

@@ -11,6 +11,7 @@ from app.services.jackett_client import (
     circuit_breaker,
     reset_auth_failure_cooldown,
     reset_indexer_semaphore,
+    reset_indexer_test_locks,
 )
 
 TEST_APP_AUTH_TOKEN = "test-app-auth-token"
@@ -50,6 +51,7 @@ def hermetic_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Ite
     cache_module.reset_cache_state(reset_disk_cache=True)
     circuit_breaker.reset()
     reset_indexer_semaphore()
+    reset_indexer_test_locks()
     reset_auth_failure_cooldown()
     reset_refresh_cooldown()
     reset_download_client_state()
@@ -60,6 +62,7 @@ def hermetic_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Ite
     cache_module.reset_cache_state(reset_disk_cache=True)
     circuit_breaker.reset()
     reset_indexer_semaphore()
+    reset_indexer_test_locks()
     reset_auth_failure_cooldown()
     reset_refresh_cooldown()
     reset_download_client_state()

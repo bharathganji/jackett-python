@@ -169,6 +169,12 @@ def test_get_download_torrents_qbittorrent_and_errors(
         "category": "isos",
         "tags": ["linux", "64bit"],
         "save_path": "/downloads/isos",
+        "ratio": None,
+        "seeding_time": None,
+        "num_seeds": None,
+        "num_leechs": None,
+        "added_on": None,
+        "error_message": None,
     }
     assert data["torrents"][1]["state"] == "paused"
     assert data["torrents"][1]["eta"] is None
@@ -672,3 +678,195 @@ def test_get_download_torrents_handles_malformed_json_nonfinite_progress_and_ope
     assert parsed.client_id == "qbittorrent"
     assert len(parsed.torrents) == 1
     assert parsed.torrents[0].tags == ["iso", "fast"]
+
+
+# ---------------------------------------------------------------------------
+# Wave 9: Queue telemetry, graceful degradation, alt-speed limit, and recheck
+# ---------------------------------------------------------------------------
+
+
+def test_normalize_qb_and_transmission_extended_telemetry_fields() -> None:
+    from app.services.download_helpers import normalize_qb_torrent, normalize_transmission_torrent
+
+    qb = normalize_qb_torrent(
+        {
+            "hash": SAMPLE_HASH_A,
+            "name": "Debian ISO",
+            "state": "uploading",
+            "progress": 1.0,
+            "size": 1000,
+            "dlspeed": 0,
+            "upspeed": 500,
+            "eta": 8640000,
+            "ratio": 2.34567,
+            "seeding_time": 7200,
+            "num_seeds": 12,
+            "num_leechs": 3,
+            "added_on": 1700000000,
+            "tracker_msg": "Tracker error: unregistered",
+        }
+    )
+    assert qb is not None
+    assert qb["ratio"] == 2.3457
+    assert qb["seeding_time"] == 7200
+    assert qb["num_seeds"] == 12
+    assert qb["num_leechs"] == 3
+    assert qb["added_on"] == 1700000000
+    assert qb["error_message"] == "Tracker error: unregistered"
+
+    tr = normalize_transmission_torrent(
+        {
+            "hashString": SAMPLE_HASH_B,
+            "name": "Fedora ISO",
+            "status": 6,
+            "percentDone": 1.0,
+            "totalSize": 2000,
+            "rateDownload": 0,
+            "rateUpload": 800,
+            "eta": -1,
+            "uploadRatio": 1.5,
+            "secondsSeeding": 3600,
+            "peersSendingToUs": 0,
+            "peersGettingFromUs": 4,
+            "addedDate": 1700001234,
+            "errorString": "Disk full",
+        }
+    )
+    assert tr is not None
+    assert tr["ratio"] == 1.5
+    assert tr["seeding_time"] == 3600
+    assert tr["num_seeds"] == 0
+    assert tr["num_leechs"] == 4
+    assert tr["added_on"] == 1700001234
+    assert tr["error_message"] == "Disk full"
+
+
+def test_qb_telemetry_graceful_degradation_recheck_and_speed_limit(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("QBITTORRENT_URL", "http://qbittorrent:8080")
+    reset_settings_cache()
+
+    speed_mode = "0"
+    recheck_called = False
+
+    def qb_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal speed_mode, recheck_called
+        path = request.url.path
+        if path == "/api/v2/auth/login":
+            return httpx.Response(200, text="Ok.")
+        if path == "/api/v2/torrents/info":
+            return httpx.Response(
+                200, json=[{"hash": SAMPLE_HASH_A, "name": "ISO", "state": "downloading", "progress": 0.5}]
+            )
+        if path == "/api/v2/transfer/info":
+            return httpx.Response(200, json={"dl_info_speed": 1024, "up_info_speed": 256})
+        if path == "/api/v2/transfer/speedLimitsMode":
+            return httpx.Response(200, text=speed_mode)
+        if path == "/api/v2/sync/maindata":
+            # Simulate secondary endpoint failure -> graceful degradation (free_space_bytes=None)
+            return httpx.Response(500, text="Internal error")
+        if path == "/api/v2/transfer/toggleSpeedLimitsMode":
+            speed_mode = "1" if speed_mode == "0" else "0"
+            return httpx.Response(200, text="Ok.")
+        if path == "/api/v2/torrents/recheck":
+            recheck_called = True
+            return httpx.Response(200, text="Ok.")
+        return httpx.Response(404)
+
+    with patch(
+        "app.services.download_clients._create_download_http_client",
+        side_effect=lambda timeout: _mock_async_client(qb_handler),
+    ):
+        list_resp = client.get("/downloads/torrents", params={"client_id": "qbittorrent"}, headers=AUTH_HEADERS)
+        assert list_resp.status_code == 200
+        body = list_resp.json()
+        assert body["download_speed"] == 1024
+        assert body["upload_speed"] == 256
+        assert body["alt_speed_enabled"] is False
+        assert body.get("free_space_bytes") is None
+
+        # Toggle alt-speed (omitted -> toggles False to True)
+        toggle_resp = client.post("/downloads/speed-limit", json={"client_id": "qbittorrent"}, headers=AUTH_HEADERS)
+        assert toggle_resp.status_code == 200
+        assert toggle_resp.json() == {"client_id": "qbittorrent", "alt_speed_enabled": True}
+
+        # Explicit set to False
+        set_resp = client.post(
+            "/downloads/speed-limit",
+            json={"client_id": "qbittorrent", "alt_speed_enabled": False},
+            headers=AUTH_HEADERS,
+        )
+        assert set_resp.status_code == 200
+        assert set_resp.json() == {"client_id": "qbittorrent", "alt_speed_enabled": False}
+
+        # Recheck action
+        recheck_resp = client.post(
+            "/downloads/torrents/action",
+            json={"client_id": "qbittorrent", "hashes": [SAMPLE_HASH_A], "action": "recheck"},
+            headers=AUTH_HEADERS,
+        )
+        assert recheck_resp.status_code == 200
+        assert recheck_called is True
+
+
+def test_transmission_telemetry_recheck_and_speed_limit(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TRANSMISSION_URL", "http://transmission:9091/transmission/rpc")
+    reset_settings_cache()
+
+    alt_enabled = False
+    verify_called = False
+
+    def tr_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal alt_enabled, verify_called
+        payload = json.loads(request.content.decode("utf-8"))
+        method = payload.get("method")
+        if method == "torrent-get":
+            return httpx.Response(200, json={"result": "success", "arguments": {"torrents": []}})
+        if method == "session-stats":
+            return httpx.Response(
+                200, json={"result": "success", "arguments": {"downloadSpeed": 2048, "uploadSpeed": 512}}
+            )
+        if method == "session-get":
+            return httpx.Response(
+                200,
+                json={
+                    "result": "success",
+                    "arguments": {
+                        "alt-speed-enabled": alt_enabled,
+                        "download-dir": "/downloads",
+                        "download-dir-free-space": 999999999,
+                    },
+                },
+            )
+        if method == "session-set":
+            alt_enabled = bool(payload["arguments"]["alt-speed-enabled"])
+            return httpx.Response(200, json={"result": "success", "arguments": {}})
+        if method == "torrent-verify":
+            verify_called = True
+            return httpx.Response(200, json={"result": "success", "arguments": {}})
+        return httpx.Response(404)
+
+    with patch(
+        "app.services.download_clients._create_download_http_client",
+        side_effect=lambda timeout: _mock_async_client(tr_handler),
+    ):
+        list_resp = client.get("/downloads/torrents", params={"client_id": "transmission"}, headers=AUTH_HEADERS)
+        assert list_resp.status_code == 200
+        body = list_resp.json()
+        assert body["download_speed"] == 2048
+        assert body["upload_speed"] == 512
+        assert body["alt_speed_enabled"] is False
+        assert body["free_space_bytes"] == 999999999
+
+        toggle_resp = client.post("/downloads/speed-limit", json={"client_id": "transmission"}, headers=AUTH_HEADERS)
+        assert toggle_resp.status_code == 200
+        assert toggle_resp.json() == {"client_id": "transmission", "alt_speed_enabled": True}
+
+        recheck_resp = client.post(
+            "/downloads/torrents/action",
+            json={"client_id": "transmission", "hashes": [SAMPLE_HASH_A], "action": "recheck"},
+            headers=AUTH_HEADERS,
+        )
+        assert recheck_resp.status_code == 200
+        assert verify_called is True

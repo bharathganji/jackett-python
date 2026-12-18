@@ -12,10 +12,20 @@ from app.services.torznab import IndexerSearchCapabilities
 logger = logging.getLogger(__name__)
 
 
+class IndexerSubcategory(TypedDict):
+    id: int
+    name: str
+    group: str
+
+
 class DetailedIndexer(TypedDict):
     id: str
     site_link: str
     categories: list[str]
+    subcategories: NotRequired[list[IndexerSubcategory]]
+    tags: NotRequired[list[str]]
+    language: NotRequired[str | None]
+    description: NotRequired[str | None]
     name: NotRequired[str]
     type: NotRequired[str]
     last_error: NotRequired[str]
@@ -24,7 +34,7 @@ class DetailedIndexer(TypedDict):
 
 CACHE_DIR = os.path.join(os.getcwd(), "cache_dir")
 CACHE_KEY = "configured_indexers"
-CACHE_KEY_DETAILED = "configured_indexers_detailed_v5"
+CACHE_KEY_DETAILED = "configured_indexers_detailed_v6"
 CACHE_KEY_COOKIE = "jackett_cookie"
 CACHE_DURATION = 86400  # seconds (24 hours)
 CACHE_COOKIE_DURATION = 1209600  # seconds (14 days)
