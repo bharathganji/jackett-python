@@ -43,11 +43,11 @@ class IndexerExecutionBudget:
     def remaining_budget(self, now: float) -> float:
         remaining = self.search_deadline - now
         if self.active_deadline is not None:
-            remaining = min(remaining, self.active_deadline - now)
+            remaining = min(remaining, self.total_timeout, self.active_deadline - now)
         return remaining
 
     def compute_request_timeout(self, request_timeout: float, now: float) -> float:
-        return min(request_timeout, self.remaining_budget(now))
+        return min(request_timeout, self.total_timeout, self.remaining_budget(now))
 
 
 def reset_auth_failure_cooldown() -> None:

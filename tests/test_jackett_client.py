@@ -674,6 +674,23 @@ async def test_per_indexer_total_timeout_budget_clamps_and_skips_retries(monkeyp
     assert recorded_timeouts[0] <= 0.08
 
 
+def test_indexer_execution_budget_clamps_monotonic_float64_rounding() -> None:
+    from app.services.auth import IndexerExecutionBudget
+
+    # Pick a monotonic clock value where (now + 0.08) - now rounds up above 0.08 in IEEE-754 float64
+    now = 128.0
+    total_timeout = 0.08
+    assert (now + total_timeout) - now > total_timeout
+
+    budget = IndexerExecutionBudget(total_timeout=total_timeout, search_deadline=now + 30.0)
+    # Before admission, queue wait budget still respects search_deadline (> total_timeout)
+    assert budget.remaining_budget(now) == pytest.approx(30.0)
+
+    budget.mark_admitted(now)
+    assert budget.remaining_budget(now) <= total_timeout
+    assert budget.compute_request_timeout(30.0, now) <= total_timeout
+
+
 @pytest.mark.asyncio
 async def test_circuit_breaker_opens_skips_and_recovers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CIRCUIT_BREAKER_FAILURE_THRESHOLD", "2")
