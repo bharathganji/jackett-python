@@ -11,9 +11,12 @@ from app.config import Settings
 from app.services.download_clients.config import _client_info
 from app.services.download_clients.http import (
     _acquire_download_http_client,
+    _acquire_lock_with_deadline,
     _failed_item,
     _get_transmission_session_state,
     _remaining_budget,
+    _require_budget,
+    _run_primary_with_telemetry,
 )
 from app.services.download_clients.schemas import (
     _TRANSMISSION_LABELS_MIN_RPC,
@@ -40,6 +43,12 @@ from app.services.torrent_proxy import (
 
 logger = logging.getLogger(__name__)
 
+_TRANSMISSION_LABELS_CACHE_TTL_SECONDS = 30.0
+
+
+def _b64encode_ascii(payload: bytes) -> str:
+    return base64.b64encode(payload).decode("ascii")
+
 
 def _transmission_auth(cfg: _ConfiguredClient) -> httpx.BasicAuth | None:
     if cfg.username or cfg.password:
@@ -54,17 +63,25 @@ async def _transmission_post(
     headers: dict[str, str],
     *,
     timeout: float | None = None,
+    deadline: float | None = None,
 ) -> httpx.Response:
     auth = _transmission_auth(cfg)
     if auth is not None and not is_secure_url(cfg.url):
         logger.warning("Refusing to send Transmission credentials over an insecure URL")
         raise DownloadClientConfigError("Refusing to send Transmission credentials over an insecure URL")
 
+    effective_timeout = timeout
+    if deadline is not None:
+        cap = timeout if timeout is not None else max(0.001, deadline - time.monotonic())
+        effective_timeout = _require_budget(deadline, cap)
+
     kwargs: dict[str, Any] = {"json": payload, "headers": headers}
     if auth is not None:
         kwargs["auth"] = auth
-    if timeout is not None:
-        kwargs["timeout"] = timeout
+    if effective_timeout is not None:
+        kwargs["timeout"] = effective_timeout
+        async with asyncio.timeout(effective_timeout):
+            return await client.post(cfg.url, **kwargs)
     return await client.post(cfg.url, **kwargs)
 
 
@@ -75,18 +92,19 @@ async def _transmission_rpc_call(
     session_id: str | None,
     *,
     timeout: float | None = None,
+    deadline: float | None = None,
 ) -> tuple[httpx.Response, str | None]:
     """Perform a Transmission RPC call, transparently handling the 409 X-Transmission-Session-Id handshake."""
     headers: dict[str, str] = {}
     if session_id:
         headers["X-Transmission-Session-Id"] = session_id
 
-    response = await _transmission_post(client, cfg, payload, headers, timeout=timeout)
+    response = await _transmission_post(client, cfg, payload, headers, timeout=timeout, deadline=deadline)
     if response.status_code == 409:
         new_session_id = response.headers.get("X-Transmission-Session-Id")
         if new_session_id:
             headers["X-Transmission-Session-Id"] = new_session_id
-            response = await _transmission_post(client, cfg, payload, headers, timeout=timeout)
+            response = await _transmission_post(client, cfg, payload, headers, timeout=timeout, deadline=deadline)
             return response, new_session_id
     return response, session_id
 
@@ -98,16 +116,28 @@ async def _transmission_rpc_call_shared(
     state: _TransmissionSessionState,
     *,
     timeout: float | None = None,
+    deadline: float | None = None,
 ) -> httpx.Response:
     """Execute a Transmission RPC call while coordinating cached/rotated 409 session handshakes."""
     current_session_id = state.session_id
     if current_session_id is None:
-        async with state.lock:
-            if state.session_id is None:
-                response, new_session_id = await _transmission_rpc_call(client, cfg, payload, None, timeout=timeout)
-                state.session_id = new_session_id
-                return response
-            current_session_id = state.session_id
+        if deadline is not None:
+            cap = timeout if timeout is not None else max(0.001, deadline - time.monotonic())
+            async with _acquire_lock_with_deadline(state.lock, deadline, cap):
+                if state.session_id is None:
+                    response, new_session_id = await _transmission_rpc_call(
+                        client, cfg, payload, None, timeout=timeout, deadline=deadline
+                    )
+                    state.session_id = new_session_id
+                    return response
+                current_session_id = state.session_id
+        else:
+            async with state.lock:
+                if state.session_id is None:
+                    response, new_session_id = await _transmission_rpc_call(client, cfg, payload, None, timeout=timeout)
+                    state.session_id = new_session_id
+                    return response
+                current_session_id = state.session_id
 
     response = await _transmission_post(
         client,
@@ -115,6 +145,7 @@ async def _transmission_rpc_call_shared(
         payload,
         {"X-Transmission-Session-Id": current_session_id},
         timeout=timeout,
+        deadline=deadline,
     )
     if response.status_code != 409:
         return response
@@ -134,6 +165,7 @@ async def _transmission_rpc_call_shared(
         payload,
         {"X-Transmission-Session-Id": retry_session_id},
         timeout=timeout,
+        deadline=deadline,
     )
 
 
@@ -142,7 +174,11 @@ async def _transmission_fetch_labels_best_effort(
     cfg: _ConfiguredClient,
     state: _TransmissionSessionState,
     timeout: float,
+    *,
+    deadline: float | None = None,
 ) -> list[str]:
+    if time.monotonic() < state.labels_cached_until:
+        return list(state.cached_labels)
     try:
         response = await _transmission_rpc_call_shared(
             client,
@@ -150,6 +186,7 @@ async def _transmission_fetch_labels_best_effort(
             {"method": "torrent-get", "arguments": {"fields": ["labels"]}},
             state,
             timeout=timeout,
+            deadline=deadline,
         )
         if response.status_code != 200:
             return []
@@ -165,43 +202,83 @@ async def _transmission_fetch_labels_best_effort(
                 for lbl in entry["labels"]:
                     if isinstance(lbl, str) and lbl.strip():
                         labels.add(lbl.strip())
-        return sorted(labels)
+        sorted_labels = sorted(labels)
+        state.cached_labels = sorted_labels
+        state.labels_cached_until = time.monotonic() + _TRANSMISSION_LABELS_CACHE_TTL_SECONDS
+        return list(sorted_labels)
     except Exception:  # noqa: BLE001
         return []
 
 
+def _parse_transmission_probe_session(
+    response: httpx.Response,
+    state: _TransmissionSessionState,
+) -> tuple[bool, bool, str | None]:
+    if response.status_code != 200:
+        return False, False, None
+    data = response.json()
+    if not isinstance(data, dict) or data.get("result") != "success":
+        return False, False, None
+    raw_args = data.get("arguments")
+    args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
+    raw_rpc = args.get("rpc-version")
+    rpc_version = raw_rpc if isinstance(raw_rpc, int) and not isinstance(raw_rpc, bool) else 0
+    state.rpc_version = rpc_version
+    supports_tags = rpc_version >= _TRANSMISSION_LABELS_MIN_RPC
+    raw_download_dir = args.get("download-dir")
+    default_save_path = (
+        raw_download_dir.strip() if isinstance(raw_download_dir, str) and raw_download_dir.strip() else None
+    )
+    return True, supports_tags, default_save_path
+
+
 async def _probe_transmission(cfg: _ConfiguredClient, timeout: float) -> DownloadClientInfo:
+    deadline = time.monotonic() + timeout
+    session_payload = {"method": "session-get", "arguments": {"fields": ["rpc-version", "download-dir"]}}
     try:
         async with _acquire_download_http_client(timeout, client_type="transmission") as client:
             state = _get_transmission_session_state(cfg)
-            response = await _transmission_rpc_call_shared(
-                client,
-                cfg,
-                {"method": "session-get"},
-                state,
-                timeout=timeout,
+            warm_parallel = (
+                state.session_id is not None
+                and state.rpc_version is not None
+                and state.rpc_version >= _TRANSMISSION_LABELS_MIN_RPC
+                and time.monotonic() >= state.labels_cached_until
             )
-            if response.status_code != 200:
-                return _client_info(cfg, reachable=False, categories=[])
-            data = response.json()
-            reachable = isinstance(data, dict) and data.get("result") == "success"
-            if not reachable:
-                return _client_info(cfg, reachable=False, categories=[])
+            if warm_parallel:
+                remaining = _remaining_budget(deadline, timeout)
+                if remaining is None:
+                    return _client_info(cfg, reachable=False, categories=[])
+                response, gathered_labels = await asyncio.wait_for(
+                    asyncio.gather(
+                        _transmission_rpc_call_shared(
+                            client, cfg, session_payload, state, timeout=remaining, deadline=deadline
+                        ),
+                        _transmission_fetch_labels_best_effort(client, cfg, state, remaining, deadline=deadline),
+                    ),
+                    timeout=remaining,
+                )
+                reachable, supports_tags, default_save_path = _parse_transmission_probe_session(response, state)
+                if not reachable:
+                    return _client_info(cfg, reachable=False, categories=[])
+                available_tags = gathered_labels if supports_tags else []
+            else:
+                remaining = _remaining_budget(deadline, timeout)
+                if remaining is None:
+                    return _client_info(cfg, reachable=False, categories=[])
+                response = await _transmission_rpc_call_shared(
+                    client, cfg, session_payload, state, timeout=remaining, deadline=deadline
+                )
+                reachable, supports_tags, default_save_path = _parse_transmission_probe_session(response, state)
+                if not reachable:
+                    return _client_info(cfg, reachable=False, categories=[])
+                labels_remaining = _remaining_budget(deadline, timeout)
+                if supports_tags and labels_remaining is not None:
+                    available_tags = await _transmission_fetch_labels_best_effort(
+                        client, cfg, state, labels_remaining, deadline=deadline
+                    )
+                else:
+                    available_tags = []
 
-            raw_args = data.get("arguments")
-            args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
-            raw_rpc = args.get("rpc-version")
-            rpc_version = raw_rpc if isinstance(raw_rpc, int) and not isinstance(raw_rpc, bool) else 0
-            state.rpc_version = rpc_version
-            supports_tags = rpc_version >= _TRANSMISSION_LABELS_MIN_RPC
-
-            raw_download_dir = args.get("download-dir")
-            default_save_path = (
-                raw_download_dir.strip() if isinstance(raw_download_dir, str) and raw_download_dir.strip() else None
-            )
-            available_tags = (
-                await _transmission_fetch_labels_best_effort(client, cfg, state, timeout) if supports_tags else []
-            )
             return _client_info(
                 cfg,
                 reachable=True,
@@ -220,11 +297,20 @@ async def _transmission_supports_labels(
     cfg: _ConfiguredClient,
     state: _TransmissionSessionState,
     timeout: float,
+    *,
+    deadline: float | None = None,
 ) -> bool:
     if state.rpc_version is not None:
         return state.rpc_version >= _TRANSMISSION_LABELS_MIN_RPC
     try:
-        response = await _transmission_rpc_call_shared(client, cfg, {"method": "session-get"}, state, timeout=timeout)
+        response = await _transmission_rpc_call_shared(
+            client,
+            cfg,
+            {"method": "session-get", "arguments": {"fields": ["rpc-version"]}},
+            state,
+            timeout=timeout,
+            deadline=deadline,
+        )
         if response.status_code != 200:
             return False
         body = response.json()
@@ -267,7 +353,10 @@ async def _prepare_transmission_arguments(
         return arguments
 
     assert fetched.torrent_bytes is not None
-    arguments["metainfo"] = base64.b64encode(fetched.torrent_bytes).decode("ascii")
+    if len(fetched.torrent_bytes) >= settings.TORRENT_BENCODE_PROCESS_POOL_MIN_BYTES:
+        arguments["metainfo"] = await asyncio.to_thread(_b64encode_ascii, fetched.torrent_bytes)
+    else:
+        arguments["metainfo"] = _b64encode_ascii(fetched.torrent_bytes)
     return arguments
 
 
@@ -331,6 +420,11 @@ async def _transmission_submit_item(
         return _failed_item(item, "Failed to submit torrent to Transmission")
 
 
+def _resolve_transmission_item_labels(item: _ValidatedItem, default_tags: list[str]) -> list[str]:
+    raw_tags = list(item.tags) if item.tags is not None else default_tags
+    return [tag.strip() for tag in raw_tags if tag.strip()]
+
+
 async def _send_batch_transmission(
     cfg: _ConfiguredClient,
     items: list[_ValidatedItem],
@@ -344,27 +438,50 @@ async def _send_batch_transmission(
     state = _get_transmission_session_state(cfg)
     deadline = time.monotonic() + settings.DOWNLOAD_BATCH_DEADLINE_SECONDS
     abort_event = asyncio.Event()
-    cleaned_tags = [tag.strip() for tag in tags if tag.strip()]
+    per_item_labels = [_resolve_transmission_item_labels(item, tags) for item in items]
+    any_labels = any(bool(labels) for labels in per_item_labels)
 
     async def _submit_with_limit(
         client: httpx.AsyncClient,
-        effective_labels: list[str],
         item: _ValidatedItem,
+        item_labels: list[str],
     ) -> DownloadItemResult:
+        item_paused = item.paused if item.paused is not None else paused
+        item_save_path = item.save_path if item.save_path is not None else save_path
         async with semaphore:
             return await _transmission_submit_item(
-                client, cfg, item, paused, effective_labels, save_path, state, settings, deadline, abort_event
+                client,
+                cfg,
+                item,
+                item_paused,
+                item_labels,
+                item_save_path,
+                state,
+                settings,
+                deadline,
+                abort_event,
             )
 
     async with _acquire_download_http_client(
         settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS, client_type="transmission"
     ) as client:
-        effective_labels: list[str] = []
-        if cleaned_tags:
+        labels_supported = False
+        if any_labels:
             probe_timeout = _remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
-            if probe_timeout is not None and await _transmission_supports_labels(client, cfg, state, probe_timeout):
-                effective_labels = cleaned_tags
-        results = await asyncio.gather(*(_submit_with_limit(client, effective_labels, item) for item in items))
+            if probe_timeout is not None:
+                labels_supported = await _transmission_supports_labels(
+                    client, cfg, state, probe_timeout, deadline=deadline
+                )
+
+        if labels_supported:
+            state.labels_cached_until = 0.0
+
+        results = await asyncio.gather(
+            *(
+                _submit_with_limit(client, item, item_labels if labels_supported else [])
+                for item, item_labels in zip(items, per_item_labels, strict=True)
+            )
+        )
         return list(results)
 
 
@@ -383,6 +500,8 @@ async def _transmission_fetch_stats_best_effort(
     cfg: _ConfiguredClient,
     state: _TransmissionSessionState,
     timeout: float,
+    *,
+    deadline: float | None = None,
 ) -> tuple[int | None, int | None]:
     try:
         response = await _transmission_rpc_call_shared(
@@ -391,6 +510,7 @@ async def _transmission_fetch_stats_best_effort(
             {"method": "session-stats"},
             state,
             timeout=timeout,
+            deadline=deadline,
         )
         if response.status_code != 200:
             return None, None
@@ -413,6 +533,8 @@ async def _transmission_fetch_session_telemetry_best_effort(
     cfg: _ConfiguredClient,
     state: _TransmissionSessionState,
     timeout: float,
+    *,
+    deadline: float | None = None,
 ) -> tuple[bool | None, int | None]:
     try:
         response = await _transmission_rpc_call_shared(
@@ -421,6 +543,7 @@ async def _transmission_fetch_session_telemetry_best_effort(
             {"method": "session-get", "arguments": {"fields": ["alt-speed-enabled", "download-dir-free-space"]}},
             state,
             timeout=timeout,
+            deadline=deadline,
         )
         if response.status_code != 200:
             return None, None
@@ -457,18 +580,26 @@ async def _list_transmission_torrents_with_telemetry(
     cfg: _ConfiguredClient,
     timeout: float,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    deadline = time.monotonic() + timeout
     async with _acquire_download_http_client(timeout, client_type="transmission") as client:
         state = _get_transmission_session_state(cfg)
-        response, speeds, session_telemetry = await asyncio.gather(
+        response, telemetry_vals = await _run_primary_with_telemetry(
             _transmission_rpc_call_shared(
                 client,
                 cfg,
                 {"method": "torrent-get", "arguments": {"fields": _TRANSMISSION_TORRENT_FIELDS}},
                 state,
                 timeout=timeout,
+                deadline=deadline,
             ),
-            _transmission_fetch_stats_best_effort(client, cfg, state, timeout),
-            _transmission_fetch_session_telemetry_best_effort(client, cfg, state, timeout),
+            [
+                (_transmission_fetch_stats_best_effort(client, cfg, state, timeout, deadline=deadline), (None, None)),
+                (
+                    _transmission_fetch_session_telemetry_best_effort(client, cfg, state, timeout, deadline=deadline),
+                    (None, None),
+                ),
+            ],
+            deadline=deadline,
         )
         if response.status_code != 200:
             raise DownloadClientUpstreamError(
@@ -493,8 +624,8 @@ async def _list_transmission_torrents_with_telemetry(
                 if normalized is not None:
                     torrents.append(normalized)
 
-        dl_speed, up_speed = speeds
-        alt_speed_enabled, free_space_bytes = session_telemetry
+        dl_speed, up_speed = telemetry_vals[0]
+        alt_speed_enabled, free_space_bytes = telemetry_vals[1]
         telemetry = _build_transmission_telemetry(free_space_bytes, dl_speed, up_speed, alt_speed_enabled)
         return torrents, telemetry
 
@@ -509,46 +640,52 @@ async def _transmission_set_speed_limit(
     alt_speed_enabled: bool | None,
     timeout: float,
 ) -> bool:
+    deadline = time.monotonic() + timeout
     async with _acquire_download_http_client(timeout, client_type="transmission") as client:
         state = _get_transmission_session_state(cfg)
-        target_enabled = alt_speed_enabled
-        if target_enabled is None:
-            get_resp = await _transmission_rpc_call_shared(
+        async with _acquire_lock_with_deadline(state.speed_limit_lock, deadline, timeout):
+            target_enabled = alt_speed_enabled
+            if target_enabled is None:
+                get_resp = await _transmission_rpc_call_shared(
+                    client,
+                    cfg,
+                    {"method": "session-get", "arguments": {"fields": ["alt-speed-enabled"]}},
+                    state,
+                    timeout=timeout,
+                    deadline=deadline,
+                )
+                if get_resp.status_code != 200:
+                    raise DownloadClientUpstreamError(
+                        f"Transmission returned HTTP {get_resp.status_code} while reading speed limit",
+                        status_code=502,
+                    )
+                get_body = get_resp.json()
+                if not isinstance(get_body, dict) or get_body.get("result") != "success":
+                    raise DownloadClientUpstreamError("Transmission rejected session-get request", status_code=502)
+                raw_current = get_body.get("arguments", {}).get("alt-speed-enabled")
+                if not isinstance(raw_current, bool):
+                    raise DownloadClientUpstreamError(
+                        "Invalid alt-speed-enabled value from Transmission", status_code=502
+                    )
+                target_enabled = not raw_current
+
+            set_resp = await _transmission_rpc_call_shared(
                 client,
                 cfg,
-                {"method": "session-get", "arguments": {"fields": ["alt-speed-enabled"]}},
+                {"method": "session-set", "arguments": {"alt-speed-enabled": target_enabled}},
                 state,
                 timeout=timeout,
+                deadline=deadline,
             )
-            if get_resp.status_code != 200:
+            if set_resp.status_code != 200:
                 raise DownloadClientUpstreamError(
-                    f"Transmission returned HTTP {get_resp.status_code} while reading speed limit",
+                    f"Transmission returned HTTP {set_resp.status_code} while setting speed limit",
                     status_code=502,
                 )
-            get_body = get_resp.json()
-            if not isinstance(get_body, dict) or get_body.get("result") != "success":
-                raise DownloadClientUpstreamError("Transmission rejected session-get request", status_code=502)
-            raw_current = get_body.get("arguments", {}).get("alt-speed-enabled")
-            if not isinstance(raw_current, bool):
-                raise DownloadClientUpstreamError("Invalid alt-speed-enabled value from Transmission", status_code=502)
-            target_enabled = not raw_current
-
-        set_resp = await _transmission_rpc_call_shared(
-            client,
-            cfg,
-            {"method": "session-set", "arguments": {"alt-speed-enabled": target_enabled}},
-            state,
-            timeout=timeout,
-        )
-        if set_resp.status_code != 200:
-            raise DownloadClientUpstreamError(
-                f"Transmission returned HTTP {set_resp.status_code} while setting speed limit",
-                status_code=502,
-            )
-        set_body = set_resp.json()
-        if not isinstance(set_body, dict) or set_body.get("result") != "success":
-            raise DownloadClientUpstreamError("Transmission rejected session-set request", status_code=502)
-        return target_enabled
+            set_body = set_resp.json()
+            if not isinstance(set_body, dict) or set_body.get("result") != "success":
+                raise DownloadClientUpstreamError("Transmission rejected session-set request", status_code=502)
+            return target_enabled
 
 
 async def _transmission_perform_action(
@@ -558,6 +695,7 @@ async def _transmission_perform_action(
     delete_files: bool,
     timeout: float,
 ) -> None:
+    deadline = time.monotonic() + timeout
     if action == "pause":
         payload: dict[str, Any] = {"method": "torrent-stop", "arguments": {"ids": hashes}}
     elif action == "resume":
@@ -569,7 +707,7 @@ async def _transmission_perform_action(
 
     async with _acquire_download_http_client(timeout, client_type="transmission") as client:
         state = _get_transmission_session_state(cfg)
-        response = await _transmission_rpc_call_shared(client, cfg, payload, state, timeout=timeout)
+        response = await _transmission_rpc_call_shared(client, cfg, payload, state, timeout=timeout, deadline=deadline)
         if response.status_code != 200:
             raise DownloadClientUpstreamError(
                 f"Transmission returned HTTP {response.status_code} for {action} action",

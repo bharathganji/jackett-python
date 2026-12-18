@@ -29,7 +29,7 @@ from app.api.streaming import (
     single_indexer_event_generator,
 )
 from app.config import Settings
-from app.services.jackett_client import test_jackett_indexer
+from app.services.jackett_client import JackettAuthError, test_jackett_indexer
 from app.services.resilience import CircuitBreaker, circuit_breaker
 
 logger = logging.getLogger(__name__)
@@ -99,11 +99,17 @@ async def _handle_test_indexer(
             detail=f"Indexer '{validated_indexer_id}' not found or not configured",
         )
 
-    ok, latency_ms, error_msg = await test_jackett_indexer(
-        validated_indexer_id,
-        jackett_cookie,
-        settings=settings,
-    )
+    try:
+        ok, latency_ms, error_msg = await test_jackett_indexer(
+            validated_indexer_id,
+            jackett_cookie,
+            settings=settings,
+        )
+    except JackettAuthError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="Authentication failed with Jackett API",
+        ) from exc
     active_cb = _resolve_circuit_breaker(request)
     if ok:
         active_cb.record_success(validated_indexer_id)

@@ -1,10 +1,9 @@
 import asyncio
 import json
 import logging
-import multiprocessing
 import time
 from collections.abc import Awaitable, Callable
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import BrokenExecutor, ProcessPoolExecutor
 from typing import Any
 
 import httpx
@@ -27,8 +26,16 @@ from app.services.cache import (
     DetailedIndexer,
     IndexerSubcategory,
     get_indexer_search_capabilities_from_cache,
+    is_browse_backend_unsupported_in_cache,
     is_torznab_query_unsupported_in_cache,
+    record_browse_backend_unsupported_in_cache,
     record_torznab_unsupported_in_cache,
+)
+from app.services.cpu_pool import (
+    close_cpu_pool,
+    get_active_cpu_pool,
+    init_cpu_pool,
+    run_in_cpu_pool_with_fallback,
 )
 from app.services.http_client import (
     close_http_client,
@@ -81,31 +88,26 @@ def _get_indexer_test_lock(indexer_id: str) -> asyncio.Lock:
 
 
 def init_torznab_xml_pool(settings: Settings | None = None) -> ProcessPoolExecutor | None:
-    """Initialize a bounded, fork-safe ProcessPoolExecutor for CPU-bound Torznab XML parsing."""
+    """Initialize a bounded, fork-safe ProcessPoolExecutor for CPU-bound Torznab XML and bencode parsing."""
     global _torznab_xml_pool
-    current = settings or get_settings()
-    workers = current.TORZNAB_XML_PARSE_WORKERS
-    if workers <= 0:
-        return None
-    if _torznab_xml_pool is not None:
-        return _torznab_xml_pool
-    mp_context = multiprocessing.get_context("spawn")
-    _torznab_xml_pool = ProcessPoolExecutor(max_workers=workers, mp_context=mp_context)
-    return _torznab_xml_pool
+    pool = init_cpu_pool(settings)
+    _torznab_xml_pool = pool
+    return pool
 
 
 def get_torznab_xml_pool() -> ProcessPoolExecutor | None:
     """Return the active Torznab XML ProcessPoolExecutor if initialized."""
+    active = get_active_cpu_pool()
+    if active is not None:
+        return active
     return _torznab_xml_pool
 
 
 def close_torznab_xml_pool() -> None:
     """Shut down and clear the Torznab XML ProcessPoolExecutor cleanly."""
     global _torznab_xml_pool
-    pool = _torznab_xml_pool
     _torznab_xml_pool = None
-    if pool is not None:
-        pool.shutdown(wait=True, cancel_futures=True)
+    close_cpu_pool()
 
 
 # Constants for error messages
@@ -458,7 +460,10 @@ async def test_jackett_indexer(
     base_url = current_settings.JACKETT_API_URL.rstrip("/")
     api_key = current_settings.API_KEY
     if not is_secure_url(base_url):
-        return False, 0.0, "Insecure JACKETT_API_URL: HTTPS or localhost is required"
+        raise HTTPException(
+            status_code=400,
+            detail="Insecure JACKETT_API_URL: HTTPS or localhost is required",
+        )
 
     cookie = jackett_cookie.strip()
     url = f"{base_url}/api/v2.0/indexers/{indexer_id.strip()}/test"
@@ -506,9 +511,8 @@ async def test_jackett_indexer(
             safe_detail = sanitize_error_text(raw_detail, api_key=api_key, base_url=base_url)
             error_msg = safe_detail or f"Upstream indexer test failed (HTTP {response.status_code})"
             return False, latency_ms, error_msg
-        except JackettAuthError:
-            latency_ms = round((time.monotonic() - started) * 1000.0, 1)
-            return False, latency_ms, "Authentication failed with Jackett API"
+        except (HTTPException, JackettAuthError):
+            raise
         except httpx.TimeoutException:
             latency_ms = round((time.monotonic() - started) * 1000.0, 1)
             return False, latency_ms, "Timeout testing upstream indexer"
@@ -652,6 +656,85 @@ async def _execute_indexer_fetch(
         )
 
 
+def _normalize_browse_category_scope(categories: list[str] | None) -> tuple[str, ...]:
+    if not categories:
+        return ()
+    return tuple(sorted({c.strip() for c in categories if c and c.strip()}))
+
+
+async def _fetch_browse_torznab_fallback(
+    indexer_id: str,
+    jackett_cookie: str,
+    category_scope: tuple[str, ...],
+    *,
+    client: httpx.AsyncClient | None = None,
+    categories: list[str] | None = None,
+    search_deadline: float | None = None,
+) -> list[dict[str, Any]]:
+    try:
+        return await _fetch_torznab_results_from_jackett(
+            indexer_id,
+            "",
+            jackett_cookie,
+            StructuredSearchParams(),
+            client=client,
+            categories=categories,
+            search_deadline=search_deadline,
+        )
+    except TorznabUnsupportedError as exc:
+        cache_scope = () if exc.is_function_level else category_scope
+        record_browse_backend_unsupported_in_cache(indexer_id, "torznab", cache_scope)
+        return []
+
+
+def _check_browse_negative_cache(
+    indexer_id: str,
+    cleaned_query: str,
+    category_scope: tuple[str, ...],
+    *,
+    force: bool,
+) -> str | None:
+    """Return 'empty' if both backends are negatively cached, 'torznab' if only JSON is cached, else None."""
+    if cleaned_query or force:
+        return None
+    json_neg = is_browse_backend_unsupported_in_cache(indexer_id, "json", category_scope)
+    if not json_neg:
+        return None
+    if is_browse_backend_unsupported_in_cache(indexer_id, "torznab", category_scope):
+        return "empty"
+    return "torznab"
+
+
+async def _handle_browse_json_status_error(
+    exc: httpx.HTTPStatusError,
+    indexer_id: str,
+    jackett_cookie: str,
+    category_scope: tuple[str, ...],
+    *,
+    client: httpx.AsyncClient | None,
+    categories: list[str] | None,
+    search_deadline: float | None,
+    force: bool,
+) -> list[dict[str, Any]]:
+    json_scope = () if exc.response.status_code == 501 else category_scope
+    record_browse_backend_unsupported_in_cache(indexer_id, "json", json_scope)
+    if not force and is_browse_backend_unsupported_in_cache(indexer_id, "torznab", category_scope):
+        return []
+    logger.info(
+        "JSON queryless browse rejected by indexer %r (HTTP %s); falling back to Torznab XML browse",
+        indexer_id,
+        exc.response.status_code,
+    )
+    return await _fetch_browse_torznab_fallback(
+        indexer_id,
+        jackett_cookie,
+        category_scope,
+        client=client,
+        categories=categories,
+        search_deadline=search_deadline,
+    )
+
+
 async def _fetch_results_from_jackett(
     indexer_id: str,
     query: str,
@@ -660,21 +743,38 @@ async def _fetch_results_from_jackett(
     categories: list[str] | None = None,
     *,
     search_deadline: float | None = None,
+    force: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Fetch results from the Jackett API for a single indexer with bounded retries,
     per-attempt concurrency semaphore acquisition, and a post-acquire per-indexer timeout budget.
-    Supports queryless browse mode by omitting `Query` when empty, with graceful Torznab fallback.
+    Supports queryless browse mode by omitting `Query` when empty, with graceful Torznab fallback
+    and in-memory negative caching.
     """
     if not indexer_id or not indexer_id.strip():
         raise ValueError("Invalid indexer_id provided")
     if not jackett_cookie or not jackett_cookie.strip():
         raise ValueError("Invalid jackett_cookie provided")
 
+    cleaned_query = query.strip() if isinstance(query, str) else ""
+    category_scope = _normalize_browse_category_scope(categories) if not cleaned_query else ()
+
+    cached_action = _check_browse_negative_cache(indexer_id, cleaned_query, category_scope, force=force)
+    if cached_action == "empty":
+        return []
+    if cached_action == "torznab":
+        return await _fetch_browse_torznab_fallback(
+            indexer_id,
+            jackett_cookie,
+            category_scope,
+            client=client,
+            categories=categories,
+            search_deadline=search_deadline,
+        )
+
     current_settings = get_settings()
     base_url = current_settings.JACKETT_API_URL.rstrip("/")
     cookie = jackett_cookie.strip()
-    cleaned_query = query.strip() if isinstance(query, str) else ""
     url = f"{base_url}/api/v2.0/indexers/{indexer_id.strip()}/results"
     params: dict[str, Any] = {"apikey": current_settings.API_KEY}
     if cleaned_query:
@@ -711,23 +811,16 @@ async def _fetch_results_from_jackett(
         )
     except httpx.HTTPStatusError as exc:
         if not cleaned_query and exc.response.status_code in (400, 501):
-            logger.info(
-                "JSON queryless browse rejected by indexer %r (HTTP %s); falling back to Torznab XML browse",
+            return await _handle_browse_json_status_error(
+                exc,
                 indexer_id,
-                exc.response.status_code,
+                jackett_cookie,
+                category_scope,
+                client=client,
+                categories=categories,
+                search_deadline=search_deadline,
+                force=force,
             )
-            try:
-                return await _fetch_torznab_results_from_jackett(
-                    indexer_id,
-                    "",
-                    jackett_cookie,
-                    StructuredSearchParams(),
-                    client=client,
-                    categories=categories,
-                    search_deadline=search_deadline,
-                )
-            except TorznabUnsupportedError:
-                return []
         raise
 
 
@@ -737,15 +830,17 @@ async def _parse_torznab_xml_offloaded(
     settings: Settings | None = None,
 ) -> list[dict[str, Any]]:
     current = settings or get_settings()
-    pool = get_torznab_xml_pool()
-    if (
-        pool is not None
-        and current.TORZNAB_XML_PARSE_WORKERS > 0
-        and len(content) >= current.TORZNAB_XML_PROCESS_POOL_MIN_BYTES
-    ):
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(pool, parse_torznab_xml, content, indexer_id)
-    return parse_torznab_xml(content, indexer_id)
+    if current.TORZNAB_XML_PARSE_WORKERS <= 0 or len(content) < current.TORZNAB_XML_PROCESS_POOL_MIN_BYTES:
+        return parse_torznab_xml(content, indexer_id)
+
+    pool_override = _torznab_xml_pool if _torznab_xml_pool is not get_active_cpu_pool() else None
+    return await run_in_cpu_pool_with_fallback(
+        parse_torznab_xml,
+        content,
+        indexer_id,
+        settings=current,
+        pool_override=pool_override,
+    )
 
 
 async def _fetch_torznab_once(
@@ -955,6 +1050,9 @@ def _classify_stream_error(
     if isinstance(exc, JackettAuthError):
         logger.warning(f"Authentication failed fetching from indexer {indexer_id!r}")
         return False, "Authentication failed with Jackett API"
+    if isinstance(exc, BrokenExecutor):
+        logger.error(f"Local parser worker failed while processing indexer {indexer_id!r} ({type(exc).__name__})")
+        return False, "Internal parser error while processing indexer response"
     if isinstance(exc, httpx.HTTPStatusError):
         logger.error(f"HTTP error fetching from indexer {indexer_id!r}: status={exc.response.status_code}")
         return True, f"Upstream indexer error (HTTP {exc.response.status_code})"
@@ -1028,6 +1126,7 @@ async def stream_jackett_results_for_indexer(
                 client=client,
                 categories=categories,
                 search_deadline=search_deadline,
+                force=force,
             )
         else:
             results = await _fetch_results_from_jackett(
@@ -1036,6 +1135,7 @@ async def stream_jackett_results_for_indexer(
                 jackett_cookie,
                 client=client,
                 search_deadline=search_deadline,
+                force=force,
             )
 
         circuit_breaker.record_success(indexer_id)

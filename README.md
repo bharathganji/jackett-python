@@ -65,8 +65,10 @@ Optional tuning environment variables (with defaults):
 | `RETRY_BASE_DELAY_SECONDS` | `0.25` | Base delay (seconds) for exponential retry backoff with jitter |
 | `AUTH_FAILURE_COOLDOWN_SECONDS` | `5.0` | Cooldown window after failed Jackett login attempts |
 | `TORZNAB_UNSUPPORTED_CACHE_TTL_SECONDS` | `3600.0` | In-memory negative cache TTL for unsupported Torznab functions/parameters (`0` disables) |
-| `TORZNAB_XML_PARSE_WORKERS` | `2` | Worker processes for offloading large Torznab XML parses (`0` disables process pool) |
+| `TORZNAB_XML_PARSE_WORKERS` | `2` | Worker processes for offloading large Torznab XML and `.torrent` bencode parses (`0` disables process pool) |
 | `TORZNAB_XML_PROCESS_POOL_MIN_BYTES` | `65536` | Minimum Torznab XML payload size in bytes before offloading parsing to the process pool |
+| `PROCESS_POOL_RECOVERY_COOLDOWN_SECONDS` | `5.0` | Cooldown window (seconds) before recreating a crashed CPU worker process pool |
+| `TORRENT_BENCODE_PROCESS_POOL_MIN_BYTES` | `65536` | Minimum `.torrent` payload size in bytes before offloading bencode parsing or base64 encoding |
 | `QBITTORRENT_URL` | `""` | Base URL for qBittorrent Web API (must satisfy `is_secure_url`: HTTPS, localhost, private IP, or dotless hostname) |
 | `QBITTORRENT_USERNAME` | `""` | Optional qBittorrent Web API username |
 | `QBITTORRENT_PASSWORD` | `""` | Optional qBittorrent Web API password |
