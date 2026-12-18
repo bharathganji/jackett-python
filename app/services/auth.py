@@ -1,6 +1,9 @@
 import asyncio
+import inspect
 import logging
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -207,7 +210,15 @@ async def _request_with_auth_retry(
             f"Jackett cookie invalid or expired (status={response.status_code}, path={redact_url(response.url)}). "
             "Refreshing cookie and retrying..."
         )
-        new_cookie = await get_jackett_cookie_cached(force_refresh=True, failed_cookie=current_cookie)
+        if budget is not None and budget.remaining_budget(time.monotonic()) <= 0.0:
+            raise JackettAuthError("Timed out refreshing Jackett cookie")
+        try:
+            refresh_kwargs: dict[str, Any] = {"force_refresh": True, "failed_cookie": current_cookie}
+            if budget is not None and _accepts_kwarg(get_jackett_cookie_cached, "budget"):
+                refresh_kwargs["budget"] = budget
+            new_cookie = await get_jackett_cookie_cached(**refresh_kwargs)
+        except TimeoutError as exc:
+            raise JackettAuthError("Timed out refreshing Jackett cookie") from exc
         if not new_cookie:
             raise JackettAuthError("Failed to re-authenticate with Jackett")
 
@@ -279,9 +290,79 @@ async def _post_with_auth_retry(
     )
 
 
+def _accepts_kwarg(target: Any, name: str) -> bool:
+    func = getattr(target, "side_effect", None)
+    check_target = func if callable(func) else target
+    try:
+        sig = inspect.signature(check_target)
+    except (TypeError, ValueError):
+        return True
+    if name in sig.parameters:
+        return True
+    return any(param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())
+
+
+def _compute_auth_deadline(
+    timeout: float | None,
+    budget: IndexerExecutionBudget | None,
+) -> float | None:
+    now = time.monotonic()
+    candidates: list[float] = []
+    if timeout is not None:
+        candidates.append(now + max(0.0, timeout))
+    if budget is not None:
+        candidates.append(now + max(0.0, budget.remaining_budget(now)))
+    return min(candidates) if candidates else None
+
+
+@asynccontextmanager
+async def _acquire_cookie_lock(deadline: float | None) -> AsyncIterator[None]:
+    if deadline is None:
+        async with _cookie_lock:
+            yield
+        return
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.0:
+        raise TimeoutError("Timed out waiting for Jackett cookie refresh lock")
+    try:
+        await asyncio.wait_for(_cookie_lock.acquire(), timeout=remaining)
+    except TimeoutError as exc:
+        raise TimeoutError("Timed out waiting for Jackett cookie refresh lock") from exc
+    try:
+        yield
+    finally:
+        _cookie_lock.release()
+
+
+def _resolve_cached_cookie_locked(
+    force_refresh: bool,
+    failed_cookie: str | None,
+    deadline: float | None,
+) -> str | None:
+    cached_cookie = get_jackett_cookie_from_cache()
+    if failed_cookie is not None:
+        if cached_cookie and cached_cookie != failed_cookie:
+            logger.info("Reusing freshly refreshed Jackett cookie from another task")
+            return cached_cookie
+        if deadline is not None and (deadline - time.monotonic()) <= 0.0:
+            raise TimeoutError("Timed out waiting for Jackett cookie refresh")
+        clear_jackett_cookie_cache()
+        return None
+    if not force_refresh and cached_cookie:
+        logger.info("Using cached Jackett cookie")
+        return cached_cookie
+    if deadline is not None and (deadline - time.monotonic()) <= 0.0:
+        raise TimeoutError("Timed out waiting for Jackett cookie refresh")
+    return None
+
+
 async def get_jackett_cookie_cached(
     force_refresh: bool = False,
     failed_cookie: str | None = None,
+    *,
+    timeout: float | None = None,
+    budget: IndexerExecutionBudget | None = None,
 ) -> str | None:
     """
     Retrieves the 'Jackett' cookie from in-memory cache first, and if not available or refresh is requested,
@@ -299,17 +380,11 @@ async def get_jackett_cookie_cached(
             logger.info("Using cached Jackett cookie")
             return cached_cookie
 
-    async with _cookie_lock:
-        cached_cookie = get_jackett_cookie_from_cache()
-
-        if failed_cookie is not None:
-            if cached_cookie and cached_cookie != failed_cookie:
-                logger.info("Reusing freshly refreshed Jackett cookie from another task")
-                return cached_cookie
-            clear_jackett_cookie_cache()
-        elif not force_refresh and cached_cookie:
-            logger.info("Using cached Jackett cookie")
-            return cached_cookie
+    deadline = _compute_auth_deadline(timeout, budget)
+    async with _acquire_cookie_lock(deadline):
+        reused = _resolve_cached_cookie_locked(force_refresh, failed_cookie, deadline)
+        if reused is not None:
+            return reused
 
         cooldown = max(0.0, get_settings().AUTH_FAILURE_COOLDOWN_SECONDS)
         if _last_auth_failure_time is not None and cooldown > 0.0:
@@ -318,7 +393,10 @@ async def get_jackett_cookie_cached(
                 return None
 
         logger.info(f"Fetching new Jackett cookie (force_refresh={force_refresh})")
-        cookie = await get_jackett_cookie()
+        if deadline is not None and _accepts_kwarg(get_jackett_cookie, "deadline"):
+            cookie = await get_jackett_cookie(deadline=deadline)
+        else:
+            cookie = await get_jackett_cookie()
         if cookie:
             _last_auth_failure_time = None
             set_jackett_cookie_in_cache(cookie)
@@ -328,35 +406,64 @@ async def get_jackett_cookie_cached(
         return cookie
 
 
-async def _perform_jackett_login_flow(dashboard_url: str, login_url: str) -> str | None:
+async def _login_get(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    cookies: dict[str, str] | None = None,
+    deadline: float | None = None,
+) -> httpx.Response:
+    kwargs: dict[str, Any] = {}
+    if cookies is not None:
+        kwargs["cookies"] = cookies
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise httpx.TimeoutException("Timed out during Jackett login flow")
+        kwargs["timeout"] = remaining
+        async with asyncio.timeout(remaining):
+            return await client.get(url, **kwargs)
+    return await client.get(url, **kwargs)
+
+
+async def _perform_jackett_login_flow(
+    dashboard_url: str,
+    login_url: str,
+    *,
+    deadline: float | None = None,
+) -> str | None:
     """
     Executes the multi-step login flow to obtain the Jackett cookie using an isolated cookie jar.
     """
     async with httpx.AsyncClient(follow_redirects=True, verify=True) as client:
         logger.info("Step 1: Requesting Dashboard (expecting redirect to Login)")
-        response = await client.get(dashboard_url)
+        response = await _login_get(client, dashboard_url, deadline=deadline)
         logger.debug(f"Dashboard response status: {response.status_code}")
         response.raise_for_status()
 
         logger.info("Step 2: Requesting Login with TestCookie")
-        response = await client.get(login_url, cookies={"TestCookie": "1"})
+        response = await _login_get(client, login_url, cookies={"TestCookie": "1"}, deadline=deadline)
         logger.debug(f"Login with TestCookie response status: {response.status_code}")
         response.raise_for_status()
 
         logger.info("Step 3: Requesting Login with cookiesChecked")
-        response = await client.get(f"{login_url}?cookiesChecked=1")
+        response = await _login_get(client, f"{login_url}?cookiesChecked=1", deadline=deadline)
         logger.debug(f"Login with cookiesChecked response status: {response.status_code}")
         response.raise_for_status()
 
         logger.info("Step 4: Final request to Dashboard with Jackett cookie")
-        response = await client.get(dashboard_url)
+        response = await _login_get(client, dashboard_url, deadline=deadline)
         logger.debug(f"Final Dashboard response status: {response.status_code}")
         response.raise_for_status()
 
         return client.cookies.get("Jackett")
 
 
-async def get_jackett_cookie() -> str | None:
+async def get_jackett_cookie(
+    *,
+    timeout: float | None = None,
+    deadline: float | None = None,
+) -> str | None:
     """
     Retrieves the 'Jackett' cookie by following the authentication flow.
     Returns the value of the 'Jackett' cookie, or None if the login fails.
@@ -368,9 +475,15 @@ async def get_jackett_cookie() -> str | None:
 
     dashboard_url = f"{base_url}/UI/Dashboard"
     login_url = f"{base_url}/UI/Login"
+    effective_deadline = (
+        deadline if deadline is not None else (time.monotonic() + max(0.0, timeout) if timeout is not None else None)
+    )
 
     try:
-        jackett_cookie = await _perform_jackett_login_flow(dashboard_url, login_url)
+        if effective_deadline is not None and _accepts_kwarg(_perform_jackett_login_flow, "deadline"):
+            jackett_cookie = await _perform_jackett_login_flow(dashboard_url, login_url, deadline=effective_deadline)
+        else:
+            jackett_cookie = await _perform_jackett_login_flow(dashboard_url, login_url)
 
         if not jackett_cookie:
             logger.warning("Jackett cookie not found after authentication flow")
@@ -381,7 +494,7 @@ async def get_jackett_cookie() -> str | None:
     except httpx.HTTPStatusError as e:
         logger.error(f"HTTP error during Jackett authentication: status={e.response.status_code}")
         return None
-    except httpx.TimeoutException:
+    except (httpx.TimeoutException, TimeoutError):
         logger.error("Timeout during Jackett authentication")
         return None
     except Exception as e:  # noqa: BLE001

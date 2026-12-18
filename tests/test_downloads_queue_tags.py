@@ -147,7 +147,7 @@ def test_get_download_torrents_qbittorrent_and_errors(
         return httpx.Response(404)
 
     with patch(
-        "app.services.download_clients._create_download_http_client",
+        "app.services.download_clients.http._create_download_http_client",
         side_effect=lambda timeout: _mock_async_client(qb_handler),
     ):
         response = client.get("/downloads/torrents", params={"client_id": "qbittorrent"}, headers=AUTH_HEADERS)
@@ -186,7 +186,7 @@ def test_get_download_torrents_qbittorrent_and_errors(
         raise httpx.ConnectError("connection refused")
 
     with patch(
-        "app.services.download_clients._create_download_http_client",
+        "app.services.download_clients.http._create_download_http_client",
         side_effect=lambda timeout: _mock_async_client(fail_handler),
     ):
         err_resp = client.get("/downloads/torrents", headers=AUTH_HEADERS)
@@ -241,7 +241,7 @@ def test_get_download_torrents_transmission(
         )
 
     with patch(
-        "app.services.download_clients._create_download_http_client",
+        "app.services.download_clients.http._create_download_http_client",
         side_effect=lambda timeout: _mock_async_client(tr_handler),
     ):
         response = client.get("/downloads/torrents", params={"client_id": "transmission"}, headers=AUTH_HEADERS)
@@ -275,7 +275,7 @@ def test_torrent_actions_qbittorrent_v4_and_v5_fallback(
         return httpx.Response(404)
 
     with patch(
-        "app.services.download_clients._create_download_http_client",
+        "app.services.download_clients.http._create_download_http_client",
         side_effect=lambda timeout: _mock_async_client(qb_handler),
     ):
         # Invalid hash -> 400
@@ -327,7 +327,7 @@ def test_torrent_actions_transmission(
         return httpx.Response(200, json={"result": "success", "arguments": {}})
 
     with patch(
-        "app.services.download_clients._create_download_http_client",
+        "app.services.download_clients.http._create_download_http_client",
         side_effect=lambda timeout: _mock_async_client(tr_handler),
     ):
         for action in ("pause", "resume", "remove"):
@@ -390,10 +390,13 @@ def test_send_downloads_detects_duplicates_in_qbittorrent_and_transmission(
 
     with (
         patch(
-            "app.services.download_clients._create_download_http_client",
+            "app.services.download_clients.http._create_download_http_client",
             side_effect=lambda timeout: _mock_async_client(qb_handler),
         ),
-        patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(jackett_handler)),
+        patch(
+            "app.services.torrent_proxy.fetch.get_torrent_proxy_client",
+            return_value=_mock_async_client(jackett_handler),
+        ),
     ):
         qb_resp = client.post(
             "/downloads/send",
@@ -417,7 +420,7 @@ def test_send_downloads_detects_duplicates_in_qbittorrent_and_transmission(
     assert qb_add_calls == 1
 
     with patch(
-        "app.services.download_clients._create_download_http_client",
+        "app.services.download_clients.http._create_download_http_client",
         side_effect=lambda timeout: _mock_async_client(tr_handler),
     ):
         tr_resp = client.post(
@@ -493,7 +496,7 @@ def test_probe_discovers_tags_category_save_paths_and_transmission_rpc_labels(
         return httpx.Response(404)
 
     with patch(
-        "app.services.download_clients._create_download_http_client",
+        "app.services.download_clients.http._create_download_http_client",
         side_effect=lambda timeout: _mock_async_client(handler),
     ):
         response = client.get("/downloads/clients", headers=AUTH_HEADERS)
@@ -544,7 +547,7 @@ def test_send_forwards_allowlisted_save_path_and_transmission_labels(
         return httpx.Response(404)
 
     with patch(
-        "app.services.download_clients._create_download_http_client",
+        "app.services.download_clients.http._create_download_http_client",
         side_effect=lambda timeout: _mock_async_client(handler),
     ):
         # Rejected save_path -> 400
@@ -638,7 +641,7 @@ def test_get_download_torrents_handles_malformed_json_nonfinite_progress_and_ope
         return httpx.Response(200, content=b"{invalid-json", headers={"content-type": "application/json"})
 
     with patch(
-        "app.services.download_clients._create_download_http_client",
+        "app.services.download_clients.http._create_download_http_client",
         side_effect=lambda timeout: _mock_async_client(malformed_handler),
     ):
         bad_resp = client.get("/downloads/torrents", headers=AUTH_HEADERS)
@@ -669,7 +672,7 @@ def test_get_download_torrents_handles_malformed_json_nonfinite_progress_and_ope
         )
 
     with patch(
-        "app.services.download_clients._create_download_http_client",
+        "app.services.download_clients.http._create_download_http_client",
         side_effect=lambda timeout: _mock_async_client(valid_handler),
     ):
         ok_resp = client.get("/downloads/torrents", headers=AUTH_HEADERS)
@@ -775,7 +778,7 @@ def test_qb_telemetry_graceful_degradation_recheck_and_speed_limit(
         return httpx.Response(404)
 
     with patch(
-        "app.services.download_clients._create_download_http_client",
+        "app.services.download_clients.http._create_download_http_client",
         side_effect=lambda timeout: _mock_async_client(qb_handler),
     ):
         list_resp = client.get("/downloads/torrents", params={"client_id": "qbittorrent"}, headers=AUTH_HEADERS)
@@ -848,7 +851,7 @@ def test_transmission_telemetry_recheck_and_speed_limit(client: TestClient, monk
         return httpx.Response(404)
 
     with patch(
-        "app.services.download_clients._create_download_http_client",
+        "app.services.download_clients.http._create_download_http_client",
         side_effect=lambda timeout: _mock_async_client(tr_handler),
     ):
         list_resp = client.get("/downloads/torrents", params={"client_id": "transmission"}, headers=AUTH_HEADERS)

@@ -11,6 +11,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 
 from app.config import get_settings, reset_settings_cache
+from app.services.auth import _is_auth_failure_response
 from app.services.cache import (
     clear_jackett_cookie_cache,
     get_jackett_cookie_from_cache,
@@ -19,10 +20,6 @@ from app.services.cache import (
 from app.services.jackett_client import (
     INVALID_RESPONSE_FORMAT,
     JackettAuthError,
-    _fetch_results_from_jackett,
-    _fetch_results_once,
-    _is_auth_failure_response,
-    _parse_indexer_categories,
     circuit_breaker,
     close_http_client,
     fetch_indexers_data,
@@ -34,6 +31,9 @@ from app.services.jackett_client import (
     stream_jackett_results_for_indexer,
 )
 from app.services.jackett_client import test_jackett_indexer as probe_jackett_indexer
+from app.services.jackett_client.indexers import _parse_indexer_categories
+from app.services.jackett_client.retry import _fetch_results_once
+from app.services.jackett_client.search import _fetch_results_from_jackett
 from app.services.resilience import get_indexer_semaphore, reset_indexer_semaphore
 
 
@@ -78,7 +78,7 @@ async def test_http_client_verify_true() -> None:
 
 @pytest.mark.asyncio
 async def test_async_http_client_verify_true() -> None:
-    with patch("app.services.jackett_client.httpx.AsyncClient") as mock_client:
+    with patch("app.services.jackett_client.indexers.httpx.AsyncClient") as mock_client:
         mock_instance = MagicMock()
         mock_response = MagicMock(status_code=200, is_redirect=False, is_error=False, history=[])
         mock_response.url = httpx.URL("https://search.pikpak-plus.com/api/v2.0/indexers")
@@ -132,7 +132,7 @@ async def test_fetch_indexers_data_expired_cookie_reauth_and_retry() -> None:
     mock_instance.get = mock_get
 
     with (
-        patch("app.services.jackett_client.httpx.AsyncClient") as mock_client,
+        patch("app.services.jackett_client.indexers.httpx.AsyncClient") as mock_client,
         patch("app.services.auth.get_jackett_cookie_cached", new_callable=AsyncMock) as mock_get_cookie,
     ):
         mock_client.return_value.__aenter__.return_value = mock_instance
@@ -155,7 +155,7 @@ async def test_fetch_indexers_data_html_decode_error_after_retry() -> None:
     mock_instance = MagicMock()
     mock_instance.get = AsyncMock(return_value=bad_response)
 
-    with patch("app.services.jackett_client.httpx.AsyncClient") as mock_client:
+    with patch("app.services.jackett_client.indexers.httpx.AsyncClient") as mock_client:
         mock_client.return_value.__aenter__.return_value = mock_instance
 
         with pytest.raises(HTTPException) as exc_info:
@@ -232,7 +232,7 @@ async def test_fetch_results_from_jackett_expired_cookie_retry() -> None:
     mock_instance.get = mock_get
 
     with (
-        patch("app.services.jackett_client.httpx.AsyncClient") as mock_client,
+        patch("app.services.jackett_client.retry.httpx.AsyncClient") as mock_client,
         patch("app.services.auth.get_jackett_cookie_cached", new_callable=AsyncMock) as mock_get_cookie,
     ):
         mock_client.return_value.__aenter__.return_value = mock_instance
@@ -296,7 +296,7 @@ async def test_get_detailed_configured_indexers_includes_categories() -> None:
         },
     ]
 
-    with patch("app.services.jackett_client.fetch_indexers_data", return_value=sample_indexers):
+    with patch("app.services.jackett_client.indexers.fetch_indexers_data", return_value=sample_indexers):
         result = await get_detailed_configured_indexers("dummy_cookie")
 
     assert result == [
@@ -337,7 +337,7 @@ async def test_get_detailed_configured_indexers_sanitizes_site_link_and_preserve
         },
     ]
 
-    with patch("app.services.jackett_client.fetch_indexers_data", return_value=sample_indexers):
+    with patch("app.services.jackett_client.indexers.fetch_indexers_data", return_value=sample_indexers):
         result = await get_detailed_configured_indexers("dummy_cookie")
 
     assert result == [
@@ -383,7 +383,9 @@ async def test_errors_redact_api_key_and_internal_url(
     with (
         caplog.at_level(logging.INFO),
         patch(
-            "app.services.jackett_client._fetch_results_from_jackett", new_callable=AsyncMock, side_effect=status_err
+            "app.services.jackett_client.stream._fetch_results_from_jackett",
+            new_callable=AsyncMock,
+            side_effect=status_err,
         ),
     ):
         await stream_jackett_results_for_indexer("mockidx", "test", queue, "cookie")
@@ -405,7 +407,7 @@ async def test_errors_redact_api_key_and_internal_url(
     caplog.clear()
     with (
         caplog.at_level(logging.INFO),
-        patch("app.services.jackett_client.httpx.AsyncClient") as mock_client,
+        patch("app.services.jackett_client.indexers.httpx.AsyncClient") as mock_client,
     ):
         mock_client.return_value.__aenter__.return_value = mock_instance
         with pytest.raises(HTTPException) as exc_info:
@@ -517,7 +519,7 @@ async def test_shared_http_client_pooling_reuses_client() -> None:
 
         with (
             patch.object(shared, "get", new_callable=AsyncMock, return_value=success_resp) as mock_get,
-            patch("app.services.jackett_client.httpx.AsyncClient") as mock_ctor,
+            patch("app.services.jackett_client.indexers.httpx.AsyncClient") as mock_ctor,
         ):
             data = await fetch_indexers_data("cookie")
             assert data == [{"id": "idx1", "configured": True}]
@@ -699,7 +701,7 @@ async def test_circuit_breaker_opens_skips_and_recovers(monkeypatch: pytest.Monk
 
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     with patch(
-        "app.services.jackett_client._fetch_results_from_jackett",
+        "app.services.jackett_client.stream._fetch_results_from_jackett",
         new_callable=AsyncMock,
         side_effect=httpx.TimeoutException("timeout"),
     ) as mock_fetch:
@@ -718,7 +720,9 @@ async def test_circuit_breaker_opens_skips_and_recovers(monkeypatch: pytest.Monk
 
     # After cooldown, half-open probe succeeds and closes circuit
     await asyncio.sleep(0.06)
-    with patch("app.services.jackett_client._fetch_results_from_jackett", new_callable=AsyncMock, return_value=[]):
+    with patch(
+        "app.services.jackett_client.stream._fetch_results_from_jackett", new_callable=AsyncMock, return_value=[]
+    ):
         await stream_jackett_results_for_indexer("flaky", "q", queue, "cookie")
     assert circuit_breaker.get_state("flaky") == "closed"
 
@@ -881,7 +885,7 @@ async def test_circuit_breaker_single_half_open_probe_cancellation_and_auth_isol
         return []
 
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-    with patch("app.services.jackett_client._fetch_results_from_jackett", side_effect=slow_fetch):
+    with patch("app.services.jackett_client.stream._fetch_results_from_jackett", side_effect=slow_fetch):
         task = asyncio.create_task(stream_jackett_results_for_indexer("idx1", "q", queue, "cookie"))
         await started.wait()
         task.cancel()
@@ -894,7 +898,7 @@ async def test_circuit_breaker_single_half_open_probe_cancellation_and_auth_isol
 
     # JackettAuthError leaves closed breakers closed and releases half-open probes
     with patch(
-        "app.services.jackett_client._fetch_results_from_jackett",
+        "app.services.jackett_client.stream._fetch_results_from_jackett",
         new_callable=AsyncMock,
         side_effect=JackettAuthError("auth failed"),
     ):
@@ -923,7 +927,7 @@ async def test_force_probe_recovers_open_circuit_breaker(monkeypatch: pytest.Mon
 
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     # Without force, request is skipped
-    with patch("app.services.jackett_client._fetch_results_from_jackett", new_callable=AsyncMock) as mock_fetch:
+    with patch("app.services.jackett_client.stream._fetch_results_from_jackett", new_callable=AsyncMock) as mock_fetch:
         await stream_jackett_results_for_indexer("idx_open", "ubuntu", queue, "cookie")
         mock_fetch.assert_not_awaited()
 
@@ -933,7 +937,7 @@ async def test_force_probe_recovers_open_circuit_breaker(monkeypatch: pytest.Mon
 
     # With force=True, probes upstream and closes breaker on success
     with patch(
-        "app.services.jackett_client._fetch_results_from_jackett",
+        "app.services.jackett_client.stream._fetch_results_from_jackett",
         new_callable=AsyncMock,
         return_value=[{"Title": "Recovered Torrent"}],
     ) as mock_fetch_ok:
@@ -1055,7 +1059,7 @@ async def test_managed_indexer_tasks_loads_capabilities_snapshot_once_via_to_thr
 
 @pytest.mark.asyncio
 async def test_fetch_structured_with_fallback_offloads_single_capability_lookup_for_direct_callers() -> None:
-    from app.services.jackett_client import _fetch_structured_with_fallback
+    from app.services.jackett_client.search import _fetch_structured_with_fallback
     from app.services.torznab import StructuredSearchParams
 
     req = httpx.Request("GET", "https://jackett.test/api/v2.0/indexers/idx1/results/torznab/api")
@@ -1075,9 +1079,9 @@ async def test_fetch_structured_with_fallback_offloads_single_capability_lookup_
         return await real_to_thread(func, *args, **kwargs)
 
     with (
-        patch("app.services.jackett_client.asyncio.to_thread", side_effect=spy_to_thread),
+        patch("app.services.jackett_client.search.asyncio.to_thread", side_effect=spy_to_thread),
         patch(
-            "app.services.jackett_client.get_indexer_search_capabilities_from_cache",
+            "app.services.jackett_client.search.get_indexer_search_capabilities_from_cache",
             return_value={"search": ["q"], "movie_search": ["imdbid", "q"], "tv_search": []},
         ),
     ):
@@ -1101,11 +1105,11 @@ async def test_torznab_xml_process_pool_dispatches_large_payloads_and_preserves_
     import pickle
 
     from app.services.jackett_client import (
-        _fetch_torznab_once,
         close_torznab_xml_pool,
         get_torznab_xml_pool,
         init_torznab_xml_pool,
     )
+    from app.services.jackett_client.torznab_search import _fetch_torznab_once
     from app.services.torznab import TorznabParseError, TorznabUnsupportedError
 
     # Verify custom exceptions round-trip through pickle for ProcessPoolExecutor workers
@@ -1252,7 +1256,7 @@ async def test_expired_queue_wait_makes_zero_http_calls_and_keeps_circuit_breake
 async def test_torznab_clamps_timeout_post_acquire_to_remaining_search_deadline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from app.services.jackett_client import _fetch_torznab_results_from_jackett
+    from app.services.jackett_client.torznab_search import _fetch_torznab_results_from_jackett
     from app.services.torznab import StructuredSearchParams
 
     monkeypatch.setenv("MAX_CONCURRENT_INDEXERS", "1")
@@ -1301,7 +1305,7 @@ async def test_torznab_clamps_timeout_post_acquire_to_remaining_search_deadline(
 
 
 def test_parse_subcategories_and_tags_and_queryless_browse_fallback() -> None:
-    from app.services.jackett_client import _parse_indexer_subcategories, _parse_indexer_tags
+    from app.services.jackett_client.indexers import _parse_indexer_subcategories, _parse_indexer_tags
 
     subs = _parse_indexer_subcategories(
         [

@@ -19,10 +19,8 @@ from app.services.cpu_pool import (
     mark_cpu_pool_broken,
     run_in_cpu_pool_with_fallback,
 )
-from app.services.jackett_client import (
-    _classify_stream_error,
-    circuit_breaker,
-)
+from app.services.jackett_client import circuit_breaker
+from app.services.jackett_client.stream import _classify_stream_error
 
 
 def _square_worker(value: int) -> int:

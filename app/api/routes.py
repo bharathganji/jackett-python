@@ -139,6 +139,7 @@ def build_router() -> APIRouter:
 
     @router.get("/search", dependencies=[Depends(require_api_auth)])
     async def search(
+        http_request: Request,
         query: str = "",
         categories: list[str] | None = Query(default=None),
         mode: Literal["search", "browse"] | None = None,
@@ -178,6 +179,7 @@ def build_router() -> APIRouter:
                 include_mirrors=include_mirrors,
                 structured=structured if structured.is_structured else None,
                 settings=settings,
+                circuit_breaker=_resolve_circuit_breaker(http_request),
             )
         )
 
@@ -234,6 +236,7 @@ def build_router() -> APIRouter:
     @router.get("/search/{indexer_id}", dependencies=[Depends(require_api_auth)])
     async def search_single_indexer(
         indexer_id: str,
+        http_request: Request,
         query: str = "",
         categories: list[str] | None = Query(default=None),
         mode: Literal["search", "browse"] | None = None,
@@ -274,12 +277,14 @@ def build_router() -> APIRouter:
                 force=force,
                 structured=structured if structured.is_structured else None,
                 settings=settings,
+                circuit_breaker=_resolve_circuit_breaker(http_request),
             )
         )
 
     @router.post("/search/multiple", dependencies=[Depends(require_api_auth)])
     async def search_multiple_indexers(
         request: MultipleIndexerSearchRequest,
+        http_request: Request,
         query: str = "",
         categories: list[str] | None = Query(default=None),
         mode: Literal["search", "browse"] | None = None,
@@ -325,6 +330,7 @@ def build_router() -> APIRouter:
                 include_mirrors=include_mirrors,
                 structured=structured if structured.is_structured else None,
                 settings=settings,
+                circuit_breaker=_resolve_circuit_breaker(http_request),
             )
         )
 

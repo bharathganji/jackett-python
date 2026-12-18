@@ -1,0 +1,94 @@
+import json
+import time
+
+import httpx
+from fastapi import HTTPException
+
+from app.config import Settings, get_settings
+from app.services.auth import JackettAuthError, _post_with_auth_retry
+from app.services.http_client import get_http_client, is_secure_url, sanitize_error_text
+from app.services.jackett_client.pool import (
+    _build_jackett_headers,
+    _get_indexer_test_lock,
+)
+
+
+async def test_jackett_indexer(
+    indexer_id: str,
+    jackett_cookie: str,
+    *,
+    client: httpx.AsyncClient | None = None,
+    settings: Settings | None = None,
+) -> tuple[bool, float, str | None]:
+    """
+    Probe a single configured Jackett indexer via `/api/v2.0/indexers/{indexer_id}/test`
+    with bounded timeout and per-indexer concurrency guard.
+    Returns (ok, latency_ms, sanitized_error).
+    """
+    current_settings = settings or get_settings()
+    base_url = current_settings.JACKETT_API_URL.rstrip("/")
+    api_key = current_settings.API_KEY
+    if not is_secure_url(base_url):
+        raise HTTPException(
+            status_code=400,
+            detail="Insecure JACKETT_API_URL: HTTPS or localhost is required",
+        )
+
+    cookie = jackett_cookie.strip()
+    url = f"{base_url}/api/v2.0/indexers/{indexer_id.strip()}/test"
+    params = {"apikey": api_key}
+    headers = _build_jackett_headers(cookie)
+    timeout = max(0.001, current_settings.INDEXER_REQUEST_TIMEOUT_SECONDS)
+
+    lock = _get_indexer_test_lock(indexer_id)
+    async with lock:
+        started = time.monotonic()
+        try:
+            active_client = client or get_http_client()
+            if active_client is not None:
+                response = await _post_with_auth_retry(
+                    active_client,
+                    url,
+                    params,
+                    headers,
+                    cookie,
+                    timeout=timeout,
+                    semaphore=None,
+                )
+            else:
+                async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, verify=True) as fallback_client:
+                    response = await _post_with_auth_retry(
+                        fallback_client,
+                        url,
+                        params,
+                        headers,
+                        cookie,
+                        timeout=timeout,
+                        semaphore=None,
+                    )
+            latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+            if 200 <= response.status_code < 300:
+                return True, latency_ms, None
+
+            raw_detail = ""
+            try:
+                body = json.loads(response.content)
+                if isinstance(body, dict):
+                    raw_detail = str(body.get("error") or body.get("result") or body.get("message") or "")
+            except (json.JSONDecodeError, ValueError, TypeError):
+                raw_detail = response.text[:300]
+            safe_detail = sanitize_error_text(raw_detail, api_key=api_key, base_url=base_url)
+            error_msg = safe_detail or f"Upstream indexer test failed (HTTP {response.status_code})"
+            return False, latency_ms, error_msg
+        except (HTTPException, JackettAuthError):
+            raise
+        except httpx.TimeoutException:
+            latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+            return False, latency_ms, "Timeout testing upstream indexer"
+        except httpx.HTTPError:
+            latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+            return False, latency_ms, "Error connecting to upstream indexer"
+        except Exception as exc:  # noqa: BLE001
+            latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+            safe_msg = sanitize_error_text(str(exc), api_key=api_key, base_url=base_url)
+            return False, latency_ms, safe_msg or "Unexpected error testing upstream indexer"

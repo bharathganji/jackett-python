@@ -14,13 +14,12 @@ from app.api import app
 from app.config import get_settings, reset_settings_cache
 from app.services.download_clients import (
     DownloadClientUpstreamError,
-    _ConfiguredClient,
     list_download_torrents,
     reset_download_client_state,
 )
 from app.services.download_clients.http import _get_transmission_session_state, _run_primary_with_telemetry
 from app.services.download_clients.qbittorrent import _list_qb_torrents_with_telemetry, _qb_set_speed_limit
-from app.services.download_clients.schemas import _ValidatedItem
+from app.services.download_clients.schemas import _ConfiguredClient, _ValidatedItem
 from app.services.download_clients.transmission import (
     _probe_transmission,
     _send_batch_transmission,
@@ -112,10 +111,18 @@ async def test_transmission_probe_projects_fields_caches_labels_and_invalidates_
     now = 1000.0
     monkeypatch.setattr(time, "monotonic", lambda: now)
 
-    with patch(
-        "app.services.download_clients.transmission._acquire_download_http_client",
-        side_effect=lambda timeout, client_type="transmission": httpx.AsyncClient(
-            transport=httpx.MockTransport(handler)
+    with (
+        patch(
+            "app.services.download_clients.transmission.probe._acquire_download_http_client",
+            side_effect=lambda timeout, client_type="transmission": httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)
+            ),
+        ),
+        patch(
+            "app.services.download_clients.transmission.batch._acquire_download_http_client",
+            side_effect=lambda timeout, client_type="transmission": httpx.AsyncClient(
+                transport=httpx.MockTransport(handler)
+            ),
         ),
     ):
         # First probe (cold): 409 handshake + projected session-get + torrent-get labels.
@@ -175,7 +182,7 @@ async def test_transmission_probe_discards_labels_when_rpc_below_16_and_never_ca
     _get_transmission_session_state(cfg).session_id = "sid-warm"
 
     with patch(
-        "app.services.download_clients.transmission._acquire_download_http_client",
+        "app.services.download_clients.transmission.probe._acquire_download_http_client",
         side_effect=lambda timeout, client_type="transmission": httpx.AsyncClient(
             transport=httpx.MockTransport(handler)
         ),
@@ -235,7 +242,7 @@ async def test_qb_queue_uses_single_sync_maindata_snapshot_without_legacy_calls(
 
     cfg = _make_qb_cfg()
     with patch(
-        "app.services.download_clients.qbittorrent._acquire_download_http_client",
+        "app.services.download_clients.qbittorrent.telemetry._acquire_download_http_client",
         side_effect=lambda timeout, client_type="qbittorrent": httpx.AsyncClient(
             transport=httpx.MockTransport(handler)
         ),
@@ -279,7 +286,7 @@ async def test_qb_queue_falls_back_to_legacy_endpoints_when_sync_maindata_fails(
 
     cfg = _make_qb_cfg("https://qb-legacy.test")
     with patch(
-        "app.services.download_clients.qbittorrent._acquire_download_http_client",
+        "app.services.download_clients.qbittorrent.telemetry._acquire_download_http_client",
         side_effect=lambda timeout, client_type="qbittorrent": httpx.AsyncClient(
             transport=httpx.MockTransport(handler)
         ),
@@ -397,7 +404,7 @@ async def test_qb_concurrent_alt_speed_enable_does_not_double_toggle() -> None:
     cfg = _make_qb_cfg("https://qb-lock.test")
 
     with patch(
-        "app.services.download_clients.qbittorrent._acquire_download_http_client",
+        "app.services.download_clients.qbittorrent.actions._acquire_download_http_client",
         side_effect=lambda timeout, client_type="qbittorrent": httpx.AsyncClient(
             transport=httpx.MockTransport(handler)
         ),
@@ -443,7 +450,7 @@ async def test_transmission_speed_limit_lock_serializes_concurrent_updates_and_r
     cfg = _make_tr_cfg("https://tr-lock.test/transmission/rpc")
 
     with patch(
-        "app.services.download_clients.transmission._acquire_download_http_client",
+        "app.services.download_clients.transmission.actions._acquire_download_http_client",
         side_effect=lambda timeout, client_type="transmission": httpx.AsyncClient(
             transport=httpx.MockTransport(handler)
         ),
@@ -488,7 +495,7 @@ def test_qb_per_item_batch_overrides_and_precedence(
         return httpx.Response(200, text="")
 
     with patch(
-        "app.services.download_clients.qbittorrent._acquire_download_http_client",
+        "app.services.download_clients.qbittorrent.batch._acquire_download_http_client",
         side_effect=lambda timeout, client_type="qbittorrent": httpx.AsyncClient(
             transport=httpx.MockTransport(handler)
         ),
@@ -564,7 +571,7 @@ def test_transmission_per_item_batch_overrides_and_fail_fast_save_path(
         return httpx.Response(200, json={"result": "success", "arguments": {}})
 
     with patch(
-        "app.services.download_clients.transmission._acquire_download_http_client",
+        "app.services.download_clients.transmission.batch._acquire_download_http_client",
         side_effect=lambda timeout, client_type="transmission": httpx.AsyncClient(
             transport=httpx.MockTransport(handler)
         ),

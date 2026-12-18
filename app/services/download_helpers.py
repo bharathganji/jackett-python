@@ -163,7 +163,7 @@ def _safe_int(value: Any, default: int = 0) -> int:
         return default
 
 
-def _safe_non_negative_int(value: Any) -> int | None:
+def safe_non_negative_int(value: Any) -> int | None:
     if value is None or isinstance(value, bool):
         return None
     try:
@@ -171,6 +171,25 @@ def _safe_non_negative_int(value: Any) -> int | None:
     except (TypeError, ValueError):
         return None
     return parsed if parsed >= 0 else None
+
+
+_safe_non_negative_int = safe_non_negative_int
+
+
+def build_download_telemetry(
+    free_space_bytes: int | None,
+    download_speed: int | None,
+    upload_speed: int | None,
+    alt_speed_enabled: bool | None,
+) -> dict[str, Any]:
+    """Build a sparse telemetry dict omitting None values for DownloadTorrentsResponse."""
+    candidates: dict[str, Any] = {
+        "free_space_bytes": free_space_bytes,
+        "download_speed": download_speed,
+        "upload_speed": upload_speed,
+        "alt_speed_enabled": alt_speed_enabled,
+    }
+    return {key: val for key, val in candidates.items() if val is not None}
 
 
 def _safe_non_negative_float(value: Any) -> float | None:

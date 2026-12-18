@@ -10,7 +10,6 @@ from fastapi.testclient import TestClient
 from app.api import app
 from app.api.indexers import load_detailed_indexers
 from app.config import get_settings
-from app.services import jackett_client as jc
 from app.services.cache import (
     clear_browse_negative_cache,
     is_browse_backend_unsupported_in_cache,
@@ -18,12 +17,14 @@ from app.services.cache import (
 )
 from app.services.jackett_client import (
     JackettAuthError,
-    _fetch_results_from_jackett,
     circuit_breaker,
 )
+from app.services.jackett_client import probe as jc_probe
+from app.services.jackett_client import search as jc_search
 from app.services.jackett_client import (
     test_jackett_indexer as probe_jackett_indexer,
 )
+from app.services.jackett_client.search import _fetch_results_from_jackett
 from tests.conftest import TEST_APP_AUTH_TOKEN, TEST_JACKETT_URL
 
 AUTH_HEADERS = {"Authorization": f"Bearer {TEST_APP_AUTH_TOKEN}"}
@@ -71,7 +72,9 @@ async def test_browse_negative_cache_short_circuits_both_backends_without_semaph
         assert len(calls) == 2
 
         # Second browse call short-circuits before acquiring semaphore and makes 0 upstream calls.
-        with patch.object(jc, "get_indexer_semaphore", side_effect=AssertionError("semaphore should not be acquired")):
+        with patch.object(
+            jc_search, "get_indexer_semaphore", side_effect=AssertionError("semaphore should not be acquired")
+        ):
             res2 = await _fetch_results_from_jackett("idx_nobrowse", "", "cookie=1", client=mock_client)
         assert res2 == []
         assert len(calls) == 2
@@ -211,7 +214,7 @@ async def test_test_jackett_indexer_propagates_jackett_auth_error() -> None:
         return httpx.Response(401, text="Unauthorized")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_client:
-        with patch.object(jc, "get_http_client", return_value=mock_client):
+        with patch.object(jc_probe, "get_http_client", return_value=mock_client):
             with pytest.raises(JackettAuthError):
                 await probe_jackett_indexer("idx1", "cookie=1")
 

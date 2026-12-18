@@ -14,6 +14,7 @@ from app.api.indexers import AuthError, _format_single_line_text, ensure_jackett
 from app.config import Settings, get_settings
 from app.services.cache import get_all_indexer_search_capabilities_from_cache
 from app.services.jackett_client import stream_jackett_results_for_indexer
+from app.services.resilience import CircuitBreaker
 from app.services.torznab import StructuredSearchParams
 from app.services.utils import ResultDeduplicator, trimmed_result
 
@@ -80,15 +81,15 @@ def _format_search_complete(payload: SearchCompletePayload) -> str:
     return format_sse_event(encoded, event="search_complete")
 
 
-def _accepts_search_deadline(target: Any) -> bool:
-    """Return True if target (or a mock's callable side_effect) accepts search_deadline."""
+def _accepts_kwarg(target: Any, name: str) -> bool:
+    """Return True if target (or a mock's callable side_effect) accepts the named keyword argument."""
     func = getattr(target, "side_effect", None)
     check_target = func if callable(func) else target
     try:
         sig = inspect.signature(check_target)
     except (TypeError, ValueError):
         return True
-    if "search_deadline" in sig.parameters:
+    if name in sig.parameters:
         return True
     return any(param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())
 
@@ -103,6 +104,7 @@ async def managed_indexer_tasks(
     force: bool = False,
     structured: StructuredSearchParams | None = None,
     search_deadline: float | None = None,
+    circuit_breaker: CircuitBreaker | None = None,
 ) -> AsyncIterator[asyncio.Queue[dict[str, Any]]]:
     """
     Shared async context manager owning indexer search tasks.
@@ -118,8 +120,10 @@ async def managed_indexer_tasks(
     if structured is not None and structured.is_structured:
         extra_kwargs["structured"] = structured
         extra_kwargs["capabilities_snapshot"] = await asyncio.to_thread(get_all_indexer_search_capabilities_from_cache)
-    if search_deadline is not None and _accepts_search_deadline(stream_jackett_results_for_indexer):
+    if search_deadline is not None and _accepts_kwarg(stream_jackett_results_for_indexer, "search_deadline"):
         extra_kwargs["search_deadline"] = search_deadline
+    if circuit_breaker is not None and _accepts_kwarg(stream_jackett_results_for_indexer, "circuit_breaker"):
+        extra_kwargs["circuit_breaker"] = circuit_breaker
     tasks: list[asyncio.Task[None]] = [
         asyncio.create_task(
             stream_jackett_results_for_indexer(indexer_id, query, result_queue, jackett_cookie, **extra_kwargs)
@@ -391,6 +395,7 @@ async def event_generator(
     *,
     structured: StructuredSearchParams | None = None,
     settings: Settings | None = None,
+    circuit_breaker: CircuitBreaker | None = None,
 ) -> AsyncGenerator[str | bytes, None]:
     """Stream individual results from all indexers in parallel as they arrive."""
     try:
@@ -414,6 +419,7 @@ async def event_generator(
             force=force,
             structured=structured,
             search_deadline=search_deadline,
+            circuit_breaker=circuit_breaker,
         ) as result_queue:
             async for event in process_results_queue(
                 result_queue, configured_indexers, deduplicator, settings=settings
@@ -444,6 +450,7 @@ async def multiple_indexers_event_generator(
     *,
     structured: StructuredSearchParams | None = None,
     settings: Settings | None = None,
+    circuit_breaker: CircuitBreaker | None = None,
 ) -> AsyncGenerator[str | bytes, None]:
     """Stream individual results from specified indexers in parallel as they arrive."""
     try:
@@ -490,6 +497,7 @@ async def multiple_indexers_event_generator(
             force=force,
             structured=structured,
             search_deadline=search_deadline,
+            circuit_breaker=circuit_breaker,
         ) as result_queue:
             async for event in process_results_queue(
                 result_queue, set(valid_indexers), deduplicator, settings=settings
@@ -520,6 +528,7 @@ async def single_indexer_event_generator(
     *,
     structured: StructuredSearchParams | None = None,
     settings: Settings | None = None,
+    circuit_breaker: CircuitBreaker | None = None,
 ) -> AsyncGenerator[str | bytes, None]:
     """Stream results from a single indexer."""
     try:
@@ -550,6 +559,7 @@ async def single_indexer_event_generator(
             force=force,
             structured=structured,
             search_deadline=search_deadline,
+            circuit_breaker=circuit_breaker,
         ) as result_queue:
             async for event in process_results_queue(result_queue, {indexer_id}, is_single=True, settings=settings):
                 if isinstance(event, dict):

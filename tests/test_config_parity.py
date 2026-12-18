@@ -1,6 +1,7 @@
 import re
 from pathlib import Path
 
+from app.api import app
 from app.config import Settings
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -46,3 +47,21 @@ def test_core_and_download_settings_present_in_docker_compose() -> None:
     }
     missing = sorted(required_keys - compose_keys)
     assert not missing, f"Required settings missing from docker-compose.yml: {missing}"
+
+
+def test_all_openapi_routes_documented_in_readme() -> None:
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    openapi_paths = app.openapi().get("paths", {})
+    assert openapi_paths, "Expected non-empty OpenAPI paths"
+
+    missing_routes: list[str] = []
+    for path, operations in sorted(openapi_paths.items()):
+        for method in sorted(operations):
+            method_upper = method.upper()
+            if method_upper not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
+                continue
+            route_token = f"{method_upper} {path}"
+            if route_token not in readme:
+                missing_routes.append(route_token)
+
+    assert not missing_routes, f"OpenAPI routes missing from README.md: {missing_routes}"
