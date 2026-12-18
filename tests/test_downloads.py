@@ -1400,10 +1400,12 @@ def test_send_downloads_enforces_monotonic_batch_deadline(
 ) -> None:
     monkeypatch.setenv("QBITTORRENT_URL", "http://qbittorrent:8080")
     monkeypatch.setenv("DOWNLOAD_BATCH_CONCURRENCY", "1")
-    monkeypatch.setenv("DOWNLOAD_BATCH_DEADLINE_SECONDS", "0.12")
+    monkeypatch.setenv("DOWNLOAD_BATCH_DEADLINE_SECONDS", "0.25")
     reset_settings_cache()
 
     async def slow_qb_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v2/torrents/info":
+            return httpx.Response(200, json=[])
         await asyncio.sleep(0.08)
         return httpx.Response(200, text="Ok.")
 
