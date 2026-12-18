@@ -1,5 +1,4 @@
 import asyncio
-import sys
 import time
 from collections.abc import AsyncIterator, Coroutine
 from contextlib import asynccontextmanager
@@ -68,10 +67,6 @@ async def close_download_http_client() -> None:
 
 def get_download_http_client(client_type: ClientType = "qbittorrent") -> httpx.AsyncClient | None:
     """Return the active pooled download httpx.AsyncClient for client_type if initialized and open."""
-    pkg = sys.modules.get("app.services.download_clients")
-    override = getattr(pkg, "_download_http_client", None) if pkg is not None else None
-    if isinstance(override, httpx.AsyncClient) and not override.is_closed:
-        return override
     client = _download_http_clients.get(client_type)
     if client is not None and not client.is_closed:
         return client
@@ -91,13 +86,11 @@ async def _acquire_download_http_client(
 ) -> AsyncIterator[httpx.AsyncClient]:
     """
     Yield the lifespan-managed isolated pooled download client for client_type when available.
-    Honors test patches on app.services.download_clients._create_download_http_client and
-    _download_http_client, falling back lazily outside lifespan.
+    Honors test patches on app.services.download_clients.http._create_download_http_client,
+    falling back lazily outside lifespan.
     """
-    pkg = sys.modules.get("app.services.download_clients")
-    factory = getattr(pkg, "_create_download_http_client", _create_download_http_client)
-    if factory is not _default_create_download_http_client:
-        async with factory(timeout) as mocked_client:
+    if _create_download_http_client is not _default_create_download_http_client:
+        async with _create_download_http_client(timeout) as mocked_client:
             yield mocked_client
         return
 

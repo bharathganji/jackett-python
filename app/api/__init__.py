@@ -103,13 +103,14 @@ class AppState:
 async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
     """Manage shared resources (pooled httpx.AsyncClients and diskcache) across FastAPI app lifecycle."""
     current_settings: Settings = getattr(fastapi_app.state, "settings", None) or get_settings()
+    app_cb: CircuitBreaker = getattr(fastapi_app.state, "circuit_breaker", None) or CircuitBreaker()
     http_client = init_http_client()
     init_download_http_client()
     init_torznab_xml_pool(current_settings)
     fastapi_app.state.app_state = AppState(
         settings=current_settings,
         http_client=http_client,
-        circuit_breaker=circuit_breaker,
+        circuit_breaker=app_cb,
         indexer_semaphore=get_indexer_semaphore(),
     )
     try:
@@ -121,7 +122,11 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
         await asyncio.to_thread(close_cache)
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    circuit_breaker_instance: CircuitBreaker | None = None,
+) -> FastAPI:
     """Create and configure the FastAPI application."""
     current_settings = settings or get_settings()
     cors_config = build_cors_config(
@@ -136,10 +141,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     fastapi_app.state.settings = settings
+    fastapi_app.state.circuit_breaker = circuit_breaker_instance
     fastapi_app.add_middleware(CORSMiddleware, **cors_config)
     fastapi_app.add_middleware(SecurityHeadersMiddleware)
     fastapi_app.include_router(build_router())
     return fastapi_app
 
 
-app = create_app()
+app = create_app(circuit_breaker_instance=circuit_breaker)

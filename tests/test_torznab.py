@@ -281,7 +281,7 @@ def test_search_id_only_movie_streams_torznab_results_and_normalizes_imdb_id(cli
             new_callable=AsyncMock,
             return_value=("cookie", {"movie_idx"}),
         ),
-        patch("app.services.jackett_client.get_http_client", return_value=mock_http),
+        patch("app.services.jackett_client.retry.get_http_client", return_value=mock_http),
     ):
         response = client.get("/search?search_type=movie&imdb_id=0468569", headers=AUTH_HEADERS)
 
@@ -353,7 +353,7 @@ def test_search_tv_uses_torznab_and_falls_back_to_json_for_unsupported_indexers(
             new_callable=AsyncMock,
             return_value=("cookie", {"tv_idx", "text_only_idx", "err_idx"}),
         ),
-        patch("app.services.jackett_client.get_http_client", return_value=mock_http),
+        patch("app.services.jackett_client.retry.get_http_client", return_value=mock_http),
     ):
         response = client.post(
             "/search/multiple?search_type=tvsearch&query=Breaking+Bad&season=2&episode=5",
@@ -387,7 +387,7 @@ def test_single_indexer_structured_search_and_circuit_breaker(client: TestClient
             new_callable=AsyncMock,
             return_value=("cookie", {"bad_xml_idx"}),
         ),
-        patch("app.services.jackett_client.get_http_client", return_value=mock_http),
+        patch("app.services.jackett_client.retry.get_http_client", return_value=mock_http),
     ):
         response = client.get("/search/bad_xml_idx?search_type=movie&tmdb_id=155", headers=AUTH_HEADERS)
 
@@ -416,7 +416,7 @@ async def test_get_indexers_exposes_cached_search_capabilities(client: TestClien
             },
         }
     ]
-    with patch("app.services.jackett_client.fetch_indexers_data", return_value=sample_indexers):
+    with patch("app.services.jackett_client.indexers.fetch_indexers_data", return_value=sample_indexers):
         detailed = await get_detailed_configured_indexers("cookie")
     cache_module.set_detailed_configured_indexers_in_cache(detailed)
 
@@ -491,7 +491,7 @@ def test_search_route_rejects_utf16le_dtd_torznab_payload(client: TestClient) ->
             new_callable=AsyncMock,
             return_value=("cookie", {"utf16_idx"}),
         ),
-        patch("app.services.jackett_client.get_http_client", return_value=mock_http),
+        patch("app.services.jackett_client.retry.get_http_client", return_value=mock_http),
     ):
         response = client.get("/search/utf16_idx?search_type=movie&imdb_id=tt0468569", headers=AUTH_HEADERS)
 
@@ -600,7 +600,7 @@ def test_imdb_normalization_and_search_route_validation(client: TestClient) -> N
             new_callable=AsyncMock,
             return_value=("cookie", {"movie_idx"}),
         ),
-        patch("app.services.jackett_client.get_http_client", return_value=mock_http),
+        patch("app.services.jackett_client.retry.get_http_client", return_value=mock_http),
     ):
         resp = client.get("/search?search_type=movie&imdb_id=tt68646", headers=AUTH_HEADERS)
     assert resp.status_code == 200
@@ -612,7 +612,7 @@ async def test_negative_torznab_cache_avoids_repeat_unsupported_calls_and_clears
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from app.api.indexers import load_detailed_indexers
-    from app.services.jackett_client import _fetch_structured_with_fallback
+    from app.services.jackett_client.search import _fetch_structured_with_fallback
 
     calls: list[str] = []
 

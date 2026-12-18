@@ -11,7 +11,6 @@ import pytest
 from app.config import get_settings, reset_settings_cache
 from app.services import bencode as bencode_module
 from app.services import download_helpers
-from app.services import torrent_proxy as tp_module
 from app.services import torznab as torznab_module
 from app.services.bencode import parse_torrent_for_inspection
 from app.services.download_clients.qbittorrent import _prepare_qb_payload
@@ -25,6 +24,8 @@ from app.services.torrent_proxy import (
     inspect_torrent_bytes,
     validate_bencoded_torrent,
 )
+from app.services.torrent_proxy import inspect as tp_inspect
+from app.services.torrent_proxy import validation as tp_validation
 from app.services.torznab import TorznabParseError, parse_torznab_xml
 from tests.conftest import TEST_JACKETT_URL
 
@@ -165,8 +166,8 @@ async def test_qb_prepare_payload_reuses_info_span_for_single_bencode_parse() ->
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_client:
         with (
-            patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=mock_client),
-            patch("app.services.torrent_proxy.find_bencoded_info_span", side_effect=counting_find_span),
+            patch("app.services.torrent_proxy.fetch.get_torrent_proxy_client", return_value=mock_client),
+            patch("app.services.torrent_proxy.validation.find_bencoded_info_span", side_effect=counting_find_span),
             patch("app.services.download_helpers.find_bencoded_info_span", side_effect=counting_find_span),
         ):
             _form, _files, resolved_hash = await _prepare_qb_payload(
@@ -203,7 +204,10 @@ async def test_torrent_bencode_offloads_large_payloads_and_keeps_small_inline(
 
     offload_mock = AsyncMock(side_effect=lambda fn, *args, **kwargs: fn(*args))
 
-    with patch.object(tp_module, "run_in_cpu_pool_with_fallback", offload_mock):
+    with (
+        patch.object(tp_validation, "run_in_cpu_pool_with_fallback", offload_mock),
+        patch.object(tp_inspect, "run_in_cpu_pool_with_fallback", offload_mock),
+    ):
         # Small payload fetch -> inline (0 offload calls).
         async with httpx.AsyncClient(
             transport=httpx.MockTransport(lambda _r: httpx.Response(200, content=small_payload))
@@ -254,7 +258,7 @@ async def test_torrent_bencode_offload_propagates_malformed_bencode_error(
     bad_payload = b"not-a-valid-bencode-torrent-payload-at-all"
     offload_mock = AsyncMock(side_effect=lambda fn, *args, **kwargs: fn(*args))
 
-    with patch.object(tp_module, "run_in_cpu_pool_with_fallback", offload_mock):
+    with patch.object(tp_validation, "run_in_cpu_pool_with_fallback", offload_mock):
         async with httpx.AsyncClient(
             transport=httpx.MockTransport(lambda _r: httpx.Response(200, content=bad_payload))
         ) as mock_client:
@@ -308,16 +312,16 @@ async def test_transmission_base64_offloads_large_torrent_payload_to_thread(
 
     with (
         patch(
-            "app.services.download_clients.transmission._acquire_download_http_client",
+            "app.services.download_clients.transmission.batch._acquire_download_http_client",
             side_effect=lambda timeout, client_type="transmission": httpx.AsyncClient(
                 transport=httpx.MockTransport(handler)
             ),
         ),
         patch(
-            "app.services.download_clients.transmission.fetch_jackett_torrent",
+            "app.services.download_clients.transmission.batch.fetch_jackett_torrent",
             new=AsyncMock(return_value=TorrentFetchResult(torrent_bytes=large_payload)),
         ),
-        patch("app.services.download_clients.transmission.asyncio.to_thread", side_effect=spy_to_thread),
+        patch("app.services.download_clients.transmission.batch.asyncio.to_thread", side_effect=spy_to_thread),
     ):
         results = await _send_batch_transmission(
             cfg,

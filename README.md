@@ -37,10 +37,10 @@ CORS_ALLOW_CREDENTIALS=false
 PORT=9889
 ```
 
-- `APP_AUTH_TOKEN` is required to authenticate requests to `GET /indexers`, `GET /search`, `GET /search/{indexer_id}`, `POST /search/multiple`, `GET /downloads/clients`, `GET /downloads/torrent`, `GET /downloads/torrents`, `POST /downloads/torrents/action`, and `POST /downloads/send` via the `Authorization: Bearer <APP_AUTH_TOKEN>` header. If unset or empty, protected endpoints fail closed with HTTP `503`. Do not reuse your upstream Jackett `API_KEY`.
-- `GET /search`, `GET /search/{indexer_id}`, and `POST /search/multiple` support optional structured Torznab parameters (`search_type`, `imdb_id`, `tmdb_id`, `tvdb_id`, `season`, `ep`, `episode`, `year`); `GET /search` and `POST /search/multiple` also support `include_mirrors=true` to bypass cross-indexer `InfoHash` deduplication.
-- `GET /downloads/clients` probes configured qBittorrent and Transmission clients for live reachability and categories; `GET /downloads/torrent` streams validated Jackett `.torrent` files (or returns `302` for validated `magnet:` redirects); `GET /downloads/torrents` lists normalized active torrents; `POST /downloads/torrents/action` pauses, resumes, or removes torrents; `POST /downloads/send` submits single or batch magnet/torrent items to a configured client.
-- `GET /health` remains unauthenticated and returns `{"status": "ok"}` for container healthchecks.
+- `APP_AUTH_TOKEN` is required to authenticate requests to `GET /indexers`, `POST /indexers/{indexer_id}/test`, `GET /search`, `GET /search/{indexer_id}`, `POST /search/multiple`, `GET /downloads/clients`, `GET /downloads/torrent`, `GET /downloads/torrent/inspect`, `GET /downloads/torrents`, `POST /downloads/torrents/action`, `POST /downloads/speed-limit`, and `POST /downloads/send` via the `Authorization: Bearer <APP_AUTH_TOKEN>` header. If unset or empty, protected endpoints fail closed with HTTP `503`. Do not reuse your upstream Jackett `API_KEY`.
+- `GET /search`, `GET /search/{indexer_id}`, and `POST /search/multiple` support optional structured Torznab parameters (`search_type`, `imdb_id`, `tmdb_id`, `tvdb_id`, `season`, `ep`, `episode`, `year`) as well as queryless browse mode (`mode=browse`); `GET /search` and `POST /search/multiple` also support `include_mirrors=true` to bypass cross-indexer `InfoHash` deduplication. `POST /indexers/{indexer_id}/test` runs an active reachability probe against a single indexer without tripping its circuit breaker on Jackett auth errors.
+- `GET /downloads/clients` probes configured qBittorrent and Transmission clients for live reachability, categories, and tags/labels; `GET /downloads/torrent` streams validated Jackett `.torrent` files (or returns `302` for validated `magnet:` redirects); `GET /downloads/torrent/inspect` inspects `.torrent` files or `magnet:` URIs for file lists, suspicious executables, and redacted tracker hosts; `GET /downloads/torrents` lists normalized active torrents with live client telemetry; `POST /downloads/torrents/action` pauses, resumes, `recheck`s, or removes torrents; `POST /downloads/speed-limit` toggles alternate speed-limit mode; `POST /downloads/send` submits single or batch magnet/torrent items with optional request-level and per-item `category`, `tags`, `paused`, and `save_path` overrides.
+- `GET /` returns a basic API welcome message and `GET /health` remains unauthenticated and returns `{"status": "ok"}` for container healthchecks.
 - `CORS_ALLOWED_ORIGINS` accepts a comma-separated list of explicit origins. `CORS_ALLOW_CREDENTIALS` defaults to `false` and cannot be `true` when `*` is configured.
 
 Optional tuning environment variables (with defaults):
@@ -124,22 +124,23 @@ app/
     config.py               # Frozen Pydantic Settings with cached get_settings()
     api/
         __init__.py         # FastAPI app factory, lifespan, and AppState
-        downloads.py        # /downloads/clients, /downloads/torrent, /downloads/torrents, /downloads/torrents/action, /downloads/send routes
+        downloads.py        # /downloads/* routes (clients, torrent, torrent/inspect, torrents, torrents/action, speed-limit, send)
         indexers.py         # Singleflight indexer catalog loading & cooldown
         middleware.py       # SecurityHeadersMiddleware and CORS configuration
-        routes.py           # HTTP & SSE route handlers
+        routes.py           # HTTP & SSE route handlers (/, /health, /indexers, /indexers/{indexer_id}/test, /search*)
         security.py         # Bearer token auth, request settings DI, and input validation
         streaming.py        # SSE framing, coalesced queue draining, and event generators
     services/
-        auth.py             # Jackett cookie login flow & auth-retry wrapper
-        bencode.py          # Strict bounds- and depth-checked bencode parser
-        cache.py            # In-memory & diskcache-based caching, O(1) capability map, negative Torznab cache
-        download_clients/   # Isolated qBittorrent & Transmission package (schemas, config, http, adapters, orchestration)
-        download_helpers.py # Save-path validation, infohash extraction, and torrent normalization
+        auth.py             # Jackett cookie login flow, budget-bounded refresh, & auth-retry wrapper
+        bencode.py          # Strict bounds- and depth-checked single-pass bencode parser
+        cache.py            # In-memory & diskcache-based caching, O(1) capability map, negative Torznab/browse cache
+        cpu_pool.py         # Self-healing ProcessPoolExecutor with thread fallback for XML & bencode parsing
+        download_clients/   # Isolated qBittorrent/ & Transmission/ subpackages (schemas, config, http, adapters, service)
+        download_helpers.py # Save-path validation, infohash extraction, shared telemetry & torrent normalization
         http_client.py      # Pooled httpx.AsyncClient & URL/error sanitization
-        jackett_client.py   # Jackett API client, unified retry pipeline, XML pool, & search streaming
-        resilience.py       # CircuitBreaker, semaphore, and retry backoff
-        torrent_proxy.py    # SSRF-hardened streaming .torrent proxy & magnet redirect resolver
+        jackett_client/     # Jackett API client package (pool, retry, torznab_search, search, indexers, probe, stream)
+        resilience.py       # CircuitBreaker, semaphore, execution budgets, and retry backoff
+        torrent_proxy/      # SSRF-hardened torrent proxy package (validation, fetch, stream, inspect)
         torznab.py          # Expat-hardened Torznab XML parsing, capabilities, and fallback query synthesis
         utils.py            # Magnet link, result formatting, deduplication
 ```

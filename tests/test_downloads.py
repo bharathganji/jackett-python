@@ -16,12 +16,12 @@ from app.api import app
 from app.config import Settings, reset_settings_cache
 from app.services.download_clients import (
     DownloadClientConfigError,
-    _ConfiguredClient,
-    _qb_login,
-    _transmission_rpc_call,
     get_configured_clients,
     reset_download_client_state,
 )
+from app.services.download_clients.qbittorrent.auth import _qb_login
+from app.services.download_clients.schemas import _ConfiguredClient
+from app.services.download_clients.transmission.rpc import _transmission_rpc_call
 from app.services.http_client import close_http_client, get_http_client, init_http_client
 from app.services.torrent_proxy import (
     STREAM_CHUNK_SIZE,
@@ -180,7 +180,7 @@ def test_get_download_clients_qbittorrent_and_transmission_reachable(
         return httpx.Response(404)
 
     with patch(
-        "app.services.download_clients._create_download_http_client",
+        "app.services.download_clients.http._create_download_http_client",
         side_effect=lambda timeout: _mock_async_client(handler),
     ):
         response = client.get("/downloads/clients", headers=AUTH_HEADERS)
@@ -247,7 +247,7 @@ def test_get_download_clients_gracefully_handles_unreachable_client(
         raise httpx.ConnectTimeout("connection timed out")
 
     with patch(
-        "app.services.download_clients._create_download_http_client",
+        "app.services.download_clients.http._create_download_http_client",
         side_effect=lambda timeout: _mock_async_client(timeout_handler),
     ):
         response = client.get("/downloads/clients", headers=AUTH_HEADERS)
@@ -271,7 +271,7 @@ def test_proxy_torrent_success_and_headers(client: TestClient) -> None:
         assert str(request.url) == f"{TEST_JACKETT_URL}/dl/tracker/?file=release"
         return httpx.Response(200, content=SAMPLE_TORRENT_BYTES)
 
-    with patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(handler)):
+    with patch("app.services.torrent_proxy.stream.get_torrent_proxy_client", return_value=_mock_async_client(handler)):
         response = client.get(
             "/downloads/torrent",
             params={"url": f"{TEST_JACKETT_URL}/dl/tracker/?file=release", "filename": "My Release (2024)"},
@@ -300,7 +300,7 @@ def test_proxy_torrent_rejects_ssrf_and_cross_origin_redirect(client: TestClient
         return httpx.Response(302, headers={"Location": "https://evil.test/malicious.torrent"})
 
     with patch(
-        "app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(redirect_handler)
+        "app.services.torrent_proxy.stream.get_torrent_proxy_client", return_value=_mock_async_client(redirect_handler)
     ):
         resp_redirect = client.get(
             "/downloads/torrent",
@@ -317,7 +317,7 @@ def test_proxy_torrent_allows_same_origin_redirect(client: TestClient) -> None:
         return httpx.Response(200, content=SAMPLE_TORRENT_BYTES)
 
     with patch(
-        "app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(redirect_handler)
+        "app.services.torrent_proxy.stream.get_torrent_proxy_client", return_value=_mock_async_client(redirect_handler)
     ):
         response = client.get(
             "/downloads/torrent",
@@ -338,7 +338,9 @@ def test_proxy_torrent_enforces_max_size_and_timeout(
     def large_handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=b"x" * 64)
 
-    with patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(large_handler)):
+    with patch(
+        "app.services.torrent_proxy.stream.get_torrent_proxy_client", return_value=_mock_async_client(large_handler)
+    ):
         resp_large = client.get(
             "/downloads/torrent",
             params={"url": f"{TEST_JACKETT_URL}/dl/big"},
@@ -349,7 +351,9 @@ def test_proxy_torrent_enforces_max_size_and_timeout(
     def timeout_handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("read timed out")
 
-    with patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(timeout_handler)):
+    with patch(
+        "app.services.torrent_proxy.stream.get_torrent_proxy_client", return_value=_mock_async_client(timeout_handler)
+    ):
         resp_timeout = client.get(
             "/downloads/torrent",
             params={"url": f"{TEST_JACKETT_URL}/dl/slow"},
@@ -388,10 +392,13 @@ def test_send_downloads_qbittorrent_magnet_and_torrent_upload(
 
     with (
         patch(
-            "app.services.download_clients._create_download_http_client",
+            "app.services.download_clients.http._create_download_http_client",
             side_effect=lambda timeout: _mock_async_client(qb_handler),
         ),
-        patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(jackett_handler)),
+        patch(
+            "app.services.torrent_proxy.fetch.get_torrent_proxy_client",
+            return_value=_mock_async_client(jackett_handler),
+        ),
     ):
         response = client.post(
             "/downloads/send",
@@ -465,10 +472,13 @@ def test_send_downloads_transmission_handshake_and_partial_failure(
 
     with (
         patch(
-            "app.services.download_clients._create_download_http_client",
+            "app.services.download_clients.http._create_download_http_client",
             side_effect=lambda timeout: _mock_async_client(tr_handler),
         ),
-        patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(jackett_handler)),
+        patch(
+            "app.services.torrent_proxy.fetch.get_torrent_proxy_client",
+            return_value=_mock_async_client(jackett_handler),
+        ),
     ):
         response = client.post(
             "/downloads/send",
@@ -650,7 +660,7 @@ def test_proxy_torrent_rejects_same_origin_redirect_escaping_dl_prefix(
         return httpx.Response(302, headers={"Location": redirect_location})
 
     with patch(
-        "app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(redirect_handler)
+        "app.services.torrent_proxy.stream.get_torrent_proxy_client", return_value=_mock_async_client(redirect_handler)
     ):
         response = client.get(
             "/downloads/torrent",
@@ -673,7 +683,7 @@ def test_proxy_torrent_allows_subpath_dl_download_and_redirect(
         assert request.url.path == "/jackett/dl/step2"
         return httpx.Response(200, content=SAMPLE_TORRENT_BYTES)
 
-    with patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(handler)):
+    with patch("app.services.torrent_proxy.stream.get_torrent_proxy_client", return_value=_mock_async_client(handler)):
         response = client.get(
             "/downloads/torrent",
             params={"url": "https://jackett.test/jackett/dl/step1"},
@@ -729,7 +739,7 @@ async def test_shared_http_client_does_not_persist_cookies_and_proxy_sends_no_co
             cookies=init_http_client().cookies.jar,
         )
         async with mock_proxy:
-            with patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=mock_proxy):
+            with patch("app.services.torrent_proxy.fetch.get_torrent_proxy_client", return_value=mock_proxy):
                 first = await fetch_jackett_torrent(f"{TEST_JACKETT_URL}/dl/tracker/1")
                 second = await fetch_jackett_torrent(f"{TEST_JACKETT_URL}/dl/tracker/2")
 
@@ -796,7 +806,7 @@ def test_proxy_torrent_rejects_non_torrent_payloads_with_502(
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=body, headers={"Content-Type": content_type})
 
-    with patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(handler)):
+    with patch("app.services.torrent_proxy.stream.get_torrent_proxy_client", return_value=_mock_async_client(handler)):
         response = client.get(
             "/downloads/torrent",
             params={"url": f"{TEST_JACKETT_URL}/dl/tracker/bad"},
@@ -820,7 +830,7 @@ def test_proxy_torrent_accepts_valid_torrent_with_allowed_or_omitted_content_typ
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=SAMPLE_TORRENT_BYTES, headers=headers)
 
-    with patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(handler)):
+    with patch("app.services.torrent_proxy.stream.get_torrent_proxy_client", return_value=_mock_async_client(handler)):
         response = client.get(
             "/downloads/torrent",
             params={"url": f"{TEST_JACKETT_URL}/dl/tracker/valid"},
@@ -849,10 +859,13 @@ def test_send_downloads_records_item_failure_on_non_torrent_upstream_payload(
 
     with (
         patch(
-            "app.services.download_clients._create_download_http_client",
+            "app.services.download_clients.http._create_download_http_client",
             side_effect=lambda timeout: _mock_async_client(qb_handler),
         ),
-        patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(jackett_handler)),
+        patch(
+            "app.services.torrent_proxy.fetch.get_torrent_proxy_client",
+            return_value=_mock_async_client(jackett_handler),
+        ),
     ):
         response = client.post(
             "/downloads/send",
@@ -921,7 +934,7 @@ def test_proxy_torrent_route_returns_504_on_redirect_chain_deadline_exceeded(
         return httpx.Response(200, content=SAMPLE_TORRENT_BYTES)
 
     with patch(
-        "app.services.torrent_proxy.get_torrent_proxy_client",
+        "app.services.torrent_proxy.stream.get_torrent_proxy_client",
         return_value=_mock_async_client(slow_redirect_handler),
     ):
         response = client.get(
@@ -1001,10 +1014,13 @@ def test_send_downloads_qbittorrent_runs_concurrently_with_semaphore_bound_and_o
 
     with (
         patch(
-            "app.services.download_clients._create_download_http_client",
+            "app.services.download_clients.http._create_download_http_client",
             side_effect=lambda timeout: _mock_async_client(qb_handler),
         ),
-        patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(jackett_handler)),
+        patch(
+            "app.services.torrent_proxy.fetch.get_torrent_proxy_client",
+            return_value=_mock_async_client(jackett_handler),
+        ),
     ):
         started = time.monotonic()
         response = client.post("/downloads/send", headers=AUTH_HEADERS, json={"items": items})
@@ -1067,10 +1083,13 @@ def test_send_downloads_transmission_runs_concurrently_with_single_409_handshake
 
     with (
         patch(
-            "app.services.download_clients._create_download_http_client",
+            "app.services.download_clients.http._create_download_http_client",
             side_effect=lambda timeout: _mock_async_client(tr_handler),
         ),
-        patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(jackett_handler)),
+        patch(
+            "app.services.torrent_proxy.fetch.get_torrent_proxy_client",
+            return_value=_mock_async_client(jackett_handler),
+        ),
     ):
         started = time.monotonic()
         response = client.post("/downloads/send", headers=AUTH_HEADERS, json={"items": items})
@@ -1125,7 +1144,7 @@ def test_proxy_torrent_streams_multi_chunk_payload_and_closes_upstream(client: T
             headers={"Content-Type": "application/x-bittorrent"},
         )
 
-    with patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(handler)):
+    with patch("app.services.torrent_proxy.stream.get_torrent_proxy_client", return_value=_mock_async_client(handler)):
         response = client.get(
             "/downloads/torrent",
             params={"url": f"{TEST_JACKETT_URL}/dl/tracker/large"},
@@ -1141,7 +1160,9 @@ def test_proxy_torrent_returns_302_for_single_and_multi_hop_magnet_redirects(cli
     def single_hop(request: httpx.Request) -> httpx.Response:
         return httpx.Response(302, headers={"Location": SAMPLE_MAGNET})
 
-    with patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(single_hop)):
+    with patch(
+        "app.services.torrent_proxy.stream.get_torrent_proxy_client", return_value=_mock_async_client(single_hop)
+    ):
         resp = client.get(
             "/downloads/torrent",
             params={"url": f"{TEST_JACKETT_URL}/dl/tracker/magnet1"},
@@ -1157,7 +1178,9 @@ def test_proxy_torrent_returns_302_for_single_and_multi_hop_magnet_redirects(cli
             return httpx.Response(302, headers={"Location": "/dl/tracker/hop2"})
         return httpx.Response(302, headers={"Location": SAMPLE_MAGNET})
 
-    with patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(multi_hop)):
+    with patch(
+        "app.services.torrent_proxy.stream.get_torrent_proxy_client", return_value=_mock_async_client(multi_hop)
+    ):
         resp_multi = client.get(
             "/downloads/torrent",
             params={"url": f"{TEST_JACKETT_URL}/dl/tracker/hop1"},
@@ -1171,7 +1194,9 @@ def test_proxy_torrent_returns_302_for_single_and_multi_hop_magnet_redirects(cli
     def bad_magnet(request: httpx.Request) -> httpx.Response:
         return httpx.Response(302, headers={"Location": "magnet:"})
 
-    with patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(bad_magnet)):
+    with patch(
+        "app.services.torrent_proxy.stream.get_torrent_proxy_client", return_value=_mock_async_client(bad_magnet)
+    ):
         resp_bad = client.get(
             "/downloads/torrent",
             params={"url": f"{TEST_JACKETT_URL}/dl/tracker/badmagnet"},
@@ -1208,10 +1233,13 @@ def test_send_downloads_handles_jackett_magnet_redirect_for_qb_and_transmission(
 
     with (
         patch(
-            "app.services.download_clients._create_download_http_client",
+            "app.services.download_clients.http._create_download_http_client",
             side_effect=lambda timeout: _mock_async_client(dl_handler),
         ),
-        patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(jackett_handler)),
+        patch(
+            "app.services.torrent_proxy.fetch.get_torrent_proxy_client",
+            return_value=_mock_async_client(jackett_handler),
+        ),
     ):
         resp_qb = client.post(
             "/downloads/send",
@@ -1282,7 +1310,11 @@ def test_pooled_download_client_reuses_qbittorrent_and_transmission_sessions_and
         return httpx.Response(404)
 
     pooled_mock = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    with patch("app.services.download_clients._download_http_client", pooled_mock):
+    with patch.dict(
+        "app.services.download_clients.http._download_http_clients",
+        {"qbittorrent": pooled_mock, "transmission": pooled_mock},
+        clear=True,
+    ):
         # 5 consecutive single-item qBittorrent sends -> 1 login + 5 adds
         for i in range(5):
             r = client.post(
@@ -1375,10 +1407,13 @@ def test_send_downloads_aborts_batch_on_transport_error_with_at_most_one_jackett
 
     with (
         patch(
-            "app.services.download_clients._create_download_http_client",
+            "app.services.download_clients.http._create_download_http_client",
             side_effect=lambda timeout: _mock_async_client(offline_handler),
         ),
-        patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(jackett_handler)),
+        patch(
+            "app.services.torrent_proxy.fetch.get_torrent_proxy_client",
+            return_value=_mock_async_client(jackett_handler),
+        ),
     ):
         response = client.post(
             "/downloads/send",
@@ -1411,7 +1446,7 @@ def test_send_downloads_enforces_monotonic_batch_deadline(
 
     items = [{"id": f"d-{i}", "magnet_uri": f"magnet:?xt=urn:btih:{i + 1:040x}&dn=item-{i}"} for i in range(6)]
     with patch(
-        "app.services.download_clients._create_download_http_client",
+        "app.services.download_clients.http._create_download_http_client",
         side_effect=lambda timeout: _mock_async_client(slow_qb_handler),
     ):
         response = client.post(
@@ -1452,7 +1487,7 @@ async def test_download_clients_reject_remote_plaintext_http_urls_with_zero_outb
         return httpx.Response(200, text="Ok.")
 
     with patch(
-        "app.services.download_clients._create_download_http_client",
+        "app.services.download_clients.http._create_download_http_client",
         side_effect=lambda timeout: _mock_async_client(trap_handler),
     ):
         resp_clients = client.get("/downloads/clients", headers=AUTH_HEADERS)
@@ -1513,9 +1548,9 @@ async def test_torrent_proxy_stream_cleanup_unstarted_error_timeout_and_cancella
     from app.services.torrent_proxy import (
         ManagedTorrentStream,
         TorrentTimeoutError,
-        _close_stream_resources,
         open_jackett_torrent_stream,
     )
+    from app.services.torrent_proxy.stream import _close_stream_resources
 
     # 1. _close_stream_resources closes owned_client even when response.aclose() raises
     bad_response = MagicMock(spec=httpx.Response)
@@ -1640,7 +1675,7 @@ async def test_probe_qbittorrent_runs_concurrently_coalesces_401_and_enforces_sh
         return httpx.Response(404)
 
     with patch(
-        "app.services.download_clients._create_download_http_client",
+        "app.services.download_clients.http._create_download_http_client",
         side_effect=lambda timeout: _mock_async_client(qb_handler),
     ):
         started = time.monotonic()
@@ -1669,7 +1704,7 @@ async def test_probe_qbittorrent_runs_concurrently_coalesces_401_and_enforces_sh
         return httpx.Response(200, json={})
 
     with patch(
-        "app.services.download_clients._create_download_http_client",
+        "app.services.download_clients.http._create_download_http_client",
         side_effect=lambda timeout: _mock_async_client(slow_handler),
     ):
         started_slow = time.monotonic()
@@ -1708,7 +1743,7 @@ def test_qbittorrent_sid_cookie_never_leaks_to_transmission_on_same_host(
         return httpx.Response(200, json={"result": "success", "arguments": {"rpc-version": 17}})
 
     with patch(
-        "app.services.download_clients._create_download_http_client",
+        "app.services.download_clients.http._create_download_http_client",
         side_effect=lambda timeout: _mock_async_client(handler),
     ):
         resp = client.get("/downloads/clients", headers=AUTH_HEADERS)
@@ -1747,10 +1782,13 @@ def test_qbittorrent_send_uses_filtered_hashes_and_deduplicates_within_batch(
 
     with (
         patch(
-            "app.services.download_clients._create_download_http_client",
+            "app.services.download_clients.http._create_download_http_client",
             side_effect=lambda timeout: _mock_async_client(qb_handler),
         ),
-        patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(jackett_handler)),
+        patch(
+            "app.services.torrent_proxy.fetch.get_torrent_proxy_client",
+            return_value=_mock_async_client(jackett_handler),
+        ),
     ):
         # Mixed batch with duplicate magnets AND duplicate .torrent URLs
         resp = client.post(
@@ -1816,7 +1854,7 @@ def test_downloads_torrent_rejects_redirect_location_with_semicolon(client: Test
         )
 
     with patch(
-        "app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(redirect_handler)
+        "app.services.torrent_proxy.stream.get_torrent_proxy_client", return_value=_mock_async_client(redirect_handler)
     ):
         resp = client.get(
             "/downloads/torrent",
@@ -1890,7 +1928,9 @@ def test_inspect_torrent_endpoint_single_and_multifile_with_redaction_and_suspic
     def torrent_handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=multifile_torrent)
 
-    with patch("app.services.torrent_proxy.get_torrent_proxy_client", return_value=_mock_async_client(torrent_handler)):
+    with patch(
+        "app.services.torrent_proxy.fetch.get_torrent_proxy_client", return_value=_mock_async_client(torrent_handler)
+    ):
         resp = client.get(
             "/downloads/torrent/inspect",
             params={"url": f"{TEST_JACKETT_URL}/dl/tracker/pack.torrent"},
@@ -1934,7 +1974,7 @@ def test_inspect_torrent_endpoint_truncates_at_500_files_and_handles_magnet_redi
     )
 
     with patch(
-        "app.services.torrent_proxy.get_torrent_proxy_client",
+        "app.services.torrent_proxy.fetch.get_torrent_proxy_client",
         return_value=_mock_async_client(lambda req: httpx.Response(200, content=large_torrent)),
     ):
         resp = client.get(
@@ -1953,7 +1993,7 @@ def test_inspect_torrent_endpoint_truncates_at_500_files_and_handles_magnet_redi
     # Magnet redirect returns HTTP 200 with source="magnet" instead of 502
     magnet_target = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu%2024.04%20ISO"
     with patch(
-        "app.services.torrent_proxy.get_torrent_proxy_client",
+        "app.services.torrent_proxy.fetch.get_torrent_proxy_client",
         return_value=_mock_async_client(lambda req: httpx.Response(302, headers={"Location": magnet_target})),
     ):
         mag_resp = client.get(
