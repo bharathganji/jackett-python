@@ -82,6 +82,10 @@ class DownloadItemRequest(BaseModel):
     info_hash: str | None = None
     magnet_uri: str | None = None
     download_url: str | None = None
+    category: str | None = None
+    tags: list[str] | None = None
+    paused: bool | None = None
+    save_path: str | None = None
 
 
 class DownloadSendRequest(BaseModel):
@@ -188,6 +192,10 @@ class _ValidatedItem:
     info_hash: str | None
     magnet_uri: str | None
     download_url: str | None
+    category: str | None = None
+    tags: tuple[str, ...] | None = None
+    paused: bool | None = None
+    save_path: str | None = None
 
 
 @dataclass
@@ -195,6 +203,7 @@ class _QbSessionState:
     authenticated: bool = False
     generation: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    speed_limit_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 @dataclass
@@ -204,3 +213,6 @@ class _TransmissionSessionState:
     session_id: str | None = None
     rpc_version: int | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    speed_limit_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    cached_labels: list[str] = field(default_factory=list)
+    labels_cached_until: float = 0.0

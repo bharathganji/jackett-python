@@ -51,6 +51,8 @@ _indexer_memory_cache: dict[str, tuple[Any, float]] = {}
 _indexer_capabilities_map: dict[str, IndexerSearchCapabilities] = {}
 # In-memory negative Torznab cache: (indexer_id, torznab_func, param_scope) -> expires_at_monotonic
 _torznab_negative_cache: dict[tuple[str, str, tuple[str, ...]], float] = {}
+# In-memory negative queryless browse cache: (indexer_id, backend, category_scope) -> expires_at_monotonic
+_browse_negative_cache: dict[tuple[str, str, tuple[str, ...]], float] = {}
 # Stale fallback copy of detailed indexers for transient upstream failures
 _stale_detailed_indexers: list[DetailedIndexer] | None = None
 
@@ -177,6 +179,7 @@ def reset_cache_state(reset_disk_cache: bool = False) -> None:
         _indexer_memory_cache.clear()
         _indexer_capabilities_map.clear()
         _torznab_negative_cache.clear()
+        _browse_negative_cache.clear()
         _stale_detailed_indexers = None
         if reset_disk_cache:
             if cache is not _UNSET and cache is not None and hasattr(cache, "close"):
@@ -416,6 +419,48 @@ def clear_torznab_negative_cache() -> None:
     """Clear all negative Torznab capability entries from memory."""
     with _cache_lock:
         _torznab_negative_cache.clear()
+
+
+def is_browse_backend_unsupported_in_cache(
+    indexer_id: str,
+    backend: str,
+    category_scope: tuple[str, ...],
+) -> bool:
+    """Check whether queryless browse is negatively cached for (indexer_id, backend, category_scope)."""
+    now = time.monotonic()
+    keys_to_check: list[tuple[str, str, tuple[str, ...]]] = [(indexer_id, backend, ())]
+    if category_scope:
+        keys_to_check.append((indexer_id, backend, category_scope))
+
+    with _cache_lock:
+        for key in keys_to_check:
+            expires_at = _browse_negative_cache.get(key)
+            if expires_at is None:
+                continue
+            if now < expires_at:
+                return True
+            _browse_negative_cache.pop(key, None)
+    return False
+
+
+def record_browse_backend_unsupported_in_cache(
+    indexer_id: str,
+    backend: str,
+    category_scope: tuple[str, ...],
+    ttl_seconds: float | None = None,
+) -> None:
+    """Record a queryless browse rejection in memory with a monotonic TTL."""
+    ttl = get_settings().TORZNAB_UNSUPPORTED_CACHE_TTL_SECONDS if ttl_seconds is None else ttl_seconds
+    if ttl <= 0.0:
+        return
+    with _cache_lock:
+        _browse_negative_cache[(indexer_id, backend, category_scope)] = time.monotonic() + ttl
+
+
+def clear_browse_negative_cache() -> None:
+    """Clear all negative queryless browse entries from memory."""
+    with _cache_lock:
+        _browse_negative_cache.clear()
 
 
 def get_stale_detailed_indexers_from_cache() -> list[DetailedIndexer] | None:

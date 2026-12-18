@@ -12,7 +12,12 @@ from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 import httpx
 
 from app.config import Settings, get_settings
-from app.services.bencode import decode_bencode, find_bencoded_info_span
+from app.services.bencode import (
+    TorrentInspectFileEntry,
+    find_bencoded_info_span,
+    parse_torrent_for_inspection,
+)
+from app.services.cpu_pool import run_in_cpu_pool_with_fallback
 from app.services.download_helpers import extract_magnet_infohash
 from app.services.http_client import create_cookieless_jar, get_torrent_proxy_client, redact_url
 from app.services.utils import sanitize_http_url, sanitize_magnet_uri
@@ -61,6 +66,8 @@ class TorrentFetchResult:
 
     torrent_bytes: bytes | None = None
     magnet_uri: str | None = None
+    info_span: tuple[int, int] | None = None
+    info_hash: str | None = None
 
 
 @dataclass(frozen=True)
@@ -233,8 +240,11 @@ def _validate_torrent_content_type(response: httpx.Response) -> None:
         raise TorrentFetchError(f"Upstream Jackett returned non-torrent content type: {media_type}")
 
 
-def validate_bencoded_torrent(payload: bytes) -> None:
-    """Validate that payload is a complete bencoded dictionary containing a top-level 'info' dictionary."""
+def validate_bencoded_torrent(payload: bytes) -> tuple[int, int]:
+    """
+    Validate that payload is a complete bencoded dictionary containing a top-level 'info' dictionary
+    and return its validated (start, end) byte span.
+    """
     try:
         info_span = find_bencoded_info_span(payload)
     except ValueError as exc:
@@ -242,6 +252,37 @@ def validate_bencoded_torrent(payload: bytes) -> None:
 
     if info_span is None:
         raise TorrentFetchError("Upstream Jackett response is missing a valid torrent info dictionary")
+    return info_span
+
+
+def _validate_torrent_payload_worker(
+    payload: bytes,
+    compute_infohash: bool = False,
+) -> tuple[tuple[int, int], str | None]:
+    """Top-level picklable worker validating a .torrent payload and optionally computing SHA-1 infohash."""
+    info_span = validate_bencoded_torrent(payload)
+    info_hash: str | None = None
+    if compute_infohash:
+        start, end = info_span
+        info_hash = hashlib.sha1(memoryview(payload)[start:end], usedforsecurity=False).hexdigest().lower()
+    return info_span, info_hash
+
+
+async def _validate_torrent_payload_offloaded(
+    payload: bytes,
+    *,
+    compute_infohash: bool = False,
+    settings: Settings | None = None,
+) -> tuple[tuple[int, int], str | None]:
+    current = settings or get_settings()
+    if current.TORZNAB_XML_PARSE_WORKERS > 0 and len(payload) >= current.TORRENT_BENCODE_PROCESS_POOL_MIN_BYTES:
+        return await run_in_cpu_pool_with_fallback(
+            _validate_torrent_payload_worker,
+            payload,
+            compute_infohash,
+            settings=current,
+        )
+    return _validate_torrent_payload_worker(payload, compute_infohash)
 
 
 def _check_content_length(response: httpx.Response, max_bytes: int) -> None:
@@ -384,6 +425,10 @@ async def _fetch_with_client(
     jackett_api_url: str,
     timeout: float,
     max_bytes: int,
+    *,
+    settings: Settings | None = None,
+    validate_bencode: bool = True,
+    compute_infohash: bool = False,
 ) -> TorrentFetchResult:
     """Fetch validated .torrent bytes or magnet redirect under a single monotonic deadline."""
     deadline = time.monotonic() + timeout
@@ -398,8 +443,19 @@ async def _fetch_with_client(
             raise TorrentTimeoutError("Timed out fetching torrent file from Jackett")
         async with asyncio.timeout(remaining):
             payload = await _read_bounded_response(response, max_bytes, deadline)
-        validate_bencoded_torrent(payload)
-        return TorrentFetchResult(torrent_bytes=payload)
+        info_span: tuple[int, int] | None = None
+        info_hash: str | None = None
+        if validate_bencode:
+            info_span, info_hash = await _validate_torrent_payload_offloaded(
+                payload,
+                compute_infohash=compute_infohash,
+                settings=settings,
+            )
+        return TorrentFetchResult(
+            torrent_bytes=payload,
+            info_span=info_span,
+            info_hash=info_hash,
+        )
     except (TorrentTooLargeError, TorrentTimeoutError, TorrentFetchError):
         raise
     except (httpx.TimeoutException, TimeoutError) as exc:
@@ -422,6 +478,8 @@ async def fetch_jackett_torrent(
     settings: Settings | None = None,
     http_client: httpx.AsyncClient | None = None,
     timeout_override: float | None = None,
+    validate_bencode: bool = True,
+    compute_infohash: bool = False,
 ) -> TorrentFetchResult:
     """
     Validate url against JACKETT_API_URL and fetch the .torrent binary (or resolved magnet: redirect)
@@ -441,6 +499,9 @@ async def fetch_jackett_torrent(
             current_settings.JACKETT_API_URL,
             timeout,
             max_bytes,
+            settings=current_settings,
+            validate_bencode=validate_bencode,
+            compute_infohash=compute_infohash,
         )
 
     async with httpx.AsyncClient(
@@ -454,6 +515,9 @@ async def fetch_jackett_torrent(
             current_settings.JACKETT_API_URL,
             timeout,
             max_bytes,
+            settings=current_settings,
+            validate_bencode=validate_bencode,
+            compute_infohash=compute_infohash,
         )
 
 
@@ -708,13 +772,15 @@ def _redact_tracker_url(raw: object) -> str | None:
     return f"{scheme}://{host}"
 
 
-def _extract_redacted_trackers(root: dict[bytes, object]) -> list[str]:
+def _extract_redacted_trackers_from_fields(
+    announce: bytes | None,
+    announce_list: list[object] | None,
+) -> list[str]:
     trackers: set[str] = set()
-    primary = _redact_tracker_url(root.get(b"announce"))
+    primary = _redact_tracker_url(announce)
     if primary:
         trackers.add(primary)
 
-    announce_list = root.get(b"announce-list")
     if isinstance(announce_list, list):
         for tier in announce_list:
             if isinstance(tier, list):
@@ -735,36 +801,55 @@ def _extract_file_extension(path: str) -> str:
     return ext.lower() if ext else "(none)"
 
 
-def _parse_multifile_entries(raw_files: list[object]) -> list[tuple[str, int]]:
-    entries: list[tuple[str, int]] = []
-    for item in raw_files:
-        if not isinstance(item, dict):
-            continue
-        raw_len = item.get(b"length")
-        size = raw_len if isinstance(raw_len, int) and not isinstance(raw_len, bool) and raw_len >= 0 else 0
-        raw_path = item.get(b"path.utf-8") or item.get(b"path")
-        if not isinstance(raw_path, list):
-            continue
-        segments = [_decode_bencode_text(seg) for seg in raw_path]
-        cleaned = [seg.replace("\\", "/").strip("/") for seg in segments if seg]
-        joined = "/".join(seg for seg in cleaned if seg)
-        if joined:
-            entries.append((joined, size))
-    return entries
+def _clean_segment_span(payload: bytes, start: int, end: int) -> str:
+    text = _CONTROL_CHARS_RE.sub("", payload[start:end].decode("utf-8", errors="replace")).strip()
+    if not text:
+        return ""
+    return text.replace("\\", "/").strip("/")
 
 
-def _summarize_torrent_files(
-    entries: list[tuple[str, int]],
+def _last_non_empty_segment(payload: bytes, spans: tuple[tuple[int, int], ...]) -> str | None:
+    for start, end in reversed(spans):
+        cleaned = _clean_segment_span(payload, start, end)
+        if cleaned:
+            return cleaned
+    return None
+
+
+def _join_normalized_path(payload: bytes, spans: tuple[tuple[int, int], ...]) -> str:
+    parts: list[str] = []
+    for start, end in spans:
+        cleaned = _clean_segment_span(payload, start, end)
+        if cleaned:
+            parts.append(cleaned)
+    return "/".join(parts)
+
+
+def _format_extensions_summary(ext_stats: dict[str, list[int]]) -> list[dict[str, Any]]:
+    return [
+        {"extension": ext, "count": stats[0], "size": stats[1]}
+        for ext, stats in sorted(ext_stats.items(), key=lambda kv: (-kv[1][1], -kv[1][0], kv[0]))
+    ]
+
+
+def _summarize_multifile_spans(
+    payload: bytes,
+    entries: list[TorrentInspectFileEntry],
 ) -> tuple[int, int, bool, list[dict[str, Any]], list[dict[str, Any]], list[str]]:
-    total_files = len(entries)
+    total_files = 0
     total_size = 0
     ext_stats: dict[str, list[int]] = {}
     suspicious_files: list[str] = []
     bounded_files: list[dict[str, Any]] = []
 
-    for index, (path, size) in enumerate(entries):
+    for entry in entries:
+        last_seg = _last_non_empty_segment(payload, entry.path_spans)
+        if last_seg is None:
+            continue
+        total_files += 1
+        size = entry.size
         total_size += size
-        ext = _extract_file_extension(path)
+        ext = _extract_file_extension(last_seg)
         bucket = ext_stats.get(ext)
         if bucket is None:
             ext_stats[ext] = [1, size]
@@ -772,62 +857,73 @@ def _summarize_torrent_files(
             bucket[0] += 1
             bucket[1] += size
 
-        if ext in SUSPICIOUS_EXTENSIONS and len(suspicious_files) < MAX_INSPECT_FILES:
-            suspicious_files.append(path)
-        if index < MAX_INSPECT_FILES:
-            bounded_files.append({"path": path, "size": size})
+        need_bounded = total_files <= MAX_INSPECT_FILES
+        need_suspicious = ext in SUSPICIOUS_EXTENSIONS and len(suspicious_files) < MAX_INSPECT_FILES
+        if need_bounded or need_suspicious:
+            full_path = _join_normalized_path(payload, entry.path_spans)
+            if need_bounded:
+                bounded_files.append({"path": full_path, "size": size})
+            if need_suspicious:
+                suspicious_files.append(full_path)
 
-    extensions = [
-        {"extension": ext, "count": stats[0], "size": stats[1]}
-        for ext, stats in sorted(ext_stats.items(), key=lambda kv: (-kv[1][1], -kv[1][0], kv[0]))
-    ]
-    return total_size, total_files, total_files > MAX_INSPECT_FILES, bounded_files, extensions, suspicious_files
+    return (
+        total_size,
+        total_files,
+        total_files > MAX_INSPECT_FILES,
+        bounded_files,
+        _format_extensions_summary(ext_stats),
+        suspicious_files,
+    )
+
+
+def _summarize_single_file(
+    name: str,
+    size: int,
+) -> tuple[int, int, bool, list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    ext = _extract_file_extension(name)
+    suspicious_files = [name] if ext in SUSPICIOUS_EXTENSIONS else []
+    return (
+        size,
+        1,
+        False,
+        [{"path": name, "size": size}],
+        [{"extension": ext, "count": 1, "size": size}],
+        suspicious_files,
+    )
 
 
 def inspect_torrent_bytes(payload: bytes) -> dict[str, Any]:
-    """Decode validated .torrent bytes into bounded file-tree and metadata inspection output."""
+    """Decode validated .torrent bytes in a single selective pass into bounded file-tree and metadata output."""
     try:
-        info_span = find_bencoded_info_span(payload)
-        decoded = decode_bencode(payload)
+        parsed = parse_torrent_for_inspection(payload)
     except ValueError as exc:
         raise TorrentFetchError("Upstream Jackett response is not a valid .torrent file") from exc
 
-    if info_span is None or not isinstance(decoded, dict):
+    if parsed is None:
         raise TorrentFetchError("Upstream Jackett response is missing a valid torrent info dictionary")
 
-    info = decoded.get(b"info")
-    if not isinstance(info, dict):
-        raise TorrentFetchError("Upstream Jackett response is missing a valid torrent info dictionary")
+    start, end = parsed.info_span
+    info_hash = hashlib.sha1(memoryview(payload)[start:end], usedforsecurity=False).hexdigest().lower()
+    name = _decode_bencode_text(parsed.name_utf8 or parsed.name) or "Unknown"
 
-    info_hash = hashlib.sha1(payload[info_span[0] : info_span[1]], usedforsecurity=False).hexdigest().lower()
-    name = _decode_bencode_text(info.get(b"name.utf-8") or info.get(b"name")) or "Unknown"
-
-    raw_files = info.get(b"files")
-    if isinstance(raw_files, list):
-        entries = _parse_multifile_entries(raw_files)
+    if parsed.files is not None:
+        total_size, total_files, truncated, files, extensions, suspicious_files = _summarize_multifile_spans(
+            payload, parsed.files
+        )
     else:
-        raw_len = info.get(b"length")
-        single_size = raw_len if isinstance(raw_len, int) and not isinstance(raw_len, bool) and raw_len >= 0 else 0
-        entries = [(name, single_size)]
+        single_size = parsed.length if parsed.length is not None and parsed.length >= 0 else 0
+        total_size, total_files, truncated, files, extensions, suspicious_files = _summarize_single_file(
+            name, single_size
+        )
 
-    total_size, total_files, truncated, files, extensions, suspicious_files = _summarize_torrent_files(entries)
-
-    raw_piece_len = info.get(b"piece length")
-    piece_length = (
-        raw_piece_len
-        if isinstance(raw_piece_len, int) and not isinstance(raw_piece_len, bool) and raw_piece_len > 0
+    piece_length = parsed.piece_length if parsed.piece_length is not None and parsed.piece_length > 0 else None
+    piece_count = (
+        parsed.pieces_byte_length // 20
+        if parsed.pieces_byte_length is not None and parsed.pieces_byte_length >= 20
         else None
     )
-    raw_pieces = info.get(b"pieces")
-    piece_count = len(raw_pieces) // 20 if isinstance(raw_pieces, bytes) and len(raw_pieces) >= 20 else None
-    raw_creation = decoded.get(b"creation date")
-    creation_date = (
-        raw_creation
-        if isinstance(raw_creation, int) and not isinstance(raw_creation, bool) and raw_creation > 0
-        else None
-    )
-    raw_private = info.get(b"private")
-    is_private = isinstance(raw_private, int) and not isinstance(raw_private, bool) and raw_private == 1
+    creation_date = parsed.creation_date if parsed.creation_date is not None and parsed.creation_date > 0 else None
+    is_private = parsed.private == 1
 
     return {
         "source": "torrent",
@@ -839,11 +935,11 @@ def inspect_torrent_bytes(payload: bytes) -> dict[str, Any]:
         "extensions": extensions,
         "suspicious_files": suspicious_files,
         "is_private": is_private,
-        "comment": _decode_bencode_text(decoded.get(b"comment")),
+        "comment": _decode_bencode_text(parsed.comment),
         "creation_date": creation_date,
         "piece_length": piece_length,
         "piece_count": piece_count,
-        "trackers": _extract_redacted_trackers(decoded),
+        "trackers": _extract_redacted_trackers_from_fields(parsed.announce, parsed.announce_list),
         "info_hash": info_hash,
     }
 
@@ -880,9 +976,18 @@ async def inspect_jackett_torrent(
     settings: Settings | None = None,
     http_client: httpx.AsyncClient | None = None,
 ) -> dict[str, Any]:
-    """Fetch a validated Jackett .torrent (or magnet redirect) and return parsed metadata."""
-    fetched = await fetch_jackett_torrent(url, settings=settings, http_client=http_client)
+    """Fetch a Jackett .torrent (or magnet redirect) and validate/inspect it in a single pass."""
+    current = settings or get_settings()
+    fetched = await fetch_jackett_torrent(
+        url,
+        settings=current,
+        http_client=http_client,
+        validate_bencode=False,
+    )
     if fetched.magnet_uri is not None:
         return inspect_magnet_uri(fetched.magnet_uri)
     assert fetched.torrent_bytes is not None
-    return inspect_torrent_bytes(fetched.torrent_bytes)
+    payload = fetched.torrent_bytes
+    if current.TORZNAB_XML_PARSE_WORKERS > 0 and len(payload) >= current.TORRENT_BENCODE_PROCESS_POOL_MIN_BYTES:
+        return await run_in_cpu_pool_with_fallback(inspect_torrent_bytes, payload, settings=current)
+    return inspect_torrent_bytes(payload)

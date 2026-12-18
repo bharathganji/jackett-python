@@ -120,16 +120,24 @@ def extract_magnet_infohash(magnet_uri: str | None) -> str | None:
     return None
 
 
-def extract_torrent_bytes_infohash(payload: bytes) -> str | None:
+def extract_torrent_bytes_infohash(
+    payload: bytes,
+    info_span: tuple[int, int] | None = None,
+) -> str | None:
     """Compute lowercase BitTorrent v1 SHA-1 info_hash from raw bencoded .torrent bytes."""
-    try:
-        span = find_bencoded_info_span(payload)
-    except ValueError:
-        return None
-    if span is None:
-        return None
+    if info_span is None:
+        try:
+            span = find_bencoded_info_span(payload)
+        except ValueError:
+            return None
+        if span is None:
+            return None
+    else:
+        span = info_span
+        if span[0] < 0 or span[1] < span[0] or span[1] > len(payload):
+            return None
     start, end = span
-    return hashlib.sha1(payload[start:end], usedforsecurity=False).hexdigest().lower()
+    return hashlib.sha1(memoryview(payload)[start:end], usedforsecurity=False).hexdigest().lower()
 
 
 def _clamp_progress(value: Any) -> float:

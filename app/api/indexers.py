@@ -8,6 +8,7 @@ from fastapi import HTTPException
 from app.config import Settings, get_settings
 from app.services.cache import (
     DetailedIndexer,
+    clear_browse_negative_cache,
     clear_torznab_negative_cache,
     get_configured_indexers_from_cache,
     get_detailed_configured_indexers_from_cache,
@@ -155,6 +156,7 @@ async def load_detailed_indexers(
         simple_indexers = [indexer["id"] for indexer in detailed_indexers if "id" in indexer]
         await asyncio.to_thread(set_configured_indexers_in_cache, simple_indexers)
         clear_torznab_negative_cache()
+        clear_browse_negative_cache()
         if refresh:
             _last_refresh_time = time.monotonic()
 

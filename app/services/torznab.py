@@ -1,5 +1,4 @@
 import re
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import Any, Literal, TypedDict
 from xml.parsers import expat
@@ -435,20 +434,17 @@ def _apply_enclosure(item_dict: dict[str, Any], attrib: dict[str, str]) -> None:
         item_dict["Size"] = enc_len
 
 
-def _apply_rss_child(
+def _apply_leaf_field(
     item_dict: dict[str, Any],
     categories: list[int],
-    child: ET.Element,
+    tag: str,
+    attrs: dict[str, str],
+    text: str,
 ) -> None:
-    tag = _local_tag(child.tag)
-    text = (child.text or "").strip()
-
-    if tag == "attr":
-        _apply_torznab_attr(item_dict, categories, child.attrib.get("name", ""), child.attrib.get("value", ""))
-    elif tag in _RSS_TEXT_FIELDS and text:
+    if tag in _RSS_TEXT_FIELDS and text:
         item_dict[_RSS_TEXT_FIELDS[tag]] = text
     elif tag == "guid" and text and "Details" not in item_dict:
-        if child.attrib.get("isPermaLink", "true").lower() != "false" and text.startswith(("http://", "https://")):
+        if attrs.get("isPermaLink", "true").lower() != "false" and text.startswith(("http://", "https://")):
             item_dict["Details"] = text
     elif tag == "size":
         parsed_size = _parse_int(text)
@@ -456,78 +452,148 @@ def _apply_rss_child(
             item_dict["Size"] = parsed_size
     elif tag == "category":
         _append_category(categories, text)
-    elif tag == "enclosure":
-        _apply_enclosure(item_dict, child.attrib)
-
-
-def _parse_rss_item(elem: ET.Element, indexer_id: str) -> dict[str, Any]:
-    item_dict: dict[str, Any] = {"Tracker": indexer_id}
-    categories: list[int] = []
-    for child in elem:
-        _apply_rss_child(item_dict, categories, child)
-    if categories:
-        item_dict["Category"] = categories
-    return item_dict
 
 
 def _reject_unsafe_xml_decl(*_args: Any, **_kwargs: Any) -> Any:
     raise TorznabParseError("Unsafe XML declaration rejected from Torznab API")
 
 
-def _validate_xml_with_expat(content: bytes) -> None:
+_TRACKED_LEAF_TAGS = frozenset(_RSS_TEXT_FIELDS.keys()) | frozenset({"guid", "size", "category"})
+
+
+class _TorznabStreamParser:
+    """Single-pass streaming Expat state machine for Torznab RSS XML responses."""
+
+    def __init__(self, indexer_id: str) -> None:
+        self._indexer_id = indexer_id
+        self.depth = 0
+        self.saw_root = False
+        self.root_error: tuple[str, str] | None = None
+        self.found_channel = False
+        self._in_first_channel = False
+        self._in_item = False
+        self._current_item: dict[str, Any] | None = None
+        self._current_categories: list[int] = []
+        self._active_field_tag: str | None = None
+        self._active_field_attrs: dict[str, str] = {}
+        self._saw_nested_in_field = False
+        self._text_chunks: list[str] = []
+        self.results: list[dict[str, Any]] = []
+
+    def _start_item_child(self, tag: str, attrs: dict[str, str]) -> None:
+        assert self._current_item is not None
+        if tag == "attr":
+            _apply_torznab_attr(
+                self._current_item,
+                self._current_categories,
+                attrs.get("name", ""),
+                attrs.get("value", ""),
+            )
+        elif tag == "enclosure":
+            _apply_enclosure(self._current_item, attrs)
+        elif tag in _TRACKED_LEAF_TAGS:
+            self._active_field_tag = tag
+            self._active_field_attrs = attrs
+            self._saw_nested_in_field = False
+            self._text_chunks.clear()
+
+    def start_element(self, name: str, attrs: dict[str, str]) -> None:
+        self.depth += 1
+        tag = _local_tag(name)
+        if self.depth == 1:
+            self.saw_root = True
+            if tag == "error":
+                code = attrs.get("code", "").strip()
+                description = attrs.get("description", "Torznab API error").strip()
+                self.root_error = (code, description)
+        elif self.depth == 2:
+            if tag == "channel" and not self.found_channel:
+                self.found_channel = True
+                self._in_first_channel = True
+        elif self.depth == 3 and self._in_first_channel:
+            if tag == "item":
+                self._in_item = True
+                self._current_item = {"Tracker": self._indexer_id}
+                self._current_categories = []
+        elif self.depth == 4 and self._in_item:
+            self._start_item_child(tag, attrs)
+        elif self.depth == 5 and self._active_field_tag is not None:
+            self._saw_nested_in_field = True
+
+    def char_data(self, data: str) -> None:
+        if self.depth == 4 and self._active_field_tag is not None and not self._saw_nested_in_field:
+            self._text_chunks.append(data)
+
+    def end_element(self, _name: str) -> None:
+        if self.depth == 4 and self._active_field_tag is not None and self._current_item is not None:
+            text = "".join(self._text_chunks).strip()
+            _apply_leaf_field(
+                self._current_item,
+                self._current_categories,
+                self._active_field_tag,
+                self._active_field_attrs,
+                text,
+            )
+            self._active_field_tag = None
+            self._active_field_attrs = {}
+            self._saw_nested_in_field = False
+            self._text_chunks.clear()
+        elif self.depth == 3 and self._in_item and self._current_item is not None:
+            if self._current_categories:
+                self._current_item["Category"] = self._current_categories
+            self.results.append(self._current_item)
+            self._in_item = False
+            self._current_item = None
+            self._current_categories = []
+        elif self.depth == 2 and self._in_first_channel:
+            self._in_first_channel = False
+        self.depth -= 1
+
+
+def _raise_torznab_root_error(code: str, description: str) -> None:
+    if code in _TORZNAB_AUTH_ERROR_CODES:
+        raise TorznabAuthError(f"Torznab authentication failed (code {code})")
+    if code in _TORZNAB_UNSUPPORTED_ERROR_CODES:
+        raise TorznabUnsupportedError(f"Torznab unsupported query (code {code}): {description}", code=code)
+    raise TorznabParseError(f"Torznab error {code}: {description}" if code else description)
+
+
+def parse_torznab_xml(content: bytes, indexer_id: str) -> list[dict[str, Any]]:
     """
-    Validate XML bytes at the Expat parser layer across all encodings (UTF-8, UTF-16LE/BE, UTF-32)
-    so DOCTYPE and ENTITY declarations are rejected before ElementTree expands entities.
+    Safely parse a Torznab RSS XML response in a single streaming Expat pass into raw result dicts
+    compatible with `trimmed_result`. Rejects DOCTYPE/ENTITY declarations across all encodings to
+    prevent XXE and entity expansion attacks. Raises TorznabAuthError on auth errors,
+    TorznabUnsupportedError on unsupported-parameter errors, and TorznabParseError on malformed or unsafe XML.
     """
-    parser = expat.ParserCreate()
+    if not content:
+        raise TorznabParseError("Empty XML response from Torznab API")
+
+    stream = _TorznabStreamParser(indexer_id)
+    parser = expat.ParserCreate(namespace_separator="}")
+    parser.buffer_text = True
     parser.StartDoctypeDeclHandler = _reject_unsafe_xml_decl
     parser.EntityDeclHandler = _reject_unsafe_xml_decl
     parser.UnparsedEntityDeclHandler = _reject_unsafe_xml_decl
     parser.ExternalEntityRefHandler = _reject_unsafe_xml_decl
+    parser.StartElementHandler = stream.start_element
+    parser.CharacterDataHandler = stream.char_data
+    parser.EndElementHandler = stream.end_element
+
     try:
         parser.Parse(content, True)
     except TorznabParseError:
         raise
     except expat.ExpatError as exc:
+        if not stream.saw_root and not content.strip():
+            raise TorznabParseError("Empty XML response from Torznab API") from exc
+        if _XML_FORBIDDEN_DECL_RE.search(content):
+            raise TorznabParseError("Unsafe XML declaration rejected from Torznab API") from exc
         raise TorznabParseError("Invalid XML response from Torznab API") from exc
 
+    if stream.root_error is not None:
+        _raise_torznab_root_error(*stream.root_error)
 
-def parse_torznab_xml(content: bytes, indexer_id: str) -> list[dict[str, Any]]:
-    """
-    Safely parse a Torznab RSS XML response into raw result dicts compatible with `trimmed_result`.
-    Rejects DOCTYPE/ENTITY declarations across all encodings to prevent XXE and entity expansion attacks.
-    Raises TorznabAuthError on auth errors, TorznabUnsupportedError on unsupported-parameter errors,
-    and TorznabParseError on malformed or unsafe XML.
-    """
-    if not content or not content.strip():
-        raise TorznabParseError("Empty XML response from Torznab API")
-
-    if _XML_FORBIDDEN_DECL_RE.search(content):
-        raise TorznabParseError("Unsafe XML declaration rejected from Torznab API")
-
-    _validate_xml_with_expat(content)
-
-    try:
-        root = ET.fromstring(content)
-    except ET.ParseError as exc:
-        raise TorznabParseError("Invalid XML response from Torznab API") from exc
-
-    root_tag = _local_tag(root.tag)
-    if root_tag == "error":
-        code = root.attrib.get("code", "").strip()
-        description = root.attrib.get("description", "Torznab API error").strip()
-        if code in _TORZNAB_AUTH_ERROR_CODES:
-            raise TorznabAuthError(f"Torznab authentication failed (code {code})")
-        if code in _TORZNAB_UNSUPPORTED_ERROR_CODES:
-            raise TorznabUnsupportedError(f"Torznab unsupported query (code {code}): {description}", code=code)
-        raise TorznabParseError(f"Torznab error {code}: {description}" if code else description)
-
-    channel = next((child for child in root if _local_tag(child.tag) == "channel"), None)
-    if channel is None:
+    if not stream.found_channel:
         raise TorznabParseError("Invalid Torznab RSS structure: missing channel")
 
-    results: list[dict[str, Any]] = []
-    for child in channel:
-        if _local_tag(child.tag) == "item":
-            results.append(_parse_rss_item(child, indexer_id))
-    return results
+    return stream.results

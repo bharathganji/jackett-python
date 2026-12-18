@@ -12,9 +12,12 @@ from app.config import Settings
 from app.services.download_clients.config import _client_info
 from app.services.download_clients.http import (
     _acquire_download_http_client,
+    _acquire_lock_with_deadline,
     _failed_item,
     _get_qb_session_state,
     _remaining_budget,
+    _require_budget,
+    _run_primary_with_telemetry,
 )
 from app.services.download_clients.schemas import (
     _TRANSPORT_ERRORS,
@@ -70,11 +73,17 @@ async def _qb_login(
     kwargs: dict[str, Any] = {}
     if timeout is not None:
         kwargs["timeout"] = timeout
-    response = await client.post(
-        f"{cfg.url}/api/v2/auth/login",
-        data={"username": cfg.username, "password": cfg.password},
-        **kwargs,
-    )
+        async with asyncio.timeout(timeout):
+            response = await client.post(
+                f"{cfg.url}/api/v2/auth/login",
+                data={"username": cfg.username, "password": cfg.password},
+                **kwargs,
+            )
+    else:
+        response = await client.post(
+            f"{cfg.url}/api/v2/auth/login",
+            data={"username": cfg.username, "password": cfg.password},
+        )
     return response.status_code == 200 and response.text.strip().lower() == "ok."
 
 
@@ -83,11 +92,23 @@ async def _qb_ensure_authenticated(
     cfg: _ConfiguredClient,
     state: _QbSessionState,
     timeout: float,
+    *,
+    deadline: float | None = None,
 ) -> bool:
     if not cfg.username and not cfg.password:
         return True
     if state.authenticated:
         return True
+    if deadline is not None:
+        async with _acquire_lock_with_deadline(state.lock, deadline, timeout):
+            if state.authenticated:
+                return True
+            step_timeout = _require_budget(deadline, timeout)
+            ok = await _qb_login(client, cfg, timeout=step_timeout)
+            state.authenticated = ok
+            if ok:
+                state.generation += 1
+            return ok
     async with state.lock:
         if state.authenticated:
             return True
@@ -104,9 +125,22 @@ async def _qb_reauthenticate(
     state: _QbSessionState,
     failed_generation: int,
     timeout: float,
+    *,
+    deadline: float | None = None,
 ) -> bool:
     if not cfg.username and not cfg.password:
         return False
+    if deadline is not None:
+        async with _acquire_lock_with_deadline(state.lock, deadline, timeout):
+            if state.authenticated and state.generation != failed_generation:
+                return True
+            state.authenticated = False
+            step_timeout = _require_budget(deadline, timeout)
+            ok = await _qb_login(client, cfg, timeout=step_timeout)
+            state.authenticated = ok
+            if ok:
+                state.generation += 1
+            return ok
     async with state.lock:
         if state.authenticated and state.generation != failed_generation:
             return True
@@ -118,6 +152,31 @@ async def _qb_reauthenticate(
         return ok
 
 
+async def _qb_get_once(
+    client: httpx.AsyncClient,
+    url: str,
+    params: dict[str, str] | None,
+    timeout: float,
+    deadline: float | None,
+) -> httpx.Response:
+    step_timeout = _require_budget(deadline, timeout) if deadline is not None else timeout
+    async with asyncio.timeout(step_timeout):
+        return await client.get(url, params=params, timeout=step_timeout)
+
+
+async def _qb_post_once(
+    client: httpx.AsyncClient,
+    url: str,
+    data: dict[str, str],
+    files: dict[str, tuple[str, bytes, str]] | None,
+    timeout: float,
+    deadline: float | None,
+) -> httpx.Response:
+    step_timeout = _require_budget(deadline, timeout) if deadline is not None else timeout
+    async with asyncio.timeout(step_timeout):
+        return await client.post(url, data=data, files=files, timeout=step_timeout)
+
+
 async def _qb_get_authed(
     client: httpx.AsyncClient,
     cfg: _ConfiguredClient,
@@ -126,11 +185,15 @@ async def _qb_get_authed(
     timeout: float,
     *,
     params: dict[str, str] | None = None,
+    deadline: float | None = None,
 ) -> httpx.Response:
     gen = state.generation
-    response = await client.get(f"{cfg.url}{path}", params=params, timeout=timeout)
-    if response.status_code in (401, 403) and await _qb_reauthenticate(client, cfg, state, gen, timeout):
-        response = await client.get(f"{cfg.url}{path}", params=params, timeout=timeout)
+    url = f"{cfg.url}{path}"
+    response = await _qb_get_once(client, url, params, timeout, deadline)
+    if response.status_code in (401, 403) and await _qb_reauthenticate(
+        client, cfg, state, gen, timeout, deadline=deadline
+    ):
+        response = await _qb_get_once(client, url, params, timeout, deadline)
     return response
 
 
@@ -143,11 +206,15 @@ async def _qb_post_authed(
     timeout: float,
     *,
     files: dict[str, tuple[str, bytes, str]] | None = None,
+    deadline: float | None = None,
 ) -> httpx.Response:
     gen = state.generation
-    response = await client.post(f"{cfg.url}{path}", data=data, files=files, timeout=timeout)
-    if response.status_code in (401, 403) and await _qb_reauthenticate(client, cfg, state, gen, timeout):
-        response = await client.post(f"{cfg.url}{path}", data=data, files=files, timeout=timeout)
+    url = f"{cfg.url}{path}"
+    response = await _qb_post_once(client, url, data, files, timeout, deadline)
+    if response.status_code in (401, 403) and await _qb_reauthenticate(
+        client, cfg, state, gen, timeout, deadline=deadline
+    ):
+        response = await _qb_post_once(client, url, data, files, timeout, deadline)
     return response
 
 
@@ -170,9 +237,11 @@ async def _qb_fetch_tags_best_effort(
     cfg: _ConfiguredClient,
     state: _QbSessionState,
     timeout: float,
+    *,
+    deadline: float | None = None,
 ) -> list[str]:
     try:
-        response = await _qb_get_authed(client, cfg, state, "/api/v2/torrents/tags", timeout)
+        response = await _qb_get_authed(client, cfg, state, "/api/v2/torrents/tags", timeout, deadline=deadline)
         if response.status_code != 200:
             return []
         raw = response.json()
@@ -188,9 +257,11 @@ async def _qb_fetch_default_save_path_best_effort(
     cfg: _ConfiguredClient,
     state: _QbSessionState,
     timeout: float,
+    *,
+    deadline: float | None = None,
 ) -> str | None:
     try:
-        response = await _qb_get_authed(client, cfg, state, "/api/v2/app/defaultSavePath", timeout)
+        response = await _qb_get_authed(client, cfg, state, "/api/v2/app/defaultSavePath", timeout, deadline=deadline)
         if response.status_code != 200:
             return None
         text = response.text.strip()
@@ -207,21 +278,25 @@ async def _probe_qbittorrent(cfg: _ConfiguredClient, timeout: float) -> Download
             auth_remaining = _remaining_budget(deadline, timeout)
             if auth_remaining is None:
                 return _client_info(cfg, reachable=False, categories=[])
-            if not await _qb_ensure_authenticated(client, cfg, state, auth_remaining):
+            if not await _qb_ensure_authenticated(client, cfg, state, auth_remaining, deadline=deadline):
                 return _client_info(cfg, reachable=False, categories=[])
 
             meta_remaining = _remaining_budget(deadline, timeout)
             if meta_remaining is None:
                 return _client_info(cfg, reachable=False, categories=[])
 
-            response, available_tags, default_save_path = await asyncio.wait_for(
-                asyncio.gather(
-                    _qb_get_authed(client, cfg, state, "/api/v2/torrents/categories", meta_remaining),
-                    _qb_fetch_tags_best_effort(client, cfg, state, meta_remaining),
-                    _qb_fetch_default_save_path_best_effort(client, cfg, state, meta_remaining),
-                ),
-                timeout=meta_remaining,
+            response, telemetry = await _run_primary_with_telemetry(
+                _qb_get_authed(client, cfg, state, "/api/v2/torrents/categories", meta_remaining, deadline=deadline),
+                [
+                    (_qb_fetch_tags_best_effort(client, cfg, state, meta_remaining, deadline=deadline), []),
+                    (
+                        _qb_fetch_default_save_path_best_effort(client, cfg, state, meta_remaining, deadline=deadline),
+                        None,
+                    ),
+                ],
+                deadline=deadline,
             )
+            available_tags, default_save_path = telemetry[0], telemetry[1]
             if response.status_code != 200:
                 return _client_info(cfg, reachable=False, categories=[])
 
@@ -314,6 +389,7 @@ async def _prepare_qb_payload(
         item.download_url,
         settings=settings,
         timeout_override=fetch_timeout,
+        compute_infohash=item.info_hash is None,
     )
     if fetched.magnet_uri is not None:
         data["urls"] = fetched.magnet_uri
@@ -321,7 +397,11 @@ async def _prepare_qb_payload(
 
     assert fetched.torrent_bytes is not None
     filename = sanitize_torrent_filename(item.title)
-    resolved_hash = item.info_hash or extract_torrent_bytes_infohash(fetched.torrent_bytes)
+    resolved_hash = (
+        item.info_hash
+        or fetched.info_hash
+        or extract_torrent_bytes_infohash(fetched.torrent_bytes, info_span=fetched.info_span)
+    )
     return data, {"torrents": (filename, fetched.torrent_bytes, "application/x-bittorrent")}, resolved_hash
 
 
@@ -349,8 +429,12 @@ async def _prepare_single_qb_item(
         if fetch_timeout is None:
             return _PreparedQbItem(item=item, early_result=_failed_item(item, "Batch download deadline exceeded"))
         try:
+            item_category = item.category if item.category is not None else category
+            item_tags = list(item.tags) if item.tags is not None else tags
+            item_paused = item.paused if item.paused is not None else paused
+            item_save_path = item.save_path if item.save_path is not None else save_path
             data, files, resolved_hash = await _prepare_qb_payload(
-                item, category, tags, paused, save_path, settings, fetch_timeout
+                item, item_category, item_tags, item_paused, item_save_path, settings, fetch_timeout
             )
             return _PreparedQbItem(item=item, data=data, files=files, resolved_hash=resolved_hash)
         except (TorrentUrlValidationError, TorrentTooLargeError, TorrentTimeoutError, TorrentFetchError) as exc:
@@ -563,9 +647,11 @@ async def _qb_fetch_transfer_info_best_effort(
     cfg: _ConfiguredClient,
     state: _QbSessionState,
     timeout: float,
+    *,
+    deadline: float | None = None,
 ) -> tuple[int | None, int | None]:
     try:
-        response = await _qb_get_authed(client, cfg, state, "/api/v2/transfer/info", timeout)
+        response = await _qb_get_authed(client, cfg, state, "/api/v2/transfer/info", timeout, deadline=deadline)
         if response.status_code != 200:
             return None, None
         payload = json.loads(response.content)
@@ -584,9 +670,13 @@ async def _qb_fetch_speed_limit_mode_best_effort(
     cfg: _ConfiguredClient,
     state: _QbSessionState,
     timeout: float,
+    *,
+    deadline: float | None = None,
 ) -> bool | None:
     try:
-        response = await _qb_get_authed(client, cfg, state, "/api/v2/transfer/speedLimitsMode", timeout)
+        response = await _qb_get_authed(
+            client, cfg, state, "/api/v2/transfer/speedLimitsMode", timeout, deadline=deadline
+        )
         if response.status_code != 200:
             return None
         text = response.text.strip()
@@ -595,25 +685,6 @@ async def _qb_fetch_speed_limit_mode_best_effort(
         if text == "0":
             return False
         return None
-    except Exception:  # noqa: BLE001
-        return None
-
-
-async def _qb_fetch_free_space_best_effort(
-    client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
-    timeout: float,
-) -> int | None:
-    try:
-        response = await _qb_get_authed(client, cfg, state, "/api/v2/sync/maindata", timeout, params={"rid": "0"})
-        if response.status_code != 200:
-            return None
-        payload = json.loads(response.content)
-        server_state = payload.get("server_state") if isinstance(payload, dict) else None
-        if not isinstance(server_state, dict):
-            return None
-        return _safe_non_negative_metric(server_state.get("free_space_on_disk"))
     except Exception:  # noqa: BLE001
         return None
 
@@ -633,44 +704,100 @@ def _build_qb_telemetry(
     return {key: val for key, val in candidates.items() if val is not None}
 
 
+def _parse_qb_sync_maindata_snapshot(response: httpx.Response) -> tuple[list[dict[str, Any]], dict[str, Any]] | None:
+    if response.status_code != 200:
+        return None
+    try:
+        payload = json.loads(response.content)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    raw_torrents = payload.get("torrents")
+    if not isinstance(raw_torrents, dict):
+        return None
+
+    torrents: list[dict[str, Any]] = []
+    for torrent_hash, entry in raw_torrents.items():
+        if not isinstance(entry, dict):
+            continue
+        item_dict = entry if entry.get("hash") else {**entry, "hash": torrent_hash}
+        normalized = normalize_qb_torrent(item_dict)
+        if normalized is not None:
+            torrents.append(normalized)
+
+    server_state = payload.get("server_state")
+    if isinstance(server_state, dict):
+        free_space_bytes = _safe_non_negative_metric(server_state.get("free_space_on_disk"))
+        dl_speed = _safe_non_negative_metric(server_state.get("dl_info_speed"))
+        up_speed = _safe_non_negative_metric(server_state.get("up_info_speed"))
+        raw_alt = server_state.get("use_alt_speed_limits")
+        alt_speed_enabled = raw_alt if isinstance(raw_alt, bool) else None
+    else:
+        free_space_bytes = dl_speed = up_speed = None
+        alt_speed_enabled = None
+
+    telemetry = _build_qb_telemetry(free_space_bytes, dl_speed, up_speed, alt_speed_enabled)
+    return torrents, telemetry
+
+
+async def _list_qb_torrents_fallback(
+    client: httpx.AsyncClient,
+    cfg: _ConfiguredClient,
+    state: _QbSessionState,
+    timeout: float,
+    deadline: float,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    response, telemetry_vals = await _run_primary_with_telemetry(
+        _qb_get_authed(client, cfg, state, "/api/v2/torrents/info", timeout, deadline=deadline),
+        [
+            (_qb_fetch_transfer_info_best_effort(client, cfg, state, timeout, deadline=deadline), (None, None)),
+            (_qb_fetch_speed_limit_mode_best_effort(client, cfg, state, timeout, deadline=deadline), None),
+        ],
+        deadline=deadline,
+    )
+    if response.status_code != 200:
+        raise DownloadClientUpstreamError(
+            f"qBittorrent returned HTTP {response.status_code} while listing torrents",
+            status_code=502,
+        )
+    try:
+        payload = json.loads(response.content)
+    except (json.JSONDecodeError, ValueError, TypeError) as exc:
+        raise DownloadClientUpstreamError("Invalid torrent list response from qBittorrent", status_code=502) from exc
+    if not isinstance(payload, list):
+        raise DownloadClientUpstreamError("Invalid torrent list response from qBittorrent", status_code=502)
+    torrents: list[dict[str, Any]] = []
+    for entry in payload:
+        if isinstance(entry, dict):
+            normalized = normalize_qb_torrent(entry)
+            if normalized is not None:
+                torrents.append(normalized)
+
+    dl_speed, up_speed = telemetry_vals[0]
+    alt_speed_enabled = telemetry_vals[1]
+    telemetry = _build_qb_telemetry(None, dl_speed, up_speed, alt_speed_enabled)
+    return torrents, telemetry
+
+
 async def _list_qb_torrents_with_telemetry(
     cfg: _ConfiguredClient,
     timeout: float,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    deadline = time.monotonic() + timeout
     async with _acquire_download_http_client(timeout, client_type="qbittorrent") as client:
         state = _get_qb_session_state(cfg, client)
-        if not await _qb_ensure_authenticated(client, cfg, state, timeout):
+        if not await _qb_ensure_authenticated(client, cfg, state, timeout, deadline=deadline):
             raise DownloadClientUpstreamError("Failed to authenticate with qBittorrent", status_code=502)
 
-        response, transfer_speeds, alt_speed_enabled, free_space_bytes = await asyncio.gather(
-            _qb_get_authed(client, cfg, state, "/api/v2/torrents/info", timeout),
-            _qb_fetch_transfer_info_best_effort(client, cfg, state, timeout),
-            _qb_fetch_speed_limit_mode_best_effort(client, cfg, state, timeout),
-            _qb_fetch_free_space_best_effort(client, cfg, state, timeout),
+        sync_response = await _qb_get_authed(
+            client, cfg, state, "/api/v2/sync/maindata", timeout, params={"rid": "0"}, deadline=deadline
         )
-        if response.status_code != 200:
-            raise DownloadClientUpstreamError(
-                f"qBittorrent returned HTTP {response.status_code} while listing torrents",
-                status_code=502,
-            )
-        try:
-            payload = json.loads(response.content)
-        except (json.JSONDecodeError, ValueError, TypeError) as exc:
-            raise DownloadClientUpstreamError(
-                "Invalid torrent list response from qBittorrent", status_code=502
-            ) from exc
-        if not isinstance(payload, list):
-            raise DownloadClientUpstreamError("Invalid torrent list response from qBittorrent", status_code=502)
-        torrents: list[dict[str, Any]] = []
-        for entry in payload:
-            if isinstance(entry, dict):
-                normalized = normalize_qb_torrent(entry)
-                if normalized is not None:
-                    torrents.append(normalized)
+        snapshot = _parse_qb_sync_maindata_snapshot(sync_response)
+        if snapshot is not None:
+            return snapshot
 
-        dl_speed, up_speed = transfer_speeds
-        telemetry = _build_qb_telemetry(free_space_bytes, dl_speed, up_speed, alt_speed_enabled)
-        return torrents, telemetry
+        return await _list_qb_torrents_fallback(client, cfg, state, timeout, deadline)
 
 
 async def _list_qb_torrents(cfg: _ConfiguredClient, timeout: float) -> list[dict[str, Any]]:
@@ -683,32 +810,37 @@ async def _qb_set_speed_limit(
     alt_speed_enabled: bool | None,
     timeout: float,
 ) -> bool:
+    deadline = time.monotonic() + timeout
     async with _acquire_download_http_client(timeout, client_type="qbittorrent") as client:
         state = _get_qb_session_state(cfg, client)
-        if not await _qb_ensure_authenticated(client, cfg, state, timeout):
+        if not await _qb_ensure_authenticated(client, cfg, state, timeout, deadline=deadline):
             raise DownloadClientUpstreamError("Failed to authenticate with qBittorrent", status_code=502)
 
-        mode_resp = await _qb_get_authed(client, cfg, state, "/api/v2/transfer/speedLimitsMode", timeout)
-        if mode_resp.status_code != 200 or mode_resp.text.strip() not in ("0", "1"):
-            raise DownloadClientUpstreamError("Failed to query qBittorrent speed limit mode", status_code=502)
-        current_enabled = mode_resp.text.strip() == "1"
-
-        target_enabled = (not current_enabled) if alt_speed_enabled is None else alt_speed_enabled
-        if target_enabled != current_enabled:
-            toggle_resp = await _qb_post_authed(
-                client,
-                cfg,
-                state,
-                "/api/v2/transfer/toggleSpeedLimitsMode",
-                {},
-                timeout,
+        async with _acquire_lock_with_deadline(state.speed_limit_lock, deadline, timeout):
+            mode_resp = await _qb_get_authed(
+                client, cfg, state, "/api/v2/transfer/speedLimitsMode", timeout, deadline=deadline
             )
-            if toggle_resp.status_code != 200:
-                raise DownloadClientUpstreamError(
-                    f"qBittorrent rejected speed-limit toggle (HTTP {toggle_resp.status_code})",
-                    status_code=502,
+            if mode_resp.status_code != 200 or mode_resp.text.strip() not in ("0", "1"):
+                raise DownloadClientUpstreamError("Failed to query qBittorrent speed limit mode", status_code=502)
+            current_enabled = mode_resp.text.strip() == "1"
+
+            target_enabled = (not current_enabled) if alt_speed_enabled is None else alt_speed_enabled
+            if target_enabled != current_enabled:
+                toggle_resp = await _qb_post_authed(
+                    client,
+                    cfg,
+                    state,
+                    "/api/v2/transfer/toggleSpeedLimitsMode",
+                    {},
+                    timeout,
+                    deadline=deadline,
                 )
-        return target_enabled
+                if toggle_resp.status_code != 200:
+                    raise DownloadClientUpstreamError(
+                        f"qBittorrent rejected speed-limit toggle (HTTP {toggle_resp.status_code})",
+                        status_code=502,
+                    )
+            return target_enabled
 
 
 async def _qb_perform_action(
@@ -718,10 +850,11 @@ async def _qb_perform_action(
     delete_files: bool,
     timeout: float,
 ) -> None:
+    deadline = time.monotonic() + timeout
     hashes_param = "|".join(hashes)
     async with _acquire_download_http_client(timeout, client_type="qbittorrent") as client:
         state = _get_qb_session_state(cfg, client)
-        if not await _qb_ensure_authenticated(client, cfg, state, timeout):
+        if not await _qb_ensure_authenticated(client, cfg, state, timeout, deadline=deadline):
             raise DownloadClientUpstreamError("Failed to authenticate with qBittorrent", status_code=502)
 
         if action == "remove":
@@ -732,26 +865,27 @@ async def _qb_perform_action(
                 "/api/v2/torrents/delete",
                 {"hashes": hashes_param, "deleteFiles": "true" if delete_files else "false"},
                 timeout,
+                deadline=deadline,
             )
         elif action == "pause":
             response = await _qb_post_authed(
-                client, cfg, state, "/api/v2/torrents/pause", {"hashes": hashes_param}, timeout
+                client, cfg, state, "/api/v2/torrents/pause", {"hashes": hashes_param}, timeout, deadline=deadline
             )
             if response.status_code == 404:
                 response = await _qb_post_authed(
-                    client, cfg, state, "/api/v2/torrents/stop", {"hashes": hashes_param}, timeout
+                    client, cfg, state, "/api/v2/torrents/stop", {"hashes": hashes_param}, timeout, deadline=deadline
                 )
         elif action == "recheck":
             response = await _qb_post_authed(
-                client, cfg, state, "/api/v2/torrents/recheck", {"hashes": hashes_param}, timeout
+                client, cfg, state, "/api/v2/torrents/recheck", {"hashes": hashes_param}, timeout, deadline=deadline
             )
         else:
             response = await _qb_post_authed(
-                client, cfg, state, "/api/v2/torrents/resume", {"hashes": hashes_param}, timeout
+                client, cfg, state, "/api/v2/torrents/resume", {"hashes": hashes_param}, timeout, deadline=deadline
             )
             if response.status_code == 404:
                 response = await _qb_post_authed(
-                    client, cfg, state, "/api/v2/torrents/start", {"hashes": hashes_param}, timeout
+                    client, cfg, state, "/api/v2/torrents/start", {"hashes": hashes_param}, timeout, deadline=deadline
                 )
 
         if response.status_code != 200:

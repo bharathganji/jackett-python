@@ -64,11 +64,32 @@ async def list_download_clients(settings: Settings | None = None) -> DownloadCli
     )
 
 
+def _resolve_item_save_path(
+    raw_item_save_path: str | None,
+    default_save_path: str | None,
+    allowed_save_paths: str,
+    index: int,
+) -> str | None:
+    if raw_item_save_path is None:
+        return default_save_path
+    try:
+        validated = validate_save_path(raw_item_save_path, allowed_save_paths)
+    except ValueError as exc:
+        raise DownloadItemValidationError(f"Item {index}: {exc}") from exc
+    return validated if validated is not None else default_save_path
+
+
 def _validate_send_items(
     items: list[DownloadItemRequest],
     jackett_api_url: str,
+    *,
+    allowed_save_paths: str = "",
+    default_category: str | None = None,
+    default_tags: list[str] | None = None,
+    default_paused: bool | None = None,
+    default_save_path: str | None = None,
 ) -> list[_ValidatedItem]:
-    """Validate every item upfront so invalid magnet URIs or SSRF URLs return HTTP 400."""
+    """Validate every item upfront so invalid magnet URIs, SSRF URLs, or save_paths return HTTP 400."""
     validated: list[_ValidatedItem] = []
     for index, item in enumerate(items):
         magnet_uri: str | None = None
@@ -87,6 +108,18 @@ def _validate_send_items(
         if magnet_uri is None and download_url is None:
             raise DownloadItemValidationError(f"Item {index}: magnet_uri or download_url is required")
 
+        resolved_save_path = _resolve_item_save_path(
+            item.save_path,
+            default_save_path,
+            allowed_save_paths,
+            index,
+        )
+        resolved_category = item.category if item.category is not None else default_category
+        resolved_tags = (
+            tuple(item.tags) if item.tags is not None else (tuple(default_tags) if default_tags is not None else None)
+        )
+        resolved_paused = item.paused if item.paused is not None else default_paused
+
         explicit_hash = validate_infohash(item.info_hash) if item.info_hash else None
         resolved_hash = explicit_hash or extract_magnet_infohash(magnet_uri)
 
@@ -98,6 +131,10 @@ def _validate_send_items(
                 info_hash=resolved_hash,
                 magnet_uri=magnet_uri,
                 download_url=download_url,
+                category=resolved_category,
+                tags=resolved_tags,
+                paused=resolved_paused,
+                save_path=resolved_save_path,
             )
         )
     return validated
@@ -110,7 +147,6 @@ async def send_to_download_client(
     """Validate and submit a batch of torrent items to the target download client."""
     current = settings or get_settings()
     target = _resolve_target_client(request.client_id, current)
-    validated_items = _validate_send_items(request.items, current.JACKETT_API_URL)
 
     try:
         validated_save_path = validate_save_path(request.save_path, current.DOWNLOAD_ALLOWED_SAVE_PATHS)
@@ -120,6 +156,16 @@ async def send_to_download_client(
     effective_category = request.category if request.category is not None else target.default_category
     effective_tags = request.tags if request.tags is not None else list(target.default_tags)
     effective_paused = request.paused if request.paused is not None else target.default_paused
+
+    validated_items = _validate_send_items(
+        request.items,
+        current.JACKETT_API_URL,
+        allowed_save_paths=current.DOWNLOAD_ALLOWED_SAVE_PATHS,
+        default_category=effective_category if target.supports_categories else None,
+        default_tags=effective_tags,
+        default_paused=effective_paused,
+        default_save_path=validated_save_path,
+    )
 
     if target.type == "qbittorrent":
         results = await _send_batch_qbittorrent(
@@ -171,7 +217,7 @@ async def list_download_torrents(
         return {"client_id": target.id, "torrents": torrents, **telemetry}
     except (DownloadClientConfigError, DownloadClientUpstreamError):
         raise
-    except httpx.TimeoutException as exc:
+    except (httpx.TimeoutException, TimeoutError) as exc:
         raise DownloadClientUpstreamError(f"Timeout connecting to {target.name}", status_code=504) from exc
     except Exception as exc:  # noqa: BLE001
         logger.warning("Failed to list torrents from %s (%s)", target.name, type(exc).__name__)
@@ -196,7 +242,7 @@ async def set_download_speed_limit(
         return DownloadSpeedLimitResponse(client_id=target.id, alt_speed_enabled=enabled)
     except (DownloadClientConfigError, DownloadClientUpstreamError):
         raise
-    except httpx.TimeoutException as exc:
+    except (httpx.TimeoutException, TimeoutError) as exc:
         raise DownloadClientUpstreamError(f"Timeout connecting to {target.name}", status_code=504) from exc
     except Exception as exc:  # noqa: BLE001
         logger.warning("Failed to update speed limit on %s (%s)", target.name, type(exc).__name__)
@@ -242,7 +288,7 @@ async def perform_download_torrent_action(
         )
     except (DownloadClientConfigError, DownloadClientUpstreamError):
         raise
-    except httpx.TimeoutException as exc:
+    except (httpx.TimeoutException, TimeoutError) as exc:
         raise DownloadClientUpstreamError(f"Timeout connecting to {target.name}", status_code=504) from exc
     except Exception as exc:  # noqa: BLE001
         logger.warning("Failed to perform %s action on %s (%s)", request.action, target.name, type(exc).__name__)

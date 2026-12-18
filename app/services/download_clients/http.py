@@ -1,7 +1,9 @@
+import asyncio
 import sys
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Coroutine
 from contextlib import asynccontextmanager
+from typing import Any
 
 import httpx
 
@@ -139,8 +141,80 @@ def _failed_item(item: _ValidatedItem, error: str) -> DownloadItemResult:
     return DownloadItemResult(index=item.index, id=item.id, title=item.title, status="failed", error=error)
 
 
+_TELEMETRY_TAIL_WAIT_SECONDS = 1.5
+
+
 def _remaining_budget(deadline: float, cap: float) -> float | None:
     remaining = deadline - time.monotonic()
     if remaining <= 0.0:
         return None
     return min(cap, remaining)
+
+
+def _require_budget(deadline: float, cap: float, message: str = "Download client request timed out") -> float:
+    remaining = _remaining_budget(deadline, cap)
+    if remaining is None:
+        raise TimeoutError(message)
+    return remaining
+
+
+@asynccontextmanager
+async def _acquire_lock_with_deadline(lock: asyncio.Lock, deadline: float, cap: float) -> AsyncIterator[None]:
+    remaining = _require_budget(deadline, cap)
+    async with asyncio.timeout(remaining):
+        await lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+async def _cancel_and_await_tasks(tasks: list[asyncio.Task[Any]]) -> None:
+    pending = [t for t in tasks if not t.done()]
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
+async def _run_primary_with_telemetry[TPrimary](
+    primary_coro: Coroutine[Any, Any, TPrimary],
+    telemetry_specs: list[tuple[Coroutine[Any, Any, Any], Any]],
+    *,
+    deadline: float,
+    tail_wait_cap: float = _TELEMETRY_TAIL_WAIT_SECONDS,
+) -> tuple[TPrimary, list[Any]]:
+    """
+    Run a primary coroutine alongside best-effort telemetry coroutines under a shared deadline.
+    Guarantees all sibling telemetry tasks are cancelled and awaited before returning or raising
+    (preventing orphaned tasks after HTTP client close), and bounds wait time for optional
+    telemetry once the primary coroutine finishes.
+    """
+    primary_task: asyncio.Task[TPrimary] = asyncio.create_task(primary_coro)
+    telemetry_tasks: list[asyncio.Task[Any]] = [asyncio.create_task(coro) for coro, _ in telemetry_specs]
+    all_tasks: list[asyncio.Task[Any]] = [primary_task, *telemetry_tasks]
+
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise TimeoutError("Download client request timed out")
+        async with asyncio.timeout(remaining):
+            primary_result = await primary_task
+    except BaseException:
+        await _cancel_and_await_tasks(all_tasks)
+        raise
+
+    pending_telemetry = [t for t in telemetry_tasks if not t.done()]
+    if pending_telemetry:
+        tail_budget = min(max(0.0, deadline - time.monotonic()), tail_wait_cap)
+        if tail_budget > 0.0:
+            await asyncio.wait(pending_telemetry, timeout=tail_budget)
+        await _cancel_and_await_tasks(telemetry_tasks)
+
+    telemetry_results: list[Any] = []
+    for task, (_, fallback) in zip(telemetry_tasks, telemetry_specs, strict=True):
+        if task.done() and not task.cancelled() and task.exception() is None:
+            telemetry_results.append(task.result())
+        else:
+            telemetry_results.append(fallback)
+    return primary_result, telemetry_results
