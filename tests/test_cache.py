@@ -13,7 +13,7 @@ from app.services.cache import DetailedIndexer
 
 
 def test_cache_key_detailed_is_versioned() -> None:
-    assert cache_module.CACHE_KEY_DETAILED == "configured_indexers_detailed_v4"
+    assert cache_module.CACHE_KEY_DETAILED == "configured_indexers_detailed_v5"
 
 
 def test_set_detailed_configured_indexers_validates_categories() -> None:
@@ -29,7 +29,7 @@ def test_set_detailed_configured_indexers_validates_categories() -> None:
     with patch.object(cache_module, "cache", mock_cache):
         assert cache_module.set_detailed_configured_indexers_in_cache(payload) is True
         mock_cache.set.assert_called_once_with(
-            "configured_indexers_detailed_v4",
+            "configured_indexers_detailed_v5",
             payload,
             expire=cache_module.CACHE_DURATION,
         )
@@ -248,3 +248,79 @@ def test_set_stale_fallback_indexers_in_memory_skips_diskcache_and_uses_short_tt
         cache_module.set_stale_fallback_indexers_in_memory(payload, ttl_seconds=0.0)
         assert cache_module.CACHE_KEY_DETAILED not in cache_module._indexer_memory_cache
         assert cache_module.CACHE_KEY not in cache_module._indexer_memory_cache
+
+
+def test_capabilities_map_stays_synchronized_across_write_disk_load_stale_expiry_and_reset(tmp_path: Path) -> None:
+    from app.services.torznab import IndexerSearchCapabilities
+
+    caps_a: IndexerSearchCapabilities = {"search": ["q"], "movie_search": ["imdbid", "q"], "tv_search": []}
+    caps_b: IndexerSearchCapabilities = {
+        "search": ["q"],
+        "movie_search": [],
+        "tv_search": ["tvdbid", "season", "ep"],
+    }
+    payload: list[DetailedIndexer] = [
+        {"id": "idx_a", "site_link": "https://a.test/", "categories": ["Movies"], "search_capabilities": caps_a},
+        {"id": "idx_b", "site_link": "https://b.test/", "categories": ["TV"], "search_capabilities": caps_b},
+    ]
+
+    disk = Cache(str(tmp_path / "caps_cache"))
+    try:
+        with patch.object(cache_module, "cache", disk):
+            assert cache_module.set_detailed_configured_indexers_in_cache(payload) is True
+            assert cache_module.get_indexer_search_capabilities_from_cache("idx_a") == caps_a
+            assert cache_module.get_all_indexer_search_capabilities_from_cache() == {
+                "idx_a": caps_a,
+                "idx_b": caps_b,
+            }
+
+            # Clear in-memory state to force diskcache load
+            cache_module._indexer_memory_cache.clear()
+            cache_module._indexer_capabilities_map.clear()
+            assert cache_module.get_indexer_search_capabilities_from_cache("idx_b") == caps_b
+            assert cache_module._indexer_capabilities_map["idx_a"] == caps_a
+
+            # Force memory expiry -> clears map until reloaded
+            cache_module._indexer_memory_cache[cache_module.CACHE_KEY_DETAILED] = (payload, time.monotonic() - 1.0)
+            disk.clear()
+            assert cache_module.get_indexer_search_capabilities_from_cache("idx_a") is None
+            assert cache_module._indexer_capabilities_map == {}
+
+            # Stale fallback populates map
+            cache_module.set_stale_fallback_indexers_in_memory(payload, ttl_seconds=30.0)
+            assert cache_module.get_all_indexer_search_capabilities_from_cache() == {
+                "idx_a": caps_a,
+                "idx_b": caps_b,
+            }
+
+            # Reset clears map
+            cache_module.reset_cache_state()
+            assert cache_module._indexer_capabilities_map == {}
+    finally:
+        disk.close()
+
+
+def test_negative_torznab_cache_scoping_ttl_and_clear() -> None:
+    # Parameter-scoped entry only matches that scope
+    cache_module.record_torznab_unsupported_in_cache("idx1", "movie", ("imdbid",), ttl_seconds=60.0)
+    assert cache_module.is_torznab_query_unsupported_in_cache("idx1", "movie", ("imdbid",)) is True
+    assert cache_module.is_torznab_query_unsupported_in_cache("idx1", "movie", ("tmdbid",)) is False
+
+    # Function-scoped entry matches any parameter scope for that function
+    cache_module.record_torznab_unsupported_in_cache("idx1", "tvsearch", (), ttl_seconds=60.0)
+    assert cache_module.is_torznab_query_unsupported_in_cache("idx1", "tvsearch", ("tvdbid",)) is True
+    assert cache_module.is_torznab_query_unsupported_in_cache("idx1", "tvsearch", ()) is True
+
+    # TTL <= 0 disables recording
+    cache_module.record_torznab_unsupported_in_cache("idx2", "movie", ("imdbid",), ttl_seconds=0.0)
+    assert cache_module.is_torznab_query_unsupported_in_cache("idx2", "movie", ("imdbid",)) is False
+
+    # Expired entry is evicted on read
+    cache_module._torznab_negative_cache[("idx3", "movie", ("imdbid",))] = time.monotonic() - 1.0
+    assert cache_module.is_torznab_query_unsupported_in_cache("idx3", "movie", ("imdbid",)) is False
+    assert ("idx3", "movie", ("imdbid",)) not in cache_module._torznab_negative_cache
+
+    # Explicit clear removes all entries
+    cache_module.clear_torznab_negative_cache()
+    assert cache_module.is_torznab_query_unsupported_in_cache("idx1", "movie", ("imdbid",)) is False
+    assert cache_module.is_torznab_query_unsupported_in_cache("idx1", "tvsearch", ("tvdbid",)) is False

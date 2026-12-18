@@ -1,10 +1,10 @@
 import asyncio
+import json
 import logging
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
-import orjson
 import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
@@ -80,7 +80,7 @@ async def test_async_http_client_verify_true() -> None:
         mock_response = MagicMock(status_code=200, is_redirect=False, is_error=False, history=[])
         mock_response.url = httpx.URL("https://search.pikpak-plus.com/api/v2.0/indexers")
         mock_response.headers = {"content-type": "application/json"}
-        mock_response.content = orjson.dumps([{"id": "1", "configured": True}])
+        mock_response.content = json.dumps([{"id": "1", "configured": True}]).encode("utf-8")
 
         async def mock_get(*args: Any, **kwargs: Any) -> Any:
             return mock_response
@@ -114,7 +114,7 @@ async def test_fetch_indexers_data_expired_cookie_reauth_and_retry() -> None:
     fresh_response.url = httpx.URL("https://search.pikpak-plus.com/api/v2.0/indexers")
     fresh_response.headers = {"content-type": "application/json"}
     fresh_response.history = []
-    fresh_response.content = orjson.dumps([{"id": "0magnet", "configured": True}])
+    fresh_response.content = json.dumps([{"id": "0magnet", "configured": True}]).encode("utf-8")
 
     call_count = 0
 
@@ -163,7 +163,7 @@ async def test_fetch_indexers_data_html_decode_error_after_retry() -> None:
 
 
 @pytest.mark.asyncio
-async def test_orjson_decode_errors_for_malformed_and_non_utf8_bytes() -> None:
+async def test_json_decode_errors_for_malformed_and_non_utf8_bytes() -> None:
     req = httpx.Request("GET", "https://jackett.test/api/v2.0/indexers/idx1/results")
     for raw_bytes in (b"", b'{"Results": [', b"\xff\xfe\xfd"):
         bad_resp = httpx.Response(200, headers={"content-type": "application/json"}, content=raw_bytes, request=req)
@@ -214,7 +214,7 @@ async def test_fetch_results_from_jackett_expired_cookie_retry() -> None:
     success_resp = MagicMock(status_code=200, is_redirect=False, is_error=False, history=[])
     success_resp.url = httpx.URL("https://search.pikpak-plus.com/api/v2.0/indexers/0magnet/results")
     success_resp.headers = {"content-type": "application/json"}
-    success_resp.content = orjson.dumps({"Results": [{"Title": "Test Torrent"}]})
+    success_resp.content = json.dumps({"Results": [{"Title": "Test Torrent"}]}).encode("utf-8")
 
     call_count = 0
 
@@ -306,8 +306,8 @@ async def test_get_detailed_configured_indexers_includes_categories() -> None:
             "categories": ["Movies", "TV"],
             "search_capabilities": {
                 "search": ["q"],
-                "movie_search": ["imdbid", "q", "year"],
-                "tv_search": ["ep", "q", "season", "tvdbid"],
+                "movie_search": ["imdbid", "q", "tmdbid", "year"],
+                "tv_search": ["ep", "imdbid", "q", "season", "tmdbid", "tvdbid"],
             },
         }
     ]
@@ -340,7 +340,7 @@ async def test_get_detailed_configured_indexers_sanitizes_site_link_and_preserve
             "categories": ["Movies"],
             "search_capabilities": {
                 "search": ["q"],
-                "movie_search": ["imdbid", "q", "year"],
+                "movie_search": ["imdbid", "q", "tmdbid", "year"],
                 "tv_search": [],
             },
         }
@@ -425,7 +425,7 @@ async def test_cookie_refresh_coalescing_under_10_concurrent_auth_failures() -> 
         resp = MagicMock(status_code=200, is_redirect=False, history=[])
         resp.url = httpx.URL(url)
         resp.headers = {"content-type": "application/json"}
-        resp.content = orjson.dumps({"Results": [{"Title": "Coalesced Result"}]})
+        resp.content = json.dumps({"Results": [{"Title": "Coalesced Result"}]}).encode("utf-8")
         return resp
 
     mock_client = MagicMock(spec=httpx.AsyncClient)
@@ -499,7 +499,7 @@ async def test_shared_http_client_pooling_reuses_client() -> None:
         success_resp = MagicMock(status_code=200, is_redirect=False, history=[])
         success_resp.url = httpx.URL("https://jackett.test/api/v2.0/indexers")
         success_resp.headers = {"content-type": "application/json"}
-        success_resp.content = orjson.dumps([{"id": "idx1", "configured": True}])
+        success_resp.content = json.dumps([{"id": "idx1", "configured": True}]).encode("utf-8")
 
         with (
             patch.object(shared, "get", new_callable=AsyncMock, return_value=success_resp) as mock_get,
@@ -529,7 +529,7 @@ async def test_semaphore_caps_concurrent_indexer_requests(monkeypatch: pytest.Mo
             return httpx.Response(
                 200,
                 headers={"content-type": "application/json"},
-                content=orjson.dumps({"Results": []}),
+                content=json.dumps({"Results": []}).encode("utf-8"),
                 request=httpx.Request("GET", url),
             )
         finally:
@@ -568,10 +568,10 @@ async def test_semaphore_released_during_retry_backoff_so_healthy_indexer_finish
                 backoff_started.set()
                 return httpx.Response(503, request=req)
             completion_order.append("failing")
-            return httpx.Response(200, content=orjson.dumps({"Results": []}), request=req)
+            return httpx.Response(200, content=json.dumps({"Results": []}).encode("utf-8"), request=req)
 
         completion_order.append("healthy")
-        return httpx.Response(200, content=orjson.dumps({"Results": [{"Title": "Fast"}]}), request=req)
+        return httpx.Response(200, content=json.dumps({"Results": [{"Title": "Fast"}]}).encode("utf-8"), request=req)
 
     mock_client = MagicMock(spec=httpx.AsyncClient)
     mock_client.get = mock_get
@@ -610,7 +610,7 @@ async def test_semaphore_released_during_cookie_lock_wait(monkeypatch: pytest.Mo
         cookie_hdr = (headers or {}).get("Cookie", "")
         if "/reauth/" in url and "expired" in cookie_hdr:
             return httpx.Response(401, request=req)
-        return httpx.Response(200, content=orjson.dumps({"Results": [{"Title": "OK"}]}), request=req)
+        return httpx.Response(200, content=json.dumps({"Results": [{"Title": "OK"}]}).encode("utf-8"), request=req)
 
     mock_client = MagicMock(spec=httpx.AsyncClient)
     mock_client.get = mock_get
@@ -703,7 +703,7 @@ async def test_transient_retry_retries_503_and_does_not_retry_404(monkeypatch: p
     resp_200 = MagicMock(status_code=200, is_redirect=False, history=[])
     resp_200.url = httpx.URL("https://jackett.test/api/v2.0/indexers/idx1/results")
     resp_200.headers = {"content-type": "application/json"}
-    resp_200.content = orjson.dumps({"Results": [{"Title": "Recovered"}]})
+    resp_200.content = json.dumps({"Results": [{"Title": "Recovered"}]}).encode("utf-8")
 
     mock_client = MagicMock(spec=httpx.AsyncClient)
     mock_client.get = AsyncMock(side_effect=[resp_503, resp_200])
@@ -979,3 +979,144 @@ async def test_fetch_results_forwards_category_query_params() -> None:
     assert results == [{"Title": "Movie"}]
     _, kwargs = mock_client.get.call_args
     assert kwargs["params"]["Category[]"] == ["2000", "4000"]
+
+
+@pytest.mark.asyncio
+async def test_managed_indexer_tasks_loads_capabilities_snapshot_once_via_to_thread() -> None:
+    from app.api.streaming import managed_indexer_tasks
+    from app.services.torznab import IndexerSearchCapabilities, StructuredSearchParams
+
+    snapshot: dict[str, IndexerSearchCapabilities] = {
+        "idx1": {"search": ["q"], "movie_search": ["imdbid", "q"], "tv_search": []},
+        "idx2": {"search": ["q"], "movie_search": ["imdbid", "q"], "tv_search": []},
+    }
+    captured_snapshots: list[dict[str, IndexerSearchCapabilities] | None] = []
+
+    async def fake_stream(
+        indexer_id: str,
+        query: str,
+        queue: asyncio.Queue[dict[str, Any]],
+        cookie: str,
+        *,
+        client: Any = None,
+        categories: Any = None,
+        structured: Any = None,
+        capabilities_snapshot: dict[str, IndexerSearchCapabilities] | None = None,
+    ) -> None:
+        captured_snapshots.append(capabilities_snapshot)
+        await queue.put({"type": "indexer_done", "indexer_id": indexer_id})
+
+    with (
+        patch(
+            "app.api.streaming.get_all_indexer_search_capabilities_from_cache",
+            return_value=snapshot,
+        ) as mock_get_all,
+        patch("app.api.streaming.stream_jackett_results_for_indexer", side_effect=fake_stream),
+    ):
+        structured = StructuredSearchParams(search_type="movie", imdb_id="tt0468569")
+        async with managed_indexer_tasks(["idx1", "idx2"], "", "cookie", 100, structured=structured) as results_queue:
+            await results_queue.get()
+            await results_queue.get()
+
+    mock_get_all.assert_called_once()
+    assert captured_snapshots == [snapshot, snapshot]
+
+
+@pytest.mark.asyncio
+async def test_fetch_structured_with_fallback_offloads_single_capability_lookup_for_direct_callers() -> None:
+    from app.services.jackett_client import _fetch_structured_with_fallback
+    from app.services.torznab import StructuredSearchParams
+
+    req = httpx.Request("GET", "https://jackett.test/api/v2.0/indexers/idx1/results/torznab/api")
+    xml_body = (
+        b'<?xml version="1.0"?><rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">'
+        b"<channel><item><title>Direct Hit</title></item></channel></rss>"
+    )
+    resp = httpx.Response(200, headers={"content-type": "application/rss+xml"}, content=xml_body, request=req)
+    mock_client = MagicMock(spec=httpx.AsyncClient)
+    mock_client.get = AsyncMock(return_value=resp)
+
+    to_thread_calls: list[Any] = []
+    real_to_thread = asyncio.to_thread
+
+    async def spy_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        to_thread_calls.append((func, args))
+        return await real_to_thread(func, *args, **kwargs)
+
+    with (
+        patch("app.services.jackett_client.asyncio.to_thread", side_effect=spy_to_thread),
+        patch(
+            "app.services.jackett_client.get_indexer_search_capabilities_from_cache",
+            return_value={"search": ["q"], "movie_search": ["imdbid", "q"], "tv_search": []},
+        ),
+    ):
+        results = await _fetch_structured_with_fallback(
+            "idx1",
+            "",
+            "cookie",
+            StructuredSearchParams(search_type="movie", imdb_id="tt0468569"),
+            client=mock_client,
+        )
+
+    assert len(results) == 1
+    assert results[0]["Title"] == "Direct Hit"
+    assert len(to_thread_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_torznab_xml_process_pool_dispatches_large_payloads_and_preserves_custom_exceptions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pickle
+
+    from app.services.jackett_client import (
+        _fetch_torznab_once,
+        close_torznab_xml_pool,
+        get_torznab_xml_pool,
+        init_torznab_xml_pool,
+    )
+    from app.services.torznab import TorznabParseError, TorznabUnsupportedError
+
+    # Verify custom exceptions round-trip through pickle for ProcessPoolExecutor workers
+    err = TorznabUnsupportedError("Function not supported", code="203", http_status=None)
+    restored = pickle.loads(pickle.dumps(err))
+    assert isinstance(restored, TorznabUnsupportedError)
+    assert restored.code == "203"
+    assert restored.is_function_level is True
+
+    monkeypatch.setenv("TORZNAB_XML_PARSE_WORKERS", "1")
+    monkeypatch.setenv("TORZNAB_XML_PROCESS_POOL_MIN_BYTES", "16")
+    reset_settings_cache()
+
+    xml_ok = (
+        b'<?xml version="1.0"?><rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">'
+        b"<channel><item><title>Pool Parsed</title></item></channel></rss>"
+    )
+    xml_bad_dtd = (
+        b'<?xml version="1.0"?><!DOCTYPE rss [<!ENTITY x "1">]>'
+        b"<rss version='2.0'><channel><item><title>&x;</title></item></channel></rss>"
+    )
+
+    pool = init_torznab_xml_pool()
+    assert pool is not None
+    assert get_torznab_xml_pool() is pool
+    try:
+        req = httpx.Request("GET", "https://jackett.test/api/v2.0/indexers/idx1/results/torznab/api")
+        mock_client = MagicMock(spec=httpx.AsyncClient)
+        mock_client.get = AsyncMock(
+            return_value=httpx.Response(200, headers={"content-type": "application/xml"}, content=xml_ok, request=req)
+        )
+        items = await _fetch_torznab_once(mock_client, str(req.url), "idx1", {"t": "movie"}, {}, "cookie")
+        assert len(items) == 1
+        assert items[0]["Title"] == "Pool Parsed"
+
+        mock_client.get = AsyncMock(
+            return_value=httpx.Response(
+                200, headers={"content-type": "application/xml"}, content=xml_bad_dtd, request=req
+            )
+        )
+        with pytest.raises(TorznabParseError, match="Unsafe XML declaration"):
+            await _fetch_torznab_once(mock_client, str(req.url), "idx1", {"t": "movie"}, {}, "cookie")
+    finally:
+        close_torznab_xml_pool()
+        assert get_torznab_xml_pool() is None

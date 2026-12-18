@@ -581,3 +581,94 @@ def test_send_forwards_allowlisted_save_path_and_transmission_labels(
     add_call = next(p for p in tr_payloads if p["method"] == "torrent-add")
     assert add_call["arguments"]["download-dir"] == "/downloads/tv/show"
     assert add_call["arguments"]["labels"] == ["default-lbl"]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"",
+        b"not-bencode",
+        b"d-1:a4:infod4:name1:xee",  # negative string length
+        b"d04:infod4:name1:xee",  # leading zero in string length
+        b"d99999999999999999999:a4:infod4:name1:xee",  # length overflow
+        b"d4:info4:not-a-dicte",  # non-dict info
+        b"d4:infod4:name4:test",  # truncated
+        b"d4:infod4:name4:testeeTRAILING",  # trailing bytes
+        b"d4:infod1:a" + (b"l" * 70) + (b"e" * 70) + b"ee",  # excessive nesting depth
+        b"d4:infod1:ai-0eee",  # negative zero integer
+        b"d4:infod1:ai01eee",  # leading zero integer
+    ],
+)
+def test_extract_torrent_bytes_infohash_rejects_malformed_bencode(payload: bytes) -> None:
+    from app.services.download_helpers import extract_torrent_bytes_infohash
+
+    assert extract_torrent_bytes_infohash(payload) is None
+
+
+def test_get_download_torrents_handles_malformed_json_nonfinite_progress_and_openapi_parity(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.download_clients import DownloadTorrentsResponse
+    from app.services.download_helpers import normalize_qb_torrent
+
+    # Non-finite progress values (NaN / Inf) clamp to 0.0 instead of breaking strict JSON
+    nan_item = normalize_qb_torrent({"hash": "a" * 40, "name": "nan", "progress": float("nan")})
+    inf_item = normalize_qb_torrent({"hash": "b" * 40, "name": "inf", "progress": float("inf")})
+    assert nan_item is not None and nan_item["progress"] == 0.0
+    assert inf_item is not None and inf_item["progress"] == 0.0
+
+    # OpenAPI schema still exposes DownloadTorrentsResponse
+    openapi = client.get("/openapi.json").json()
+    torrents_get = openapi["paths"]["/downloads/torrents"]["get"]
+    schema_ref = torrents_get["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
+    assert schema_ref.endswith("/DownloadTorrentsResponse")
+
+    monkeypatch.setenv("QBITTORRENT_URL", "http://qbittorrent:8080")
+    reset_settings_cache()
+
+    # Malformed upstream JSON -> HTTP 502
+    def malformed_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"{invalid-json", headers={"content-type": "application/json"})
+
+    with patch(
+        "app.services.download_clients._create_download_http_client",
+        side_effect=lambda timeout: _mock_async_client(malformed_handler),
+    ):
+        bad_resp = client.get("/downloads/torrents", headers=AUTH_HEADERS)
+    assert bad_resp.status_code == 502
+
+    # Valid upstream JSON -> exact schema parity with DownloadTorrentsResponse
+    def valid_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=json.dumps(
+                [
+                    {
+                        "hash": "a" * 40,
+                        "name": "Ubuntu ISO",
+                        "state": "downloading",
+                        "progress": 0.5,
+                        "size": 1000,
+                        "dlspeed": 100,
+                        "upspeed": 10,
+                        "eta": 5,
+                        "category": "linux",
+                        "tags": "iso, fast",
+                        "save_path": "/downloads",
+                        "added_on": 1700000000,
+                    }
+                ]
+            ).encode("utf-8"),
+        )
+
+    with patch(
+        "app.services.download_clients._create_download_http_client",
+        side_effect=lambda timeout: _mock_async_client(valid_handler),
+    ):
+        ok_resp = client.get("/downloads/torrents", headers=AUTH_HEADERS)
+    assert ok_resp.status_code == 200
+    parsed = DownloadTorrentsResponse.model_validate(ok_resp.json())
+    assert parsed.client_id == "qbittorrent"
+    assert len(parsed.torrents) == 1
+    assert parsed.torrents[0].tags == ["iso", "fast"]

@@ -2,12 +2,15 @@ import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import Any, Literal, TypedDict
+from xml.parsers import expat
 
 SearchType = Literal["search", "movie", "tvsearch"]
 
 _XML_FORBIDDEN_DECL_RE = re.compile(rb"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_IMDB_DIGITS_RE = re.compile(r"^(?:tt)?([0-9]{5,10})$", re.IGNORECASE)
 _TORZNAB_AUTH_ERROR_CODES = frozenset({"100", "101", "102"})
 _TORZNAB_UNSUPPORTED_ERROR_CODES = frozenset({"200", "201", "202", "203"})
+_TORZNAB_FUNCTION_UNSUPPORTED_CODES = frozenset({"202", "203"})
 
 
 class IndexerSearchCapabilities(TypedDict, total=False):
@@ -22,6 +25,32 @@ class TorznabAuthError(Exception):
 
 class TorznabUnsupportedError(ValueError):
     """Raised when an indexer rejects a Torznab function or structured parameter."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = None,
+        http_status: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.http_status = http_status
+
+    @property
+    def is_function_level(self) -> bool:
+        return self.http_status == 501 or self.code in _TORZNAB_FUNCTION_UNSUPPORTED_CODES
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (_reconstruct_torznab_unsupported_error, (str(self), self.code, self.http_status))
+
+
+def _reconstruct_torznab_unsupported_error(
+    message: str,
+    code: str | None,
+    http_status: int | None,
+) -> TorznabUnsupportedError:
+    return TorznabUnsupportedError(message, code=code, http_status=http_status)
 
 
 class TorznabParseError(ValueError):
@@ -111,11 +140,11 @@ def parse_indexer_search_capabilities(
 
     movie_params: list[str] = []
     if "Movies" in categories or bool(indexer.get("potatoenabled")):
-        movie_params = ["imdbid", "q", "tmdbid", "year"] if indexer.get("potatoenabled") else ["imdbid", "q", "year"]
+        movie_params = ["imdbid", "q", "tmdbid", "year"]
 
     tv_params: list[str] = []
     if "TV" in categories:
-        tv_params = ["ep", "q", "season", "tvdbid"]
+        tv_params = ["ep", "imdbid", "q", "season", "tmdbid", "tvdbid"]
 
     return {
         "search": ["q"],
@@ -209,19 +238,45 @@ def build_torznab_query_params(
     return result
 
 
+def get_torznab_param_scope(params: StructuredSearchParams, query: str) -> tuple[str, ...]:
+    """Return sorted parameter names sent in a structured Torznab request for negative-cache scoping."""
+    scope: list[str] = []
+    if query.strip():
+        scope.append("q")
+    if params.imdb_id:
+        scope.append("imdbid")
+    if params.tmdb_id:
+        scope.append("tmdbid")
+    if params.tvdb_id:
+        scope.append("tvdbid")
+    if params.season is not None:
+        scope.append("season")
+    if params.ep is not None:
+        scope.append("ep")
+    if params.year is not None:
+        scope.append("year")
+    return tuple(sorted(scope))
+
+
 def synthesize_fallback_text_query(query: str, params: StructuredSearchParams) -> str:
     """
     Build a fallback free-text query for indexers that do not support structured Torznab search.
-    Combines title text, year, and formatted SxxEyy / Sxx episode tokens, falling back to a media ID.
+    Combines title text (or imdb_id when query is empty) with year and formatted SxxEyy / Sxx / Exx tokens.
+    Returns an empty string when query is empty and only numeric tmdb_id / tvdb_id or filter tokens are present.
     """
-    parts: list[str] = []
     cleaned_query = query.strip()
     if cleaned_query:
-        parts.append(cleaned_query)
+        base = cleaned_query
+    elif params.imdb_id:
+        base = params.imdb_id.strip()
+    else:
+        return ""
+
+    parts: list[str] = [base]
 
     if params.year is not None:
         year_str = str(params.year)
-        if year_str not in cleaned_query:
+        if year_str not in base:
             parts.append(year_str)
 
     if params.season is not None and params.ep is not None:
@@ -230,12 +285,6 @@ def synthesize_fallback_text_query(query: str, params: StructuredSearchParams) -
         parts.append(f"S{params.season:02d}")
     elif params.ep is not None:
         parts.append(f"E{params.ep:02d}")
-
-    if not parts:
-        for media_id in (params.imdb_id, params.tmdb_id, params.tvdb_id):
-            if media_id:
-                parts.append(media_id)
-                break
 
     return " ".join(parts).strip()
 
@@ -270,14 +319,36 @@ def _parse_float(value: str | None) -> float | None:
         return None
 
 
-def _parse_imdb_value(value: str) -> int | str | None:
-    stripped = value.strip()
-    if not stripped:
+def normalize_imdb_id(value: Any) -> str | None:
+    """
+    Normalize a raw IMDb identifier (int or str, with or without `tt` prefix) into a canonical
+    `tt`-prefixed string zero-padded to at least 7 digits (accepting 5 to 10 positive digits).
+    Returns None for invalid, non-positive, under-5-digit, or over-10-digit values.
+    """
+    if isinstance(value, bool) or value is None:
         return None
-    digits = stripped[2:] if stripped.lower().startswith("tt") else stripped
-    if digits.isdigit():
-        return int(digits)
-    return stripped
+    if isinstance(value, int):
+        if value <= 0:
+            return None
+        raw = str(value)
+    elif isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+    else:
+        return None
+
+    match = _IMDB_DIGITS_RE.fullmatch(raw)
+    if match is None:
+        return None
+    digits = match.group(1)
+    if int(digits) <= 0:
+        return None
+    return f"tt{digits.zfill(7)}"
+
+
+def _parse_imdb_value(value: str) -> str | None:
+    return normalize_imdb_id(value)
 
 
 _INT_TORZNAB_ATTRS: dict[str, str] = {
@@ -399,11 +470,33 @@ def _parse_rss_item(elem: ET.Element, indexer_id: str) -> dict[str, Any]:
     return item_dict
 
 
+def _reject_unsafe_xml_decl(*_args: Any, **_kwargs: Any) -> Any:
+    raise TorznabParseError("Unsafe XML declaration rejected from Torznab API")
+
+
+def _validate_xml_with_expat(content: bytes) -> None:
+    """
+    Validate XML bytes at the Expat parser layer across all encodings (UTF-8, UTF-16LE/BE, UTF-32)
+    so DOCTYPE and ENTITY declarations are rejected before ElementTree expands entities.
+    """
+    parser = expat.ParserCreate()
+    parser.StartDoctypeDeclHandler = _reject_unsafe_xml_decl
+    parser.EntityDeclHandler = _reject_unsafe_xml_decl
+    parser.UnparsedEntityDeclHandler = _reject_unsafe_xml_decl
+    parser.ExternalEntityRefHandler = _reject_unsafe_xml_decl
+    try:
+        parser.Parse(content, True)
+    except TorznabParseError:
+        raise
+    except expat.ExpatError as exc:
+        raise TorznabParseError("Invalid XML response from Torznab API") from exc
+
+
 def parse_torznab_xml(content: bytes, indexer_id: str) -> list[dict[str, Any]]:
     """
     Safely parse a Torznab RSS XML response into raw result dicts compatible with `trimmed_result`.
-    Rejects DOCTYPE/ENTITY declarations to prevent XXE and entity expansion attacks.
-    Raises JackettAuthError on auth errors, TorznabUnsupportedError on unsupported-parameter errors,
+    Rejects DOCTYPE/ENTITY declarations across all encodings to prevent XXE and entity expansion attacks.
+    Raises TorznabAuthError on auth errors, TorznabUnsupportedError on unsupported-parameter errors,
     and TorznabParseError on malformed or unsafe XML.
     """
     if not content or not content.strip():
@@ -411,6 +504,8 @@ def parse_torznab_xml(content: bytes, indexer_id: str) -> list[dict[str, Any]]:
 
     if _XML_FORBIDDEN_DECL_RE.search(content):
         raise TorznabParseError("Unsafe XML declaration rejected from Torznab API")
+
+    _validate_xml_with_expat(content)
 
     try:
         root = ET.fromstring(content)
@@ -424,7 +519,7 @@ def parse_torznab_xml(content: bytes, indexer_id: str) -> list[dict[str, Any]]:
         if code in _TORZNAB_AUTH_ERROR_CODES:
             raise TorznabAuthError(f"Torznab authentication failed (code {code})")
         if code in _TORZNAB_UNSUPPORTED_ERROR_CODES:
-            raise TorznabUnsupportedError(f"Torznab unsupported query (code {code}): {description}")
+            raise TorznabUnsupportedError(f"Torznab unsupported query (code {code}): {description}", code=code)
         raise TorznabParseError(f"Torznab error {code}: {description}" if code else description)
 
     channel = next((child for child in root if _local_tag(child.tag) == "channel"), None)

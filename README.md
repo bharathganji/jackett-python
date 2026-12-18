@@ -37,9 +37,9 @@ CORS_ALLOW_CREDENTIALS=false
 PORT=9889
 ```
 
-- `APP_AUTH_TOKEN` is required to authenticate requests to `GET /indexers`, `GET /search`, `GET /search/{indexer_id}`, `POST /search/multiple`, `GET /downloads/clients`, `GET /downloads/torrent`, and `POST /downloads/send` via the `Authorization: Bearer <APP_AUTH_TOKEN>` header. If unset or empty, protected endpoints fail closed with HTTP `503`. Do not reuse your upstream Jackett `API_KEY`.
-- `GET /search` and `POST /search/multiple` support an optional `include_mirrors=true` query parameter to bypass cross-indexer `InfoHash` deduplication.
-- `GET /downloads/clients` probes configured qBittorrent and Transmission clients for live reachability and categories; `GET /downloads/torrent` streams validated Jackett `.torrent` files (or returns `302` for validated `magnet:` redirects); `POST /downloads/send` submits single or batch magnet/torrent items to a configured client.
+- `APP_AUTH_TOKEN` is required to authenticate requests to `GET /indexers`, `GET /search`, `GET /search/{indexer_id}`, `POST /search/multiple`, `GET /downloads/clients`, `GET /downloads/torrent`, `GET /downloads/torrents`, `POST /downloads/torrents/action`, and `POST /downloads/send` via the `Authorization: Bearer <APP_AUTH_TOKEN>` header. If unset or empty, protected endpoints fail closed with HTTP `503`. Do not reuse your upstream Jackett `API_KEY`.
+- `GET /search`, `GET /search/{indexer_id}`, and `POST /search/multiple` support optional structured Torznab parameters (`search_type`, `imdb_id`, `tmdb_id`, `tvdb_id`, `season`, `ep`, `episode`, `year`); `GET /search` and `POST /search/multiple` also support `include_mirrors=true` to bypass cross-indexer `InfoHash` deduplication.
+- `GET /downloads/clients` probes configured qBittorrent and Transmission clients for live reachability and categories; `GET /downloads/torrent` streams validated Jackett `.torrent` files (or returns `302` for validated `magnet:` redirects); `GET /downloads/torrents` lists normalized active torrents; `POST /downloads/torrents/action` pauses, resumes, or removes torrents; `POST /downloads/send` submits single or batch magnet/torrent items to a configured client.
 - `GET /health` remains unauthenticated and returns `{"status": "ok"}` for container healthchecks.
 - `CORS_ALLOWED_ORIGINS` accepts a comma-separated list of explicit origins. `CORS_ALLOW_CREDENTIALS` defaults to `false` and cannot be `true` when `*` is configured.
 
@@ -63,6 +63,9 @@ Optional tuning environment variables (with defaults):
 | `RETRY_MAX_ATTEMPTS` | `2` | Maximum retries on transient HTTP 502/503/504 or transport/timeout errors |
 | `RETRY_BASE_DELAY_SECONDS` | `0.25` | Base delay (seconds) for exponential retry backoff with jitter |
 | `AUTH_FAILURE_COOLDOWN_SECONDS` | `5.0` | Cooldown window after failed Jackett login attempts |
+| `TORZNAB_UNSUPPORTED_CACHE_TTL_SECONDS` | `3600.0` | In-memory negative cache TTL for unsupported Torznab functions/parameters (`0` disables) |
+| `TORZNAB_XML_PARSE_WORKERS` | `2` | Worker processes for offloading large Torznab XML parses (`0` disables process pool) |
+| `TORZNAB_XML_PROCESS_POOL_MIN_BYTES` | `65536` | Minimum Torznab XML payload size in bytes before offloading parsing to the process pool |
 | `QBITTORRENT_URL` | `""` | Base URL for qBittorrent Web API (must satisfy `is_secure_url`: HTTPS, localhost, private IP, or dotless hostname) |
 | `QBITTORRENT_USERNAME` | `""` | Optional qBittorrent Web API username |
 | `QBITTORRENT_PASSWORD` | `""` | Optional qBittorrent Web API password |
@@ -72,8 +75,10 @@ Optional tuning environment variables (with defaults):
 | `TRANSMISSION_URL` | `""` | Base or RPC URL for Transmission (must satisfy `is_secure_url`) |
 | `TRANSMISSION_USERNAME` | `""` | Optional Transmission RPC username |
 | `TRANSMISSION_PASSWORD` | `""` | Optional Transmission RPC password |
+| `TRANSMISSION_DEFAULT_LABELS` | `""` | Comma-separated default labels applied when submitting to Transmission |
 | `TRANSMISSION_DEFAULT_PAUSED` | `false` | Whether torrents added to Transmission start paused by default |
 | `DOWNLOAD_CLIENT_DEFAULT` | `""` | Preferred default client ID (`qbittorrent` or `transmission`) |
+| `DOWNLOAD_ALLOWED_SAVE_PATHS` | `""` | Comma-separated allowlist of absolute POSIX directories permitted for custom `save_path` |
 | `DOWNLOAD_CLIENT_TIMEOUT_SECONDS` | `15.0` | Per-request timeout for download client probes and submissions |
 | `DOWNLOAD_BATCH_CONCURRENCY` | `5` | Maximum concurrent item submissions in `POST /downloads/send` |
 | `DOWNLOAD_BATCH_DEADLINE_SECONDS` | `60.0` | Total monotonic deadline for a `POST /downloads/send` batch |
@@ -116,7 +121,7 @@ app/
     config.py               # Frozen Pydantic Settings with cached get_settings()
     api/
         __init__.py         # FastAPI app factory, lifespan, and AppState
-        downloads.py        # /downloads/clients, /downloads/torrent, /downloads/send routes
+        downloads.py        # /downloads/clients, /downloads/torrent, /downloads/torrents, /downloads/torrents/action, /downloads/send routes
         indexers.py         # Singleflight indexer catalog loading & cooldown
         middleware.py       # SecurityHeadersMiddleware and CORS configuration
         routes.py           # HTTP & SSE route handlers
@@ -124,12 +129,15 @@ app/
         streaming.py        # SSE framing, coalesced queue draining, and event generators
     services/
         auth.py             # Jackett cookie login flow & auth-retry wrapper
-        cache.py            # In-memory & diskcache-based caching logic
-        download_clients.py # Pooled qBittorrent & Transmission bridge with session caching
+        bencode.py          # Strict bounds- and depth-checked bencode parser
+        cache.py            # In-memory & diskcache-based caching, O(1) capability map, negative Torznab cache
+        download_clients/   # Isolated qBittorrent & Transmission package (schemas, config, http, adapters, orchestration)
+        download_helpers.py # Save-path validation, infohash extraction, and torrent normalization
         http_client.py      # Pooled httpx.AsyncClient & URL/error sanitization
-        jackett_client.py   # Jackett API client & search streaming
+        jackett_client.py   # Jackett API client, unified retry pipeline, XML pool, & search streaming
         resilience.py       # CircuitBreaker, semaphore, and retry backoff
         torrent_proxy.py    # SSRF-hardened streaming .torrent proxy & magnet redirect resolver
+        torznab.py          # Expat-hardened Torznab XML parsing, capabilities, and fallback query synthesis
         utils.py            # Magnet link, result formatting, deduplication
 ```
 
@@ -139,7 +147,6 @@ Key runtime packages (locked in `uv.lock`):
 - fastapi
 - uvicorn
 - httpx
-- orjson
 - diskcache
 - pydantic-settings
 

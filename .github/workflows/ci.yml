@@ -45,13 +45,7 @@ jobs:
         run: uv run pyright
 
       - name: Audit dependencies for known vulnerabilities
-        # Ignore unpatched orjson 3.13.0 advisories (no upstream fix version released yet)
-        run: >-
-          uv run pip-audit
-          --ignore-vuln PYSEC-2026-4403
-          --ignore-vuln PYSEC-2026-4404
-          --ignore-vuln PYSEC-2026-4405
-          --ignore-vuln PYSEC-2026-4406
+        run: uv run pip-audit
 
       - name: Run hermetic unit tests with coverage
         env:
