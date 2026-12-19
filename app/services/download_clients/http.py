@@ -107,15 +107,23 @@ def _session_key(cfg: _ConfiguredClient) -> _ClientSessionKey:
     return (cfg.url, cfg.username, cfg.password)
 
 
-def _get_qb_session_state(cfg: _ConfiguredClient, client: httpx.AsyncClient) -> _QbSessionState:
+def _get_or_create_qb_session_state(cfg: _ConfiguredClient) -> tuple[_QbSessionState, bool]:
     key = _session_key(cfg)
     state = _qb_sessions.get(key)
     if state is None:
-        if _qb_sessions:
+        switched = bool(_qb_sessions)
+        if switched:
             _qb_sessions.clear()
-            client.cookies.clear()
         state = _QbSessionState()
         _qb_sessions[key] = state
+        return state, switched
+    return state, False
+
+
+def _get_qb_session_state(cfg: _ConfiguredClient, client: httpx.AsyncClient) -> _QbSessionState:
+    state, switched = _get_or_create_qb_session_state(cfg)
+    if switched:
+        client.cookies.clear()
     return state
 
 

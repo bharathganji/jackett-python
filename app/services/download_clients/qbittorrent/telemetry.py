@@ -1,3 +1,4 @@
+import asyncio
 import json
 import time
 from typing import Any
@@ -6,23 +7,41 @@ import httpx
 
 from app.services.download_clients.http import (
     _acquire_download_http_client,
-    _get_qb_session_state,
+    _get_or_create_qb_session_state,
     _run_primary_with_telemetry,
 )
 from app.services.download_clients.qbittorrent.auth import (
     _qb_ensure_authenticated,
     _qb_get_authed,
 )
+from app.services.download_clients.qbittorrent.sync_state import (
+    _QB_JSON_ENCODE_OFFLOAD_MIN_ITEMS,
+    _QB_SYNC_JSON_OFFLOAD_MIN_BYTES,
+    _apply_full_sync_snapshot,
+    _apply_incremental_sync_delta,
+    _decode_sync_payload,
+    _encode_torrents_response_json,
+    _ensure_cached_sync_json,
+    _parse_qb_sync_maindata_snapshot,
+)
 from app.services.download_clients.schemas import (
     DownloadClientUpstreamError,
     _ConfiguredClient,
     _QbSessionState,
+    _QbSyncFlight,
 )
 from app.services.download_helpers import (
     build_download_telemetry,
     normalize_qb_torrent,
     safe_non_negative_int,
 )
+
+__all__ = [
+    "_list_qb_torrents",
+    "_list_qb_torrents_json",
+    "_list_qb_torrents_with_telemetry",
+    "_parse_qb_sync_maindata_snapshot",
+]
 
 
 async def _qb_fetch_transfer_info_best_effort(
@@ -72,43 +91,6 @@ async def _qb_fetch_speed_limit_mode_best_effort(
         return None
 
 
-def _parse_qb_sync_maindata_snapshot(response: httpx.Response) -> tuple[list[dict[str, Any]], dict[str, Any]] | None:
-    if response.status_code != 200:
-        return None
-    try:
-        payload = json.loads(response.content)
-    except (json.JSONDecodeError, ValueError, TypeError):
-        return None
-    if not isinstance(payload, dict):
-        return None
-    raw_torrents = payload.get("torrents")
-    if not isinstance(raw_torrents, dict):
-        return None
-
-    torrents: list[dict[str, Any]] = []
-    for torrent_hash, entry in raw_torrents.items():
-        if not isinstance(entry, dict):
-            continue
-        item_dict = entry if entry.get("hash") else {**entry, "hash": torrent_hash}
-        normalized = normalize_qb_torrent(item_dict)
-        if normalized is not None:
-            torrents.append(normalized)
-
-    server_state = payload.get("server_state")
-    if isinstance(server_state, dict):
-        free_space_bytes = safe_non_negative_int(server_state.get("free_space_on_disk"))
-        dl_speed = safe_non_negative_int(server_state.get("dl_info_speed"))
-        up_speed = safe_non_negative_int(server_state.get("up_info_speed"))
-        raw_alt = server_state.get("use_alt_speed_limits")
-        alt_speed_enabled = raw_alt if isinstance(raw_alt, bool) else None
-    else:
-        free_space_bytes = dl_speed = up_speed = None
-        alt_speed_enabled = None
-
-    telemetry = build_download_telemetry(free_space_bytes, dl_speed, up_speed, alt_speed_enabled)
-    return torrents, telemetry
-
-
 async def _list_qb_torrents_fallback(
     client: httpx.AsyncClient,
     cfg: _ConfiguredClient,
@@ -116,6 +98,7 @@ async def _list_qb_torrents_fallback(
     timeout: float,
     deadline: float,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    state.reset_sync_cache()
     response, telemetry_vals = await _run_primary_with_telemetry(
         _qb_get_authed(client, cfg, state, "/api/v2/torrents/info", timeout, deadline=deadline),
         [
@@ -130,7 +113,10 @@ async def _list_qb_torrents_fallback(
             status_code=502,
         )
     try:
-        payload = json.loads(response.content)
+        if len(response.content) >= _QB_SYNC_JSON_OFFLOAD_MIN_BYTES:
+            payload = await asyncio.to_thread(json.loads, response.content)
+        else:
+            payload = json.loads(response.content)
     except (json.JSONDecodeError, ValueError, TypeError) as exc:
         raise DownloadClientUpstreamError("Invalid torrent list response from qBittorrent", status_code=502) from exc
     if not isinstance(payload, list):
@@ -148,24 +134,130 @@ async def _list_qb_torrents_fallback(
     return torrents, telemetry
 
 
+async def _fetch_sync_once(
+    client: httpx.AsyncClient,
+    cfg: _ConfiguredClient,
+    state: _QbSessionState,
+    timeout: float,
+    deadline: float,
+) -> tuple[bool, bool]:
+    """
+    Perform one /api/v2/sync/maindata call and apply it to state.
+    Returns (applied_ok, should_retry_full_rid0).
+    """
+    sent_rid = state.sync_rid if state.sync_initialized else 0
+    auth_gen_before = state.generation
+    sync_response = await _qb_get_authed(
+        client, cfg, state, "/api/v2/sync/maindata", timeout, params={"rid": str(sent_rid)}, deadline=deadline
+    )
+    payload = await _decode_sync_payload(sync_response)
+    if payload is None:
+        return False, False
+
+    full_update = bool(payload.get("full_update"))
+    if state.generation != auth_gen_before and sent_rid != 0 and not full_update:
+        state.reset_sync_cache()
+        state.sync_auth_generation = state.generation
+        return False, True
+
+    if full_update or sent_rid == 0 or not state.sync_initialized:
+        applied = await _apply_full_sync_snapshot(
+            state,
+            payload,
+            offload=len(sync_response.content) >= _QB_SYNC_JSON_OFFLOAD_MIN_BYTES,
+        )
+        return applied, False
+
+    if _apply_incremental_sync_delta(state, payload):
+        return True, False
+
+    state.reset_sync_cache()
+    return False, True
+
+
+async def _execute_qb_sync_flight(
+    cfg: _ConfiguredClient,
+    state: _QbSessionState,
+    timeout: float,
+    *,
+    clear_cookies: bool,
+    encode_json: bool,
+) -> tuple[list[dict[str, Any]], dict[str, Any], bytes | None]:
+    deadline = time.monotonic() + timeout
+    async with _acquire_download_http_client(timeout, client_type="qbittorrent") as client:
+        if clear_cookies:
+            client.cookies.clear()
+        if not await _qb_ensure_authenticated(client, cfg, state, timeout, deadline=deadline):
+            raise DownloadClientUpstreamError("Failed to authenticate with qBittorrent", status_code=502)
+
+        if state.sync_auth_generation != state.generation:
+            state.reset_sync_cache()
+            state.sync_auth_generation = state.generation
+
+        applied, retry_rid0 = await _fetch_sync_once(client, cfg, state, timeout, deadline)
+        if not applied and retry_rid0:
+            applied, _ = await _fetch_sync_once(client, cfg, state, timeout, deadline)
+
+        if applied:
+            torrents = list(state.sync_normalized_torrents.values())
+            telemetry = dict(state.sync_telemetry)
+            encoded = (
+                await _ensure_cached_sync_json(state, cfg.id, torrents, telemetry)
+                if encode_json
+                else state.sync_cached_json
+            )
+            return torrents, telemetry, encoded
+
+        torrents, telemetry = await _list_qb_torrents_fallback(client, cfg, state, timeout, deadline)
+        return torrents, telemetry, None
+
+
+async def _run_qb_sync_singleflight(
+    cfg: _ConfiguredClient,
+    timeout: float,
+    *,
+    encode_json: bool,
+) -> tuple[list[dict[str, Any]], dict[str, Any], bytes | None]:
+    state, switched = _get_or_create_qb_session_state(cfg)
+    flight = state.sync_flight
+    if flight is None or flight.task.done():
+        task = asyncio.create_task(
+            _execute_qb_sync_flight(cfg, state, timeout, clear_cookies=switched, encode_json=encode_json)
+        )
+        flight = _QbSyncFlight(task=task, waiters=0)
+        state.sync_flight = flight
+
+    flight.waiters += 1
+    try:
+        async with asyncio.timeout(timeout):
+            return await asyncio.shield(flight.task)
+    finally:
+        flight.waiters -= 1
+        if flight.waiters <= 0 and not flight.task.done():
+            flight.task.cancel()
+            await asyncio.gather(flight.task, return_exceptions=True)
+        if state.sync_flight is flight and (flight.task.done() or flight.waiters <= 0):
+            state.sync_flight = None
+
+
 async def _list_qb_torrents_with_telemetry(
     cfg: _ConfiguredClient,
     timeout: float,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    deadline = time.monotonic() + timeout
-    async with _acquire_download_http_client(timeout, client_type="qbittorrent") as client:
-        state = _get_qb_session_state(cfg, client)
-        if not await _qb_ensure_authenticated(client, cfg, state, timeout, deadline=deadline):
-            raise DownloadClientUpstreamError("Failed to authenticate with qBittorrent", status_code=502)
+    torrents, telemetry, _ = await _run_qb_sync_singleflight(cfg, timeout, encode_json=False)
+    return torrents, telemetry
 
-        sync_response = await _qb_get_authed(
-            client, cfg, state, "/api/v2/sync/maindata", timeout, params={"rid": "0"}, deadline=deadline
-        )
-        snapshot = _parse_qb_sync_maindata_snapshot(sync_response)
-        if snapshot is not None:
-            return snapshot
 
-        return await _list_qb_torrents_fallback(client, cfg, state, timeout, deadline)
+async def _list_qb_torrents_json(
+    cfg: _ConfiguredClient,
+    timeout: float,
+) -> bytes:
+    torrents, telemetry, encoded = await _run_qb_sync_singleflight(cfg, timeout, encode_json=True)
+    if encoded is not None:
+        return encoded
+    if len(torrents) >= _QB_JSON_ENCODE_OFFLOAD_MIN_ITEMS:
+        return await asyncio.to_thread(_encode_torrents_response_json, cfg.id, torrents, telemetry)
+    return _encode_torrents_response_json(cfg.id, torrents, telemetry)
 
 
 async def _list_qb_torrents(cfg: _ConfiguredClient, timeout: float) -> list[dict[str, Any]]:

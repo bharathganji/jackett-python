@@ -34,6 +34,7 @@ class Settings(BaseSettings):
     TORZNAB_UNSUPPORTED_CACHE_TTL_SECONDS: float = Field(default=3600.0, ge=0.0)
     TORZNAB_XML_PARSE_WORKERS: int = Field(default=2, ge=0)
     TORZNAB_XML_PROCESS_POOL_MIN_BYTES: int = Field(default=65536, ge=0)
+    JACKETT_JSON_PROCESS_POOL_MIN_BYTES: int = Field(default=65536, ge=0)
     PROCESS_POOL_RECOVERY_COOLDOWN_SECONDS: float = Field(default=5.0, ge=0.0)
     TORRENT_BENCODE_PROCESS_POOL_MIN_BYTES: int = Field(default=65536, ge=0)
 

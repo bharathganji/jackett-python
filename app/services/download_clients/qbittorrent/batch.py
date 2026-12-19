@@ -1,8 +1,6 @@
 import asyncio
-import json
 import logging
 import time
-from collections.abc import Iterable
 
 import httpx
 
@@ -15,11 +13,20 @@ from app.services.download_clients.http import (
 )
 from app.services.download_clients.qbittorrent.auth import (
     _qb_ensure_authenticated,
-    _qb_get_authed,
     _qb_post_authed,
+)
+from app.services.download_clients.qbittorrent.batch_helpers import (
+    _QB_HASH_CHUNK_SIZE,
+    _group_prepared_qb_items,
+    _mark_duplicates_and_claim,
+    _partition_ready_and_fetch_items,
+    _partition_upfront_qb_items,
+    _qb_fetch_existing_hashes_best_effort,
+    _record_ready_results,
 )
 from app.services.download_clients.qbittorrent.payload import (
     _parse_qb_add_response,
+    _prepare_ready_magnet_item,
     _prepare_single_qb_item,
     _PreparedQbItem,
 )
@@ -33,7 +40,11 @@ from app.services.download_clients.schemas import (
 
 logger = logging.getLogger(__name__)
 
-_QB_HASH_CHUNK_SIZE = 25
+__all__ = [
+    "_QB_HASH_CHUNK_SIZE",
+    "_qb_fetch_existing_hashes_best_effort",
+    "_send_batch_qbittorrent",
+]
 
 
 async def _qb_post_add(
@@ -45,42 +56,6 @@ async def _qb_post_add(
     timeout: float,
 ) -> httpx.Response:
     return await _qb_post_authed(client, cfg, state, "/api/v2/torrents/add", data, timeout, files=files)
-
-
-async def _qb_fetch_existing_hashes_best_effort(
-    client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
-    timeout: float,
-    hashes: Iterable[str],
-) -> set[str]:
-    unique_hashes = sorted({h.strip().lower() for h in hashes if h and h.strip()})
-    if not unique_hashes:
-        return set()
-
-    found: set[str] = set()
-    try:
-        for i in range(0, len(unique_hashes), _QB_HASH_CHUNK_SIZE):
-            chunk = unique_hashes[i : i + _QB_HASH_CHUNK_SIZE]
-            response = await _qb_get_authed(
-                client,
-                cfg,
-                state,
-                "/api/v2/torrents/info",
-                timeout,
-                params={"hashes": "|".join(chunk)},
-            )
-            if response.status_code != 200:
-                continue
-            payload = json.loads(response.content)
-            if not isinstance(payload, list):
-                continue
-            for entry in payload:
-                if isinstance(entry, dict) and entry.get("hash"):
-                    found.add(str(entry["hash"]).strip().lower())
-    except Exception:  # noqa: BLE001
-        return found
-    return found
 
 
 async def _submit_prepared_qb_item(
@@ -116,57 +91,6 @@ async def _submit_prepared_qb_item(
         except Exception as exc:  # noqa: BLE001
             logger.warning("qBittorrent item submission failed (%s)", type(exc).__name__)
             return _failed_item(item, "Failed to submit torrent to qBittorrent")
-
-
-def _mark_duplicates_and_claim(
-    prepared_items: list[_PreparedQbItem],
-    existing_hashes: set[str],
-) -> None:
-    for entry in prepared_items:
-        if entry.early_result is not None:
-            continue
-        item_hash = entry.resolved_hash
-        if item_hash and item_hash in existing_hashes:
-            entry.early_result = DownloadItemResult(
-                index=entry.item.index,
-                id=entry.item.id,
-                title=entry.item.title,
-                status="duplicate",
-            )
-
-
-def _partition_upfront_qb_items(
-    items: list[_ValidatedItem],
-    existing_hashes: set[str],
-) -> tuple[dict[int, _PreparedQbItem], list[_ValidatedItem]]:
-    prepared_by_index: dict[int, _PreparedQbItem] = {}
-    to_prepare: list[_ValidatedItem] = []
-    for item in items:
-        if item.info_hash and item.info_hash in existing_hashes:
-            prepared_by_index[item.index] = _PreparedQbItem(
-                item=item,
-                resolved_hash=item.info_hash,
-                early_result=DownloadItemResult(index=item.index, id=item.id, title=item.title, status="duplicate"),
-            )
-            continue
-        to_prepare.append(item)
-    return prepared_by_index, to_prepare
-
-
-def _group_prepared_qb_items(ordered_prepared: list[_PreparedQbItem]) -> list[list[_PreparedQbItem]]:
-    groups: list[list[_PreparedQbItem]] = []
-    groups_by_hash: dict[str, list[_PreparedQbItem]] = {}
-    for entry in ordered_prepared:
-        if entry.early_result is not None or not entry.resolved_hash:
-            groups.append([entry])
-            continue
-        group = groups_by_hash.get(entry.resolved_hash)
-        if group is None:
-            group = []
-            groups_by_hash[entry.resolved_hash] = group
-            groups.append(group)
-        group.append(entry)
-    return groups
 
 
 async def _submit_qb_item_group(
@@ -217,6 +141,28 @@ async def _preflight_unauthed_qb_reachability(
     return None
 
 
+async def _submit_prepared_groups(
+    client: httpx.AsyncClient,
+    cfg: _ConfiguredClient,
+    ordered_prepared: list[_PreparedQbItem],
+    state: _QbSessionState,
+    settings: Settings,
+    deadline: float,
+    abort_event: asyncio.Event,
+    semaphore: asyncio.Semaphore,
+) -> list[DownloadItemResult]:
+    if not ordered_prepared:
+        return []
+    groups = _group_prepared_qb_items(ordered_prepared)
+    grouped_results = await asyncio.gather(
+        *(
+            _submit_qb_item_group(client, cfg, group, state, settings, deadline, abort_event, semaphore)
+            for group in groups
+        )
+    )
+    return [res for group_res in grouped_results for res in group_res]
+
+
 async def _send_batch_qbittorrent(
     cfg: _ConfiguredClient,
     items: list[_ValidatedItem],
@@ -227,7 +173,8 @@ async def _send_batch_qbittorrent(
     settings: Settings,
 ) -> list[DownloadItemResult]:
     concurrency = max(1, settings.DOWNLOAD_BATCH_CONCURRENCY)
-    semaphore = asyncio.Semaphore(concurrency)
+    fetch_semaphore = asyncio.Semaphore(concurrency)
+    submit_semaphore = asyncio.Semaphore(concurrency)
     deadline = time.monotonic() + settings.DOWNLOAD_BATCH_DEADLINE_SECONDS
     abort_event = asyncio.Event()
 
@@ -245,7 +192,9 @@ async def _send_batch_qbittorrent(
             upfront_hashes = {item.info_hash for item in items if item.info_hash}
             info_timeout = _remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
             existing_hashes = (
-                await _qb_fetch_existing_hashes_best_effort(client, cfg, state, info_timeout, upfront_hashes)
+                await _qb_fetch_existing_hashes_best_effort(
+                    client, cfg, state, info_timeout, upfront_hashes, concurrency=concurrency, deadline=deadline
+                )
                 if upfront_hashes and info_timeout is not None
                 else set()
             )
@@ -257,38 +206,55 @@ async def _send_batch_qbittorrent(
                 if preflight_failed is not None:
                     return preflight_failed
 
-            prepared_list = await asyncio.gather(
-                *(
-                    _prepare_single_qb_item(
-                        item, category, tags, paused, save_path, settings, deadline, abort_event, semaphore
+            ready_magnets, fetch_items, deferred_magnets = _partition_ready_and_fetch_items(to_prepare)
+            ready_prepared = [
+                _prepare_ready_magnet_item(item, category, tags, paused, save_path) for item in ready_magnets
+            ]
+            ready_hash_by_index = {p.item.index: p.resolved_hash for p in ready_prepared if p.resolved_hash}
+
+            ready_results, fetched_prepared = await asyncio.gather(
+                _submit_prepared_groups(
+                    client, cfg, ready_prepared, state, settings, deadline, abort_event, submit_semaphore
+                ),
+                asyncio.gather(
+                    *(
+                        _prepare_single_qb_item(
+                            item, category, tags, paused, save_path, settings, deadline, abort_event, fetch_semaphore
+                        )
+                        for item in fetch_items
                     )
-                    for item in to_prepare
-                )
+                ),
             )
+
+            results_by_index: dict[int, DownloadItemResult] = {
+                idx: entry.early_result for idx, entry in prepared_by_index.items() if entry.early_result is not None
+            }
+            queued_hashes = _record_ready_results(ready_results, ready_hash_by_index, results_by_index)
 
             deferred_hashes = {
                 p.resolved_hash
-                for p in prepared_list
-                if p.early_result is None and p.resolved_hash and p.resolved_hash not in upfront_hashes
+                for p in fetched_prepared
+                if p.early_result is None
+                and p.resolved_hash
+                and p.resolved_hash not in upfront_hashes
+                and p.resolved_hash not in queued_hashes
             }
             deferred_timeout = _remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
             if deferred_hashes and deferred_timeout is not None:
                 existing_hashes |= await _qb_fetch_existing_hashes_best_effort(
-                    client, cfg, state, deferred_timeout, deferred_hashes
+                    client, cfg, state, deferred_timeout, deferred_hashes, concurrency=concurrency, deadline=deadline
                 )
 
-            _mark_duplicates_and_claim([p for p in prepared_list if not p.item.info_hash], existing_hashes)
-            prepared_by_index.update({p.item.index: p for p in prepared_list})
+            deferred_prepared = list(fetched_prepared) + [
+                _prepare_ready_magnet_item(item, category, tags, paused, save_path) for item in deferred_magnets
+            ]
+            deferred_prepared.sort(key=lambda p: p.item.index)
+            _mark_duplicates_and_claim(deferred_prepared, existing_hashes | queued_hashes)
 
-            ordered_prepared = [prepared_by_index[item.index] for item in items]
-            groups = _group_prepared_qb_items(ordered_prepared)
-            grouped_results = await asyncio.gather(
-                *(
-                    _submit_qb_item_group(client, cfg, group, state, settings, deadline, abort_event, semaphore)
-                    for group in groups
-                )
+            deferred_results = await _submit_prepared_groups(
+                client, cfg, deferred_prepared, state, settings, deadline, abort_event, submit_semaphore
             )
-            results_by_index = {res.index: res for group_res in grouped_results for res in group_res}
+            results_by_index.update({res.index: res for res in deferred_results})
             return [results_by_index[item.index] for item in items]
     except Exception as exc:  # noqa: BLE001
         logger.warning("qBittorrent batch connection failed (%s)", type(exc).__name__)

@@ -13,6 +13,7 @@ from app.services.auth import (
     IndexerQueueTimeoutError,
     _get_with_auth_retry,
 )
+from app.services.cpu_pool import run_in_cpu_pool_with_fallback
 from app.services.http_client import get_http_client
 from app.services.jackett_client.pool import (
     INVALID_RESPONSE_FORMAT,
@@ -22,6 +23,37 @@ from app.services.jackett_client.pool import (
 from app.services.resilience import compute_retry_delay
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_jackett_search_json(content: bytes) -> list[dict[str, Any]]:
+    try:
+        data = json.loads(content)
+    except (json.JSONDecodeError, ValueError, TypeError) as e:
+        raise ValueError(INVALID_RESPONSE_FORMAT) from e
+
+    if not isinstance(data, dict):
+        raise ValueError(INVALID_RESPONSE_FORMAT)
+
+    results = data.get("Results", [])
+    if not isinstance(results, list):
+        raise ValueError("Invalid results format from Jackett API")
+
+    return results
+
+
+async def _parse_jackett_search_json_offloaded(
+    content: bytes,
+    settings: Settings | None = None,
+) -> list[dict[str, Any]]:
+    current = settings or get_settings()
+    if current.TORZNAB_XML_PARSE_WORKERS <= 0 or len(content) < current.JACKETT_JSON_PROCESS_POOL_MIN_BYTES:
+        return _parse_jackett_search_json(content)
+
+    return await run_in_cpu_pool_with_fallback(
+        _parse_jackett_search_json,
+        content,
+        settings=current,
+    )
 
 
 async def _fetch_results_once(
@@ -45,20 +77,7 @@ async def _fetch_results_once(
         budget=budget,
     )
     response.raise_for_status()
-
-    try:
-        data = json.loads(response.content)
-    except (json.JSONDecodeError, ValueError, TypeError) as e:
-        raise ValueError(INVALID_RESPONSE_FORMAT) from e
-
-    if not isinstance(data, dict):
-        raise ValueError(INVALID_RESPONSE_FORMAT)
-
-    results = data.get("Results", [])
-    if not isinstance(results, list):
-        raise ValueError("Invalid results format from Jackett API")
-
-    return results
+    return await _parse_jackett_search_json_offloaded(response.content)
 
 
 async def _run_indexer_fetch_with_retries(

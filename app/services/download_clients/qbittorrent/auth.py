@@ -96,6 +96,8 @@ async def _qb_reauthenticate(
             state.authenticated = ok
             if ok:
                 state.generation += 1
+                state.reset_sync_cache()
+                state.sync_auth_generation = state.generation
             return ok
     async with state.lock:
         if state.authenticated and state.generation != failed_generation:
@@ -105,6 +107,8 @@ async def _qb_reauthenticate(
         state.authenticated = ok
         if ok:
             state.generation += 1
+            state.reset_sync_cache()
+            state.sync_auth_generation = state.generation
         return ok
 
 

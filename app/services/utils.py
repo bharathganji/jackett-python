@@ -107,55 +107,95 @@ def create_magnet_link(result: dict[str, Any]) -> str | None:
     )
 
 
+_PASSTHROUGH_RESULT_FIELDS: tuple[tuple[str, str], ...] = (
+    ("Title", "Title"),
+    ("Size", "Size"),
+    ("Seeders", "Seeders"),
+    ("InfoHash", "InfoHash"),
+    ("IndexerId", "Tracker"),
+    ("Year", "Year"),
+    ("PublishDate", "PublishDate"),
+    ("Category", "Category"),
+    ("CategoryDesc", "CategoryDesc"),
+    ("Grabs", "Grabs"),
+    ("DownloadVolumeFactor", "DownloadVolumeFactor"),
+    ("UploadVolumeFactor", "UploadVolumeFactor"),
+    ("TMDb", "TMDb"),
+    ("TVDBId", "TVDBId"),
+    ("Files", "Files"),
+    ("MinimumRatio", "MinimumRatio"),
+    ("MinimumSeedTime", "MinimumSeedTime"),
+    ("TrackerType", "TrackerType"),
+)
+
+
+def _is_magnet_scheme(value: Any) -> bool:
+    return isinstance(value, str) and value.lstrip()[:7].lower() == "magnet:"
+
+
+def _assign_sanitized_optional_fields(trimmed: dict[str, Any], result: dict[str, Any]) -> None:
+    raw_details = result.get("Details")
+    if raw_details is not None:
+        sanitized_details = sanitize_http_url(raw_details)
+        if sanitized_details is not None:
+            trimmed["Details"] = sanitized_details
+
+    raw_imdb = result.get("Imdb")
+    if raw_imdb is not None:
+        normalized_imdb = normalize_imdb_id(raw_imdb)
+        if normalized_imdb is not None:
+            trimmed["Imdb"] = normalized_imdb
+
+    raw_poster = result.get("Poster")
+    if raw_poster is not None:
+        sanitized_poster = sanitize_http_url(raw_poster)
+        if sanitized_poster is not None:
+            trimmed["Poster"] = sanitized_poster
+
+    raw_description = result.get("Description")
+    if raw_description is not None:
+        sanitized_description = _sanitize_description(raw_description)
+        if sanitized_description is not None:
+            trimmed["Description"] = sanitized_description
+
+
 def trimmed_result(result: dict[str, Any]) -> dict[str, Any]:
     """
     Trims and formats a result dictionary for API response.
     Emits PascalCase keys aligned with jackett-search-ui, omitting keys whose value is None
     while preserving valid falsy values (0, 0.0, []).
     """
+    trimmed: dict[str, Any] = {}
+    for out_key, src_key in _PASSTHROUGH_RESULT_FIELDS:
+        value = result.get(src_key)
+        if value is not None:
+            trimmed[out_key] = value
+
+    leechers = result.get("Leechers")
+    if leechers is None:
+        leechers = result.get("Peers")
+    if leechers is not None:
+        trimmed["Leechers"] = leechers
+
+    raw_magnet = result.get("MagnetUri")
+    sanitized_magnet = sanitize_magnet_uri(raw_magnet) if raw_magnet is not None else None
     raw_link = result.get("Link")
-    sanitized_magnet = sanitize_magnet_uri(result.get("MagnetUri"))
-    sanitized_http_link = sanitize_http_url(raw_link)
+    sanitized_http_link = None if raw_link is None or _is_magnet_scheme(raw_link) else sanitize_http_url(raw_link)
     primary_link = _resolve_magnet_link(
         raw_link,
         sanitized_magnet,
         sanitized_http_link,
         result.get("InfoHash"),
     )
+    if primary_link is not None:
+        trimmed["Link"] = primary_link
+    if sanitized_magnet is not None:
+        trimmed["MagnetUri"] = sanitized_magnet
+    if sanitized_http_link is not None:
+        trimmed["DownloadLink"] = sanitized_http_link
 
-    leechers = result.get("Leechers")
-    if leechers is None:
-        leechers = result.get("Peers")
-
-    raw_fields: dict[str, Any] = {
-        "Title": result.get("Title"),
-        "Link": primary_link,
-        "Size": result.get("Size"),
-        "Seeders": result.get("Seeders"),
-        "Leechers": leechers,
-        "InfoHash": result.get("InfoHash"),
-        "IndexerId": result.get("Tracker"),
-        "Year": result.get("Year"),
-        "Details": sanitize_http_url(result.get("Details")),
-        "PublishDate": result.get("PublishDate"),
-        "Category": result.get("Category"),
-        "CategoryDesc": result.get("CategoryDesc"),
-        "Grabs": result.get("Grabs"),
-        "DownloadVolumeFactor": result.get("DownloadVolumeFactor"),
-        "UploadVolumeFactor": result.get("UploadVolumeFactor"),
-        "MagnetUri": sanitized_magnet,
-        "DownloadLink": sanitized_http_link,
-        "Imdb": normalize_imdb_id(result.get("Imdb")),
-        "TMDb": result.get("TMDb"),
-        "TVDBId": result.get("TVDBId"),
-        "Poster": sanitize_http_url(result.get("Poster")),
-        "Files": result.get("Files"),
-        "MinimumRatio": result.get("MinimumRatio"),
-        "MinimumSeedTime": result.get("MinimumSeedTime"),
-        "TrackerType": result.get("TrackerType"),
-        "Description": _sanitize_description(result.get("Description")),
-    }
-    return {key: value for key, value in raw_fields.items() if value is not None}
+    _assign_sanitized_optional_fields(trimmed, result)
+    return trimmed
 
 
 class ResultDeduplicator:

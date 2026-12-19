@@ -32,15 +32,12 @@ class _PreparedQbItem:
     early_result: DownloadItemResult | None = None
 
 
-async def _prepare_qb_payload(
-    item: _ValidatedItem,
+def _build_qb_form_data(
     category: str | None,
     tags: list[str],
     paused: bool,
     save_path: str | None,
-    settings: Settings,
-    fetch_timeout: float,
-) -> tuple[dict[str, str], dict[str, tuple[str, bytes, str]] | None, str | None]:
+) -> dict[str, str]:
     data: dict[str, str] = {"paused": "true" if paused else "false"}
     if category:
         data["category"] = category
@@ -50,6 +47,36 @@ async def _prepare_qb_payload(
             data["tags"] = ",".join(cleaned_tags)
     if save_path:
         data["savepath"] = save_path
+    return data
+
+
+def _prepare_ready_magnet_item(
+    item: _ValidatedItem,
+    category: str | None,
+    tags: list[str],
+    paused: bool,
+    save_path: str | None,
+) -> _PreparedQbItem:
+    assert item.magnet_uri is not None
+    item_category = item.category if item.category is not None else category
+    item_tags = list(item.tags) if item.tags is not None else tags
+    item_paused = item.paused if item.paused is not None else paused
+    item_save_path = item.save_path if item.save_path is not None else save_path
+    data = _build_qb_form_data(item_category, item_tags, item_paused, item_save_path)
+    data["urls"] = item.magnet_uri
+    return _PreparedQbItem(item=item, data=data, files=None, resolved_hash=item.info_hash)
+
+
+async def _prepare_qb_payload(
+    item: _ValidatedItem,
+    category: str | None,
+    tags: list[str],
+    paused: bool,
+    save_path: str | None,
+    settings: Settings,
+    fetch_timeout: float,
+) -> tuple[dict[str, str], dict[str, tuple[str, bytes, str]] | None, str | None]:
+    data = _build_qb_form_data(category, tags, paused, save_path)
 
     if item.magnet_uri is not None:
         data["urls"] = item.magnet_uri

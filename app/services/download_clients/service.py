@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 from typing import Any
 
@@ -11,6 +12,7 @@ from app.services.download_clients.config import (
     resolve_default_client_id,
 )
 from app.services.download_clients.qbittorrent import (
+    _list_qb_torrents_json,
     _list_qb_torrents_with_telemetry,
     _probe_qbittorrent,
     _qb_perform_action,
@@ -43,6 +45,8 @@ from app.services.torrent_proxy import TorrentUrlValidationError, validate_jacke
 from app.services.utils import sanitize_magnet_uri, validate_infohash
 
 logger = logging.getLogger(__name__)
+_default_list_qb_torrents_with_telemetry = _list_qb_torrents_with_telemetry
+_JSON_ENCODE_OFFLOAD_MIN_ITEMS = 100
 
 
 async def list_download_clients(settings: Settings | None = None) -> DownloadClientsResponse:
@@ -215,6 +219,40 @@ async def list_download_torrents(
         else:
             torrents, telemetry = await _list_transmission_torrents_with_telemetry(target, timeout)
         return {"client_id": target.id, "torrents": torrents, **telemetry}
+    except (DownloadClientConfigError, DownloadClientUpstreamError):
+        raise
+    except (httpx.TimeoutException, TimeoutError) as exc:
+        raise DownloadClientUpstreamError(f"Timeout connecting to {target.name}", status_code=504) from exc
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to list torrents from %s (%s)", target.name, type(exc).__name__)
+        raise DownloadClientUpstreamError(f"Failed to connect to {target.name}", status_code=502) from exc
+
+
+def _encode_json_payload(payload: dict[str, Any]) -> bytes:
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+async def list_download_torrents_json(
+    client_id: str | None = None,
+    *,
+    settings: Settings | None = None,
+) -> bytes:
+    """List normalized active torrents as UTF-8 JSON bytes, reusing cached sync bytes when unchanged."""
+    current = settings or get_settings()
+    target = _resolve_target_client(client_id, current)
+    timeout = current.DOWNLOAD_CLIENT_TIMEOUT_SECONDS
+
+    try:
+        if (
+            target.type == "qbittorrent"
+            and _list_qb_torrents_with_telemetry is _default_list_qb_torrents_with_telemetry
+        ):
+            return await _list_qb_torrents_json(target, timeout)
+        payload = await list_download_torrents(client_id=client_id, settings=current)
+        torrents = payload.get("torrents")
+        if isinstance(torrents, list) and len(torrents) >= _JSON_ENCODE_OFFLOAD_MIN_ITEMS:
+            return await asyncio.to_thread(_encode_json_payload, payload)
+        return _encode_json_payload(payload)
     except (DownloadClientConfigError, DownloadClientUpstreamError):
         raise
     except (httpx.TimeoutException, TimeoutError) as exc:

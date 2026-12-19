@@ -6,13 +6,14 @@ from typing import Any
 import httpx
 from fastapi import HTTPException
 
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.services.auth import (
     JackettAuthError,
     _get_with_auth_retry,
     get_jackett_cookie_cached,
 )
 from app.services.cache import DetailedIndexer, IndexerSubcategory
+from app.services.cpu_pool import run_in_cpu_pool_with_fallback
 from app.services.http_client import get_http_client, is_secure_url, sanitize_error_text
 from app.services.jackett_client.pool import (
     INVALID_RESPONSE_FORMAT,
@@ -63,17 +64,45 @@ async def _fetch_indexers_with_retries(
             await asyncio.sleep(delay)
 
 
-def _parse_indexers_response(response: httpx.Response) -> list[dict[str, Any]]:
+def _parse_indexers_json(content: bytes) -> list[dict[str, Any]]:
     try:
-        indexers_data = json.loads(response.content)
+        indexers_data = json.loads(content)
     except (json.JSONDecodeError, ValueError, TypeError) as e:
-        logger.error(f"Failed to parse indexers JSON response ({type(e).__name__})")
-        raise HTTPException(status_code=500, detail=INVALID_RESPONSE_FORMAT) from e
+        raise ValueError(INVALID_RESPONSE_FORMAT) from e
 
     if not isinstance(indexers_data, list):
-        raise HTTPException(status_code=500, detail=INVALID_RESPONSE_FORMAT)
+        raise ValueError(INVALID_RESPONSE_FORMAT)
 
     return indexers_data
+
+
+def _parse_indexers_response(response: httpx.Response) -> list[dict[str, Any]]:
+    try:
+        return _parse_indexers_json(response.content)
+    except ValueError as e:
+        cause = e.__cause__ if e.__cause__ is not None else e
+        logger.error(f"Failed to parse indexers JSON response ({type(cause).__name__})")
+        raise HTTPException(status_code=500, detail=INVALID_RESPONSE_FORMAT) from e
+
+
+async def _parse_indexers_response_offloaded(
+    response: httpx.Response,
+    settings: Settings | None = None,
+) -> list[dict[str, Any]]:
+    current = settings or get_settings()
+    content = response.content
+    try:
+        if current.TORZNAB_XML_PARSE_WORKERS <= 0 or len(content) < current.JACKETT_JSON_PROCESS_POOL_MIN_BYTES:
+            return _parse_indexers_json(content)
+        return await run_in_cpu_pool_with_fallback(
+            _parse_indexers_json,
+            content,
+            settings=current,
+        )
+    except ValueError as e:
+        cause = e.__cause__ if e.__cause__ is not None else e
+        logger.error(f"Failed to parse indexers JSON response ({type(cause).__name__})")
+        raise HTTPException(status_code=500, detail=INVALID_RESPONSE_FORMAT) from e
 
 
 def _raise_indexers_http_error(exc: Exception) -> HTTPException:
@@ -137,7 +166,7 @@ async def fetch_indexers_data(
                 response = await _fetch_indexers_with_retries(
                     fallback_client, url, params, headers, cookie, max_retries, base_delay
                 )
-        return _parse_indexers_response(response)
+        return await _parse_indexers_response_offloaded(response, settings=current_settings)
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001
