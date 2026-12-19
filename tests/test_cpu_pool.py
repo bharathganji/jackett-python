@@ -165,3 +165,119 @@ def test_classify_stream_error_treats_broken_process_pool_as_local_error() -> No
     if record_failure:
         circuit_breaker.record_failure("idx1")
     assert circuit_breaker.get_state("idx1") == "closed"
+
+
+def _sample_torznab_xml(title: str = "Recovered Release") -> bytes:
+    return (
+        b'<?xml version="1.0"?><rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">'
+        + f"<channel><item><title>{title}</title></item></channel></rss>".encode()
+    )
+
+
+@pytest.mark.asyncio
+async def test_torznab_xml_offloaded_self_heals_after_live_worker_crash(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from app.services.jackett_client import (
+        close_torznab_xml_pool,
+        get_torznab_xml_pool,
+        init_torznab_xml_pool,
+    )
+    from app.services.jackett_client.torznab_search import _parse_torznab_xml_offloaded
+
+    monkeypatch.setenv("TORZNAB_XML_PARSE_WORKERS", "1")
+    monkeypatch.setenv("TORZNAB_XML_PROCESS_POOL_MIN_BYTES", "16")
+    monkeypatch.setenv("PROCESS_POOL_RECOVERY_COOLDOWN_SECONDS", "0.05")
+    reset_settings_cache()
+
+    pool1 = init_torznab_xml_pool(get_settings())
+    assert pool1 is not None
+    assert get_torznab_xml_pool() is pool1
+
+    try:
+        initial = await _parse_torznab_xml_offloaded(_sample_torznab_xml("Gen1"), "idx1")
+        assert [item["Title"] for item in initial] == ["Gen1"]
+
+        # Crash the live worker with SIGKILL.
+        with pytest.raises(BrokenProcessPool):
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(pool1, _kill_self_worker, 1)
+
+        # First call detects the dead pool, enters cooldown, and falls back to thread.
+        fallback = await _parse_torznab_xml_offloaded(_sample_torznab_xml("Fallback"), "idx1")
+        assert [item["Title"] for item in fallback] == ["Fallback"]
+        assert get_active_cpu_pool() is None
+        assert get_torznab_xml_pool() is None
+
+        # During cooldown, parses continue via thread fallback with no BrokenProcessPool warnings.
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="app.services.cpu_pool"):
+            during = await _parse_torznab_xml_offloaded(_sample_torznab_xml("Cooldown"), "idx1")
+        assert [item["Title"] for item in during] == ["Cooldown"]
+        assert get_torznab_xml_pool() is None
+        assert not caplog.records
+
+        # After cooldown elapses, _parse_torznab_xml_offloaded recreates generation 2 cleanly.
+        await asyncio.sleep(0.08)
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="app.services.cpu_pool"):
+            recovered = await _parse_torznab_xml_offloaded(_sample_torznab_xml("Gen2"), "idx1")
+        assert [item["Title"] for item in recovered] == ["Gen2"]
+        pool2 = get_torznab_xml_pool()
+        assert pool2 is not None
+        assert pool2 is not pool1
+        assert pool2 is get_active_cpu_pool()
+        assert not caplog.records
+    finally:
+        close_torznab_xml_pool()
+        assert get_torznab_xml_pool() is None
+
+
+@pytest.mark.asyncio
+async def test_torznab_xml_offloaded_uses_generation_2_recovered_by_another_caller(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from app.services.jackett_client import (
+        close_torznab_xml_pool,
+        get_torznab_xml_pool,
+        init_torznab_xml_pool,
+    )
+    from app.services.jackett_client.torznab_search import _parse_torznab_xml_offloaded
+
+    monkeypatch.setenv("TORZNAB_XML_PARSE_WORKERS", "1")
+    monkeypatch.setenv("TORZNAB_XML_PROCESS_POOL_MIN_BYTES", "16")
+    monkeypatch.setenv("PROCESS_POOL_RECOVERY_COOLDOWN_SECONDS", "0.05")
+    reset_settings_cache()
+
+    pool1 = init_torznab_xml_pool(get_settings())
+    assert pool1 is not None
+
+    try:
+        with pytest.raises(BrokenProcessPool):
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(pool1, _kill_self_worker, 1)
+
+        # Trigger broken detection via another subsystem caller and wait for cooldown.
+        assert await run_in_cpu_pool_with_fallback(_square_worker, 5) == 25
+        assert get_torznab_xml_pool() is None
+        await asyncio.sleep(0.08)
+
+        # Another caller recovers generation 2 first.
+        assert await run_in_cpu_pool_with_fallback(_square_worker, 6) == 36
+        pool2 = get_active_cpu_pool()
+        assert pool2 is not None
+        assert pool2 is not pool1
+        assert get_torznab_xml_pool() is pool2
+
+        # Torznab XML offloaded parsing executes on generation 2 with zero fallback warnings.
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="app.services.cpu_pool"):
+            parsed = await _parse_torznab_xml_offloaded(_sample_torznab_xml("SharedGen2"), "idx1")
+        assert [item["Title"] for item in parsed] == ["SharedGen2"]
+        assert get_torznab_xml_pool() is pool2
+        assert not caplog.records
+    finally:
+        close_torznab_xml_pool()
+        assert get_torznab_xml_pool() is None

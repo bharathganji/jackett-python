@@ -64,6 +64,7 @@ Optional tuning environment variables (with defaults):
 | `RETRY_MAX_ATTEMPTS` | `2` | Maximum retries on transient HTTP 502/503/504 or transport/timeout errors |
 | `RETRY_BASE_DELAY_SECONDS` | `0.25` | Base delay (seconds) for exponential retry backoff with jitter |
 | `AUTH_FAILURE_COOLDOWN_SECONDS` | `5.0` | Cooldown window after failed Jackett login attempts |
+| `AUTH_LOGIN_TIMEOUT_SECONDS` | `30.0` | Independent timeout for the shared singleflight Jackett login task |
 | `TORZNAB_UNSUPPORTED_CACHE_TTL_SECONDS` | `3600.0` | In-memory negative cache TTL for unsupported Torznab functions/parameters (`0` disables) |
 | `TORZNAB_XML_PARSE_WORKERS` | `2` | Worker processes for offloading large Torznab XML and `.torrent` bencode parses (`0` disables process pool) |
 | `TORZNAB_XML_PROCESS_POOL_MIN_BYTES` | `65536` | Minimum Torznab XML payload size in bytes before offloading parsing to the process pool |
