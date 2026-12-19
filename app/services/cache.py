@@ -49,6 +49,8 @@ _memory_cache: dict[str, tuple[str, float]] = {}
 _indexer_memory_cache: dict[str, tuple[Any, float]] = {}
 # Derived O(1) map of indexer_id -> IndexerSearchCapabilities synchronized with CACHE_KEY_DETAILED
 _indexer_capabilities_map: dict[str, IndexerSearchCapabilities] = {}
+# Derived immutable set of indexer IDs synchronized with CACHE_KEY_DETAILED
+_indexer_ids_set: frozenset[str] = frozenset()
 # In-memory negative Torznab cache: (indexer_id, torznab_func, param_scope) -> expires_at_monotonic
 _torznab_negative_cache: dict[tuple[str, str, tuple[str, ...]], float] = {}
 # In-memory negative queryless browse cache: (indexer_id, backend, category_scope) -> expires_at_monotonic
@@ -65,6 +67,23 @@ def _build_capabilities_map(indexers: list[DetailedIndexer]) -> dict[str, Indexe
         if idx_id and caps is not None:
             caps_map[idx_id] = caps
     return caps_map
+
+
+def _build_indexer_ids_set(indexers: list[DetailedIndexer]) -> frozenset[str]:
+    return frozenset(item["id"] for item in indexers if "id" in item)
+
+
+def _update_detailed_derived_state_locked(indexers: list[DetailedIndexer]) -> None:
+    global _indexer_ids_set
+    _indexer_capabilities_map.clear()
+    _indexer_capabilities_map.update(_build_capabilities_map(indexers))
+    _indexer_ids_set = _build_indexer_ids_set(indexers)
+
+
+def _clear_detailed_derived_state_locked() -> None:
+    global _indexer_ids_set
+    _indexer_capabilities_map.clear()
+    _indexer_ids_set = frozenset()
 
 
 def _resolve_cache_dir() -> str:
@@ -177,7 +196,7 @@ def reset_cache_state(reset_disk_cache: bool = False) -> None:
     with _cache_lock:
         _memory_cache.clear()
         _indexer_memory_cache.clear()
-        _indexer_capabilities_map.clear()
+        _clear_detailed_derived_state_locked()
         _torznab_negative_cache.clear()
         _browse_negative_cache.clear()
         _stale_detailed_indexers = None
@@ -249,6 +268,68 @@ def set_configured_indexers_in_cache(indexers: list[str]) -> bool:
     return True
 
 
+def peek_detailed_configured_indexers_from_memory() -> list[DetailedIndexer] | None:
+    """
+    Non-blocking memory-only read of cached detailed configured indexers.
+    Evicts expired entries and returns None on miss without touching diskcache.
+    """
+    now = time.monotonic()
+    with _cache_lock:
+        mem_entry = _indexer_memory_cache.get(CACHE_KEY_DETAILED)
+        if mem_entry is None:
+            return None
+        cached_val, expires_at = mem_entry
+        if now < expires_at and isinstance(cached_val, list):
+            return list(cached_val)
+        _indexer_memory_cache.pop(CACHE_KEY_DETAILED, None)
+        _clear_detailed_derived_state_locked()
+        return None
+
+
+def peek_indexer_ids_from_memory() -> frozenset[str] | None:
+    """
+    Non-blocking memory-only read of configured indexer IDs from the derived set
+    (or simple list fallback). Evicts expired entries and returns None on miss
+    without touching diskcache.
+    """
+    now = time.monotonic()
+    with _cache_lock:
+        detailed_entry = _indexer_memory_cache.get(CACHE_KEY_DETAILED)
+        if detailed_entry is not None:
+            cached_val, expires_at = detailed_entry
+            if now < expires_at and isinstance(cached_val, list):
+                return _indexer_ids_set
+            _indexer_memory_cache.pop(CACHE_KEY_DETAILED, None)
+            _clear_detailed_derived_state_locked()
+
+        simple_entry = _indexer_memory_cache.get(CACHE_KEY)
+        if simple_entry is not None:
+            cached_simple, expires_at = simple_entry
+            if now < expires_at and isinstance(cached_simple, list):
+                return frozenset(cached_simple)
+            _indexer_memory_cache.pop(CACHE_KEY, None)
+
+        return None
+
+
+def peek_all_indexer_search_capabilities_from_memory() -> dict[str, IndexerSearchCapabilities] | None:
+    """
+    Non-blocking memory-only read of cached Torznab search capabilities.
+    Evicts expired entries and returns None on miss without touching diskcache.
+    """
+    now = time.monotonic()
+    with _cache_lock:
+        mem_entry = _indexer_memory_cache.get(CACHE_KEY_DETAILED)
+        if mem_entry is None:
+            return None
+        _, expires_at = mem_entry
+        if now < expires_at:
+            return dict(_indexer_capabilities_map)
+        _indexer_memory_cache.pop(CACHE_KEY_DETAILED, None)
+        _clear_detailed_derived_state_locked()
+        return None
+
+
 def get_detailed_configured_indexers_from_cache() -> list[DetailedIndexer] | None:
     """
     Loads detailed configured indexers from in-memory TTL cache first, falling back to diskcache on miss or expiry.
@@ -257,15 +338,9 @@ def get_detailed_configured_indexers_from_cache() -> list[DetailedIndexer] | Non
     """
     global _stale_detailed_indexers
 
-    now = time.monotonic()
-    with _cache_lock:
-        mem_entry = _indexer_memory_cache.get(CACHE_KEY_DETAILED)
-        if mem_entry is not None:
-            cached_val, expires_at = mem_entry
-            if now < expires_at and isinstance(cached_val, list):
-                return list(cached_val)
-            _indexer_memory_cache.pop(CACHE_KEY_DETAILED, None)
-            _indexer_capabilities_map.clear()
+    mem_cached = peek_detailed_configured_indexers_from_memory()
+    if mem_cached is not None:
+        return mem_cached
 
     disk_cache = _get_disk_cache()
     if disk_cache is None:
@@ -280,8 +355,7 @@ def get_detailed_configured_indexers_from_cache() -> list[DetailedIndexer] | Non
         if isinstance(result, list) and ttl is not None:
             with _cache_lock:
                 _indexer_memory_cache[CACHE_KEY_DETAILED] = (list(result), time.monotonic() + ttl)
-                _indexer_capabilities_map.clear()
-                _indexer_capabilities_map.update(_build_capabilities_map(result))
+                _update_detailed_derived_state_locked(result)
                 if result:
                     _stale_detailed_indexers = list(result)
             logger.info(f"Retrieved {len(result)} detailed indexers from cache")
@@ -320,8 +394,7 @@ def set_detailed_configured_indexers_in_cache(indexers: list[DetailedIndexer]) -
 
     with _cache_lock:
         _indexer_memory_cache[CACHE_KEY_DETAILED] = (list(indexers), time.monotonic() + CACHE_DURATION)
-        _indexer_capabilities_map.clear()
-        _indexer_capabilities_map.update(_build_capabilities_map(indexers))
+        _update_detailed_derived_state_locked(indexers)
         if indexers:
             _stale_detailed_indexers = list(indexers)
 
@@ -345,15 +418,9 @@ def get_all_indexer_search_capabilities_from_cache() -> dict[str, IndexerSearchC
     Return a shallow snapshot of cached Torznab search capabilities keyed by indexer ID.
     Reads from the O(1) derived map on warm hits and hydrates from diskcache on memory miss or expiry.
     """
-    now = time.monotonic()
-    with _cache_lock:
-        mem_entry = _indexer_memory_cache.get(CACHE_KEY_DETAILED)
-        if mem_entry is not None:
-            _, expires_at = mem_entry
-            if now < expires_at:
-                return dict(_indexer_capabilities_map)
-            _indexer_memory_cache.pop(CACHE_KEY_DETAILED, None)
-            _indexer_capabilities_map.clear()
+    mem_caps = peek_all_indexer_search_capabilities_from_memory()
+    if mem_caps is not None:
+        return mem_caps
 
     if get_detailed_configured_indexers_from_cache() is None:
         return {}
@@ -371,7 +438,7 @@ def get_indexer_search_capabilities_from_cache(indexer_id: str) -> IndexerSearch
             if now < expires_at:
                 return _indexer_capabilities_map.get(indexer_id)
             _indexer_memory_cache.pop(CACHE_KEY_DETAILED, None)
-            _indexer_capabilities_map.clear()
+            _clear_detailed_derived_state_locked()
 
     if get_detailed_configured_indexers_from_cache() is None:
         return None
@@ -490,8 +557,7 @@ def set_stale_fallback_indexers_in_memory(
         existing_detailed = _indexer_memory_cache.get(CACHE_KEY_DETAILED)
         if existing_detailed is None or existing_detailed[1] < new_expires_at:
             _indexer_memory_cache[CACHE_KEY_DETAILED] = (list(detailed_indexers), new_expires_at)
-            _indexer_capabilities_map.clear()
-            _indexer_capabilities_map.update(_build_capabilities_map(detailed_indexers))
+            _update_detailed_derived_state_locked(detailed_indexers)
 
         existing_simple = _indexer_memory_cache.get(CACHE_KEY)
         if existing_simple is None or existing_simple[1] < new_expires_at:

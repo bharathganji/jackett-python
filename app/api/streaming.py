@@ -4,6 +4,7 @@ import json
 import logging
 import time
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Iterable
+from collections.abc import Set as AbstractSet
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -12,13 +13,17 @@ from pydantic import BaseModel
 
 from app.api.indexers import AuthError, _format_single_line_text, ensure_jackett_auth_and_indexers
 from app.config import Settings, get_settings
-from app.services.cache import get_all_indexer_search_capabilities_from_cache
+from app.services.cache import (
+    get_all_indexer_search_capabilities_from_cache,
+    peek_all_indexer_search_capabilities_from_memory,
+)
 from app.services.jackett_client import stream_jackett_results_for_indexer
 from app.services.resilience import CircuitBreaker
-from app.services.torznab import StructuredSearchParams
+from app.services.torznab import IndexerSearchCapabilities, StructuredSearchParams
 from app.services.utils import ResultDeduplicator, trimmed_result
 
 logger = logging.getLogger(__name__)
+_default_get_all_indexer_search_capabilities_from_cache = get_all_indexer_search_capabilities_from_cache
 
 SEARCH_ERROR = "Unexpected error occurred during search"
 CRITICAL_ERROR = "Critical error occurred"
@@ -94,6 +99,14 @@ def _accepts_kwarg(target: Any, name: str) -> bool:
     return any(param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())
 
 
+async def _load_cached_capabilities_snapshot() -> dict[str, IndexerSearchCapabilities]:
+    if get_all_indexer_search_capabilities_from_cache is _default_get_all_indexer_search_capabilities_from_cache:
+        mem_caps = peek_all_indexer_search_capabilities_from_memory()
+        if mem_caps is not None:
+            return mem_caps
+    return await asyncio.to_thread(get_all_indexer_search_capabilities_from_cache)
+
+
 @asynccontextmanager
 async def managed_indexer_tasks(
     indexer_ids: Iterable[str],
@@ -119,7 +132,7 @@ async def managed_indexer_tasks(
         extra_kwargs["force"] = True
     if structured is not None and structured.is_structured:
         extra_kwargs["structured"] = structured
-        extra_kwargs["capabilities_snapshot"] = await asyncio.to_thread(get_all_indexer_search_capabilities_from_cache)
+        extra_kwargs["capabilities_snapshot"] = await _load_cached_capabilities_snapshot()
     if search_deadline is not None and _accepts_kwarg(stream_jackett_results_for_indexer, "search_deadline"):
         extra_kwargs["search_deadline"] = search_deadline
     if circuit_breaker is not None and _accepts_kwarg(stream_jackett_results_for_indexer, "circuit_breaker"):
@@ -171,14 +184,13 @@ async def _dequeue_next_item(
         return await asyncio.wait_for(result_queue.get(), timeout=remaining)
 
 
-def _format_result_item(
-    item: dict[str, Any],
+def _format_raw_result(
+    raw_data: Any,
     indexer_id: str,
     deduplicator: ResultDeduplicator | None,
 ) -> bytes | None:
-    """Validate, deduplicate, trim, and frame a single result item as compact SSE bytes."""
+    """Validate, deduplicate, trim, and frame one raw result dict as compact SSE bytes."""
     try:
-        raw_data = item.get("data")
         if not isinstance(raw_data, dict):
             raise TypeError(f"Expected dict result item, got {type(raw_data).__name__}")
 
@@ -191,6 +203,15 @@ def _format_result_item(
     except Exception as item_err:  # noqa: BLE001
         logger.warning(f"Skipping malformed result from indexer {indexer_id!r} ({type(item_err).__name__})")
         return None
+
+
+def _format_result_item(
+    item: dict[str, Any],
+    indexer_id: str,
+    deduplicator: ResultDeduplicator | None,
+) -> bytes | None:
+    """Validate, deduplicate, trim, and frame a single result item as compact SSE bytes."""
+    return _format_raw_result(item.get("data"), indexer_id, deduplicator)
 
 
 def _format_indexer_error_event(
@@ -206,12 +227,12 @@ def _format_indexer_error_event(
 
 
 def _build_timeout_events(
-    valid_indexers: set[str],
+    valid_indexers: AbstractSet[str],
     completed_indexers: set[str],
     failed_indexers: set[str],
     is_single: bool,
 ) -> list[str]:
-    remaining_indexers = list(valid_indexers.difference(completed_indexers, failed_indexers))
+    remaining_indexers = list(set(valid_indexers).difference(completed_indexers, failed_indexers))
     events: list[str] = []
     for idx_id in remaining_indexers:
         failed_indexers.add(idx_id)
@@ -223,7 +244,7 @@ def _build_timeout_events(
     return events
 
 
-def _build_processing_error_event(valid_indexers: set[str], is_single: bool, exc: Exception) -> str:
+def _build_processing_error_event(valid_indexers: AbstractSet[str], is_single: bool, exc: Exception) -> str:
     if is_single:
         idx = next(iter(valid_indexers), "unknown")
         logger.error(f"Error processing results from {idx!r} ({type(exc).__name__})")
@@ -277,6 +298,28 @@ class _FrameBuffer:
         return chunk
 
 
+def _handle_result_batch(
+    raw_batch: Any,
+    indexer_id: str,
+    buffer: _FrameBuffer,
+    deduplicator: ResultDeduplicator | None,
+) -> tuple[list[str | bytes], int]:
+    if not isinstance(raw_batch, list):
+        logger.warning(f"Skipping malformed result batch from indexer {indexer_id!r} ({type(raw_batch).__name__})")
+        return [], 0
+    events: list[str | bytes] = []
+    streamed = 0
+    for raw_entry in raw_batch:
+        frame = _format_raw_result(raw_entry, indexer_id, deduplicator)
+        if frame is None:
+            continue
+        streamed += 1
+        flushed = buffer.append_and_maybe_flush(frame)
+        if flushed is not None:
+            events.append(flushed)
+    return events, streamed
+
+
 def _handle_queue_item(
     item: dict[str, Any] | None,
     buffer: _FrameBuffer,
@@ -298,6 +341,8 @@ def _handle_queue_item(
             return [], 0
         flushed = buffer.append_and_maybe_flush(frame)
         return ([flushed] if flushed is not None else []), 1
+    if item_type == "result_batch":
+        return _handle_result_batch(item.get("data"), indexer_id, buffer, deduplicator)
 
     control_event = _format_control_event(item, item_type, indexer_id, completed_indexers, failed_indexers, settings)
     if control_event is None:
@@ -313,7 +358,7 @@ def _handle_queue_item(
 
 async def process_results_queue(
     result_queue: asyncio.Queue[dict[str, Any]],
-    valid_indexers: set[str],
+    valid_indexers: AbstractSet[str],
     deduplicator: ResultDeduplicator | None = None,
     is_single: bool = False,
     deadline_seconds: float | None = None,

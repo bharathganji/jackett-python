@@ -1,4 +1,7 @@
 import time
+from typing import Literal
+
+import httpx
 
 from app.services.download_clients.http import (
     _acquire_download_http_client,
@@ -14,6 +17,7 @@ from app.services.download_clients.schemas import (
     DownloadClientUpstreamError,
     TorrentAction,
     _ConfiguredClient,
+    _QbSessionState,
 )
 
 
@@ -55,6 +59,37 @@ async def _qb_set_speed_limit(
             return target_enabled
 
 
+async def _qb_post_pause_or_resume(
+    client: httpx.AsyncClient,
+    cfg: _ConfiguredClient,
+    state: _QbSessionState,
+    action: Literal["pause", "resume"],
+    hashes_param: str,
+    timeout: float,
+    deadline: float,
+) -> httpx.Response:
+    if action == "pause":
+        v4_path, v5_path = "/api/v2/torrents/pause", "/api/v2/torrents/stop"
+    else:
+        v4_path, v5_path = "/api/v2/torrents/resume", "/api/v2/torrents/start"
+
+    if state.use_v5_action_endpoints:
+        primary_path, fallback_path, fallback_is_v5 = v5_path, v4_path, False
+    else:
+        primary_path, fallback_path, fallback_is_v5 = v4_path, v5_path, True
+
+    response = await _qb_post_authed(
+        client, cfg, state, primary_path, {"hashes": hashes_param}, timeout, deadline=deadline
+    )
+    if response.status_code == 404:
+        response = await _qb_post_authed(
+            client, cfg, state, fallback_path, {"hashes": hashes_param}, timeout, deadline=deadline
+        )
+        if response.status_code == 200:
+            state.use_v5_action_endpoints = fallback_is_v5
+    return response
+
+
 async def _qb_perform_action(
     cfg: _ConfiguredClient,
     action: TorrentAction,
@@ -79,26 +114,12 @@ async def _qb_perform_action(
                 timeout,
                 deadline=deadline,
             )
-        elif action == "pause":
-            response = await _qb_post_authed(
-                client, cfg, state, "/api/v2/torrents/pause", {"hashes": hashes_param}, timeout, deadline=deadline
-            )
-            if response.status_code == 404:
-                response = await _qb_post_authed(
-                    client, cfg, state, "/api/v2/torrents/stop", {"hashes": hashes_param}, timeout, deadline=deadline
-                )
         elif action == "recheck":
             response = await _qb_post_authed(
                 client, cfg, state, "/api/v2/torrents/recheck", {"hashes": hashes_param}, timeout, deadline=deadline
             )
         else:
-            response = await _qb_post_authed(
-                client, cfg, state, "/api/v2/torrents/resume", {"hashes": hashes_param}, timeout, deadline=deadline
-            )
-            if response.status_code == 404:
-                response = await _qb_post_authed(
-                    client, cfg, state, "/api/v2/torrents/start", {"hashes": hashes_param}, timeout, deadline=deadline
-                )
+            response = await _qb_post_pause_or_resume(client, cfg, state, action, hashes_param, timeout, deadline)
 
         if response.status_code != 200:
             raise DownloadClientUpstreamError(

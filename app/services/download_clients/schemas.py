@@ -1,6 +1,6 @@
 import asyncio
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 import httpx
 from pydantic import BaseModel, Field
@@ -199,11 +199,38 @@ class _ValidatedItem:
 
 
 @dataclass
+class _QbSyncFlight:
+    task: asyncio.Task[tuple[list[dict[str, Any]], dict[str, Any], bytes | None]]
+    waiters: int = 0
+
+
+@dataclass
 class _QbSessionState:
     authenticated: bool = False
     generation: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     speed_limit_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    use_v5_action_endpoints: bool = False
+    sync_rid: int = 0
+    sync_auth_generation: int = 0
+    sync_initialized: bool = False
+    sync_raw_torrents: dict[str, dict[str, Any]] = field(default_factory=dict)
+    sync_normalized_torrents: dict[str, dict[str, Any]] = field(default_factory=dict)
+    sync_server_state: dict[str, Any] = field(default_factory=dict)
+    sync_telemetry: dict[str, Any] = field(default_factory=dict)
+    sync_cached_client_id: str | None = None
+    sync_cached_json: bytes | None = None
+    sync_flight: _QbSyncFlight | None = None
+
+    def reset_sync_cache(self) -> None:
+        self.sync_rid = 0
+        self.sync_initialized = False
+        self.sync_raw_torrents.clear()
+        self.sync_normalized_torrents.clear()
+        self.sync_server_state.clear()
+        self.sync_telemetry.clear()
+        self.sync_cached_client_id = None
+        self.sync_cached_json = None
 
 
 @dataclass

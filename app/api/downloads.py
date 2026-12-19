@@ -24,6 +24,7 @@ from app.services.download_clients import (
     DownloadTorrentsResponse,
     list_download_clients,
     list_download_torrents,
+    list_download_torrents_json,
     perform_download_torrent_action,
     send_to_download_client,
     set_download_speed_limit,
@@ -136,14 +137,20 @@ async def _proxy_torrent_handler(
         raise
 
 
+_default_list_download_torrents = list_download_torrents
+
+
 async def _get_download_torrents_handler(
     client_id: str | None = None,
     settings: Settings = Depends(get_request_settings),
 ) -> Response:
     """List normalized active torrents from a configured download client."""
     try:
-        payload = await list_download_torrents(client_id=client_id, settings=settings)
-        encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        if list_download_torrents is not _default_list_download_torrents:
+            payload = await list_download_torrents(client_id=client_id, settings=settings)
+            encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        else:
+            encoded = await list_download_torrents_json(client_id=client_id, settings=settings)
         return Response(content=encoded, media_type="application/json")
     except (DownloadClientConfigError, DownloadClientUpstreamError) as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc

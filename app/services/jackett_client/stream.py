@@ -19,6 +19,8 @@ from app.services.torznab import IndexerSearchCapabilities, StructuredSearchPara
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_RESULT_BATCH_SIZE = 32
+
 
 async def _enqueue_message(
     result_queue: asyncio.Queue[dict[str, Any]],
@@ -37,6 +39,25 @@ async def _enqueue_message(
         )
     except Exception as queue_error:  # noqa: BLE001
         logger.error(f"Failed to put {message_type} in queue for {indexer_id!r}: {type(queue_error).__name__}")
+
+
+async def _enqueue_result_batches(
+    result_queue: asyncio.Queue[dict[str, Any]],
+    indexer_id: str,
+    results: list[dict[str, Any]],
+) -> None:
+    batch: list[dict[str, Any]] = []
+    for result in results:
+        if not isinstance(result, dict):
+            continue
+        batch.append(result)
+        if len(batch) >= DEFAULT_RESULT_BATCH_SIZE:
+            await _enqueue_message(result_queue, indexer_id, "result_batch", batch)
+            batch = []
+    if len(batch) == 1:
+        await _enqueue_message(result_queue, indexer_id, "result", batch[0])
+    elif batch:
+        await _enqueue_message(result_queue, indexer_id, "result_batch", batch)
 
 
 def _classify_stream_error(
@@ -149,9 +170,7 @@ async def stream_jackett_results_for_indexer(
 
         active_cb.record_success(indexer_id)
 
-        for result in results:
-            if isinstance(result, dict):
-                await _enqueue_message(result_queue, indexer_id, "result", result)
+        await _enqueue_result_batches(result_queue, indexer_id, results)
 
         await _enqueue_message(result_queue, indexer_id, "indexer_complete", None)
 

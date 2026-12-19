@@ -31,6 +31,7 @@ from app.services.download_clients.schemas import (
 from app.services.download_clients.service import (
     list_download_clients,
     list_download_torrents,
+    list_download_torrents_json,
     perform_download_torrent_action,
     send_to_download_client,
     set_download_speed_limit,
@@ -61,6 +62,7 @@ __all__ = [
     "init_download_http_client",
     "list_download_clients",
     "list_download_torrents",
+    "list_download_torrents_json",
     "perform_download_torrent_action",
     "reset_download_client_state",
     "resolve_default_client_id",

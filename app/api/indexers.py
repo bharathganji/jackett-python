@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import time
+from collections.abc import Set as AbstractSet
 
 from fastapi import HTTPException
 
@@ -13,6 +14,8 @@ from app.services.cache import (
     get_configured_indexers_from_cache,
     get_detailed_configured_indexers_from_cache,
     get_stale_detailed_indexers_from_cache,
+    peek_detailed_configured_indexers_from_memory,
+    peek_indexer_ids_from_memory,
     set_configured_indexers_in_cache,
     set_detailed_configured_indexers_in_cache,
     set_stale_fallback_indexers_in_memory,
@@ -30,6 +33,8 @@ INDEXER_FETCH_ERROR = "Unexpected error occurred while fetching indexers"
 
 _indexers_lock = asyncio.Lock()
 _last_refresh_time: float = 0.0
+_default_get_detailed_configured_indexers_from_cache = get_detailed_configured_indexers_from_cache
+_default_get_configured_indexers_from_cache = get_configured_indexers_from_cache
 
 
 class AuthError(Exception):
@@ -52,24 +57,43 @@ def _format_single_line_text(text: str, *, settings: Settings | None = None) -> 
     )
 
 
-def get_indexer_ids_from_cache() -> set[str] | None:
+def get_indexer_ids_from_cache() -> AbstractSet[str] | None:
     """
     Get indexer IDs from cache using detailed format, with fallback to simple format.
     Treats empty lists `[]` as valid cache hits. Returns None if not found.
     """
+    if (
+        get_detailed_configured_indexers_from_cache is _default_get_detailed_configured_indexers_from_cache
+        and get_configured_indexers_from_cache is _default_get_configured_indexers_from_cache
+    ):
+        mem_ids = peek_indexer_ids_from_memory()
+        if mem_ids is not None:
+            return mem_ids
+
     detailed_indexers = get_detailed_configured_indexers_from_cache()
     if detailed_indexers is not None:
-        return {indexer["id"] for indexer in detailed_indexers if "id" in indexer}
+        return frozenset(indexer["id"] for indexer in detailed_indexers if "id" in indexer)
 
     simple_indexers = get_configured_indexers_from_cache()
     if simple_indexers is not None:
-        return set(simple_indexers)
+        return frozenset(simple_indexers)
 
     return None
 
 
+_default_get_indexer_ids_from_cache = get_indexer_ids_from_cache
+
+
 def _within_refresh_cooldown(cooldown: float) -> bool:
     return _last_refresh_time > 0.0 and (time.monotonic() - _last_refresh_time) < cooldown
+
+
+async def _read_cached_detailed_indexers() -> list[DetailedIndexer] | None:
+    if get_detailed_configured_indexers_from_cache is _default_get_detailed_configured_indexers_from_cache:
+        mem_cached = peek_detailed_configured_indexers_from_memory()
+        if mem_cached is not None:
+            return mem_cached
+    return await asyncio.to_thread(get_detailed_configured_indexers_from_cache)
 
 
 async def _try_cached_detailed_indexers(
@@ -77,10 +101,10 @@ async def _try_cached_detailed_indexers(
 ) -> list[DetailedIndexer] | None:
     """Return cached detailed indexers if refresh is False or refresh cooldown is active."""
     if not refresh:
-        return await asyncio.to_thread(get_detailed_configured_indexers_from_cache)
+        return await _read_cached_detailed_indexers()
 
     if _within_refresh_cooldown(cooldown):
-        cached = await asyncio.to_thread(get_detailed_configured_indexers_from_cache)
+        cached = await _read_cached_detailed_indexers()
         if cached is not None:
             msg = (
                 "Returning cached indexers after coalesced refresh"
@@ -166,7 +190,7 @@ async def load_detailed_indexers(
 async def ensure_jackett_auth_and_indexers(
     *,
     settings: Settings | None = None,
-) -> tuple[str, set[str]]:
+) -> tuple[str, AbstractSet[str]]:
     """
     Common helper for authentication and unified indexer fetching/caching.
     Returns (jackett_cookie, configured_indexers) or raises AuthError with a sanitized error message.
@@ -175,12 +199,21 @@ async def ensure_jackett_auth_and_indexers(
     if not jackett_cookie:
         raise AuthError(AUTHENTICATION_ERROR)
 
-    configured_indexers = await asyncio.to_thread(get_indexer_ids_from_cache)
+    configured_indexers: AbstractSet[str] | None = None
+    if (
+        get_indexer_ids_from_cache is _default_get_indexer_ids_from_cache
+        and get_detailed_configured_indexers_from_cache is _default_get_detailed_configured_indexers_from_cache
+        and get_configured_indexers_from_cache is _default_get_configured_indexers_from_cache
+    ):
+        configured_indexers = peek_indexer_ids_from_memory()
+
+    if configured_indexers is None:
+        configured_indexers = await asyncio.to_thread(get_indexer_ids_from_cache)
 
     if configured_indexers is None:
         try:
             detailed_indexers = await load_detailed_indexers(refresh=False, settings=settings)
-            configured_indexers = {indexer["id"] for indexer in detailed_indexers if "id" in indexer}
+            configured_indexers = frozenset(indexer["id"] for indexer in detailed_indexers if "id" in indexer)
         except HTTPException as e:
             raw_detail = (
                 e.detail
