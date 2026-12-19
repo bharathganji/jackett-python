@@ -65,6 +65,8 @@ async def _fetch_results_once(
     timeout: float = 30.0,
     semaphore: asyncio.Semaphore | None = None,
     budget: IndexerExecutionBudget | None = None,
+    *,
+    settings: Settings | None = None,
 ) -> list[dict[str, Any]]:
     response = await _get_with_auth_retry(
         client,
@@ -75,9 +77,10 @@ async def _fetch_results_once(
         timeout=timeout,
         semaphore=semaphore,
         budget=budget,
+        settings=settings,
     )
     response.raise_for_status()
-    return await _parse_jackett_search_json_offloaded(response.content)
+    return await _parse_jackett_search_json_offloaded(response.content, settings=settings)
 
 
 async def _run_indexer_fetch_with_retries(
@@ -136,14 +139,12 @@ async def _execute_indexer_fetch(
     search_deadline: float | None = None,
 ) -> list[dict[str, Any]]:
     current_settings = settings or get_settings()
-    request_timeout = max(0.001, current_settings.INDEXER_REQUEST_TIMEOUT_SECONDS)
-    total_timeout = max(0.001, current_settings.INDEXER_TOTAL_TIMEOUT_SECONDS)
-    max_retries = max(0, current_settings.RETRY_MAX_ATTEMPTS)
-    base_delay = max(0.0, current_settings.RETRY_BASE_DELAY_SECONDS)
+    request_timeout = current_settings.INDEXER_REQUEST_TIMEOUT_SECONDS
+    total_timeout = current_settings.INDEXER_TOTAL_TIMEOUT_SECONDS
+    max_retries = current_settings.RETRY_MAX_ATTEMPTS
+    base_delay = current_settings.RETRY_BASE_DELAY_SECONDS
     effective_search_deadline = (
-        search_deadline
-        if search_deadline is not None
-        else time.monotonic() + max(0.001, current_settings.SEARCH_DEADLINE_SECONDS)
+        search_deadline if search_deadline is not None else time.monotonic() + current_settings.SEARCH_DEADLINE_SECONDS
     )
 
     shared_client = client or get_http_client()

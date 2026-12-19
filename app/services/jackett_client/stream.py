@@ -5,7 +5,7 @@ from typing import Any
 
 import httpx
 
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.services.auth import IndexerQueueTimeoutError, JackettAuthError
 from app.services.http_client import is_secure_url, sanitize_error_text
 from app.services.jackett_client.pool import INVALID_RESPONSE_FORMAT
@@ -110,12 +110,13 @@ async def stream_jackett_results_for_indexer(
     capabilities_snapshot: dict[str, IndexerSearchCapabilities] | None = None,
     search_deadline: float | None = None,
     circuit_breaker: CircuitBreaker | None = None,
+    settings: Settings | None = None,
 ) -> None:
     """
     Fetch results from a single indexer and put them in the queue as they arrive.
     Always enqueues a terminal indexer_complete or indexer_error event (except on cancellation).
     """
-    current_settings = get_settings()
+    current_settings = settings or get_settings()
     base_url = current_settings.JACKETT_API_URL.rstrip("/")
     api_key = current_settings.API_KEY
     active_cb = circuit_breaker if circuit_breaker is not None else default_circuit_breaker
@@ -137,6 +138,7 @@ async def stream_jackett_results_for_indexer(
         return
 
     try:
+        extra_settings: dict[str, Any] = {"settings": settings} if settings is not None else {}
         if structured is not None and structured.is_structured:
             results = await _fetch_structured_with_fallback(
                 indexer_id,
@@ -147,6 +149,7 @@ async def stream_jackett_results_for_indexer(
                 categories=categories,
                 capabilities_snapshot=capabilities_snapshot,
                 search_deadline=search_deadline,
+                **extra_settings,
             )
         elif categories:
             results = await _fetch_results_from_jackett(
@@ -157,6 +160,7 @@ async def stream_jackett_results_for_indexer(
                 categories=categories,
                 search_deadline=search_deadline,
                 force=force,
+                **extra_settings,
             )
         else:
             results = await _fetch_results_from_jackett(
@@ -166,6 +170,7 @@ async def stream_jackett_results_for_indexer(
                 client=client,
                 search_deadline=search_deadline,
                 force=force,
+                **extra_settings,
             )
 
         active_cb.record_success(indexer_id)

@@ -21,13 +21,21 @@ from app.services.download_clients import (
     DownloadSpeedLimitResponse,
     DownloadTorrentActionRequest,
     DownloadTorrentActionResponse,
+    DownloadTorrentFilesResponse,
+    DownloadTorrentFilesUpdateRequest,
+    DownloadTorrentFilesUpdateResponse,
+    DownloadTorrentMetadataRequest,
+    DownloadTorrentMetadataResponse,
     DownloadTorrentsResponse,
     list_download_clients,
+    list_download_torrent_files,
     list_download_torrents,
     list_download_torrents_json,
     perform_download_torrent_action,
     send_to_download_client,
     set_download_speed_limit,
+    update_download_torrent_files,
+    update_download_torrent_metadata,
 )
 from app.services.torrent_proxy import (
     TorrentFetchError,
@@ -42,6 +50,7 @@ from app.services.torrent_proxy import (
 
 
 class TorrentInspectFileItem(BaseModel):
+    index: int
     path: str
     size: int
 
@@ -160,9 +169,49 @@ async def _torrent_action_handler(
     request: DownloadTorrentActionRequest,
     settings: Settings = Depends(get_request_settings),
 ) -> DownloadTorrentActionResponse:
-    """Pause, resume, or remove one or more torrents in a configured download client."""
+    """Pause, resume, recheck, remove, reannounce, reprioritize, or toggle sequential mode on queued torrents."""
     try:
         return await perform_download_torrent_action(request, settings=settings)
+    except (DownloadClientConfigError, DownloadClientUpstreamError) as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except DownloadItemValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+async def _get_torrent_files_handler(
+    hash: str,
+    client_id: str | None = None,
+    settings: Settings = Depends(get_request_settings),
+) -> DownloadTorrentFilesResponse:
+    """List normalized files and priorities for a queued torrent."""
+    try:
+        return await list_download_torrent_files(hash, client_id=client_id, settings=settings)
+    except (DownloadClientConfigError, DownloadClientUpstreamError) as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except DownloadItemValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+async def _update_torrent_files_handler(
+    request: DownloadTorrentFilesUpdateRequest,
+    settings: Settings = Depends(get_request_settings),
+) -> DownloadTorrentFilesUpdateResponse:
+    """Update download priorities for one or more files in a queued torrent."""
+    try:
+        return await update_download_torrent_files(request, settings=settings)
+    except (DownloadClientConfigError, DownloadClientUpstreamError) as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except DownloadItemValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+async def _update_torrent_metadata_handler(
+    request: DownloadTorrentMetadataRequest,
+    settings: Settings = Depends(get_request_settings),
+) -> DownloadTorrentMetadataResponse:
+    """Update category, tags/labels, or allowlisted save_path for one or more queued torrents."""
+    try:
+        return await update_download_torrent_metadata(request, settings=settings)
     except (DownloadClientConfigError, DownloadClientUpstreamError) as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     except DownloadItemValidationError as exc:
@@ -232,6 +281,24 @@ def build_downloads_router() -> APIRouter:
         _torrent_action_handler,
         methods=["POST"],
         response_model=DownloadTorrentActionResponse,
+    )
+    router.add_api_route(
+        "/torrents/files",
+        _get_torrent_files_handler,
+        methods=["GET"],
+        response_model=DownloadTorrentFilesResponse,
+    )
+    router.add_api_route(
+        "/torrents/files",
+        _update_torrent_files_handler,
+        methods=["POST"],
+        response_model=DownloadTorrentFilesUpdateResponse,
+    )
+    router.add_api_route(
+        "/torrents/metadata",
+        _update_torrent_metadata_handler,
+        methods=["POST"],
+        response_model=DownloadTorrentMetadataResponse,
     )
     router.add_api_route(
         "/speed-limit",

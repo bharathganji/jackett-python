@@ -9,7 +9,7 @@ from typing import Any
 
 import httpx
 
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.services.cache import (
     clear_jackett_cookie_cache,
     get_jackett_cookie_from_cache,
@@ -193,6 +193,8 @@ async def _request_with_auth_retry(
     timeout: float,
     semaphore: asyncio.Semaphore | None = None,
     budget: IndexerExecutionBudget | None = None,
+    *,
+    settings: Settings | None = None,
 ) -> httpx.Response:
     """
     Perform an authenticated HTTP request with coalesced single-retry cookie refresh on auth failure.
@@ -221,6 +223,8 @@ async def _request_with_auth_retry(
             refresh_kwargs: dict[str, Any] = {"force_refresh": True, "failed_cookie": current_cookie}
             if budget is not None and _accepts_kwarg(get_jackett_cookie_cached, "budget"):
                 refresh_kwargs["budget"] = budget
+            if settings is not None and _accepts_kwarg(get_jackett_cookie_cached, "settings"):
+                refresh_kwargs["settings"] = settings
             new_cookie = await get_jackett_cookie_cached(**refresh_kwargs)
         except TimeoutError as exc:
             raise JackettAuthError("Timed out refreshing Jackett cookie") from exc
@@ -256,6 +260,8 @@ async def _get_with_auth_retry(
     timeout: float,
     semaphore: asyncio.Semaphore | None = None,
     budget: IndexerExecutionBudget | None = None,
+    *,
+    settings: Settings | None = None,
 ) -> httpx.Response:
     """Perform an authenticated GET request with coalesced single-retry cookie refresh on auth failure."""
     return await _request_with_auth_retry(
@@ -268,6 +274,7 @@ async def _get_with_auth_retry(
         timeout,
         semaphore=semaphore,
         budget=budget,
+        settings=settings,
     )
 
 
@@ -280,6 +287,8 @@ async def _post_with_auth_retry(
     timeout: float,
     semaphore: asyncio.Semaphore | None = None,
     budget: IndexerExecutionBudget | None = None,
+    *,
+    settings: Settings | None = None,
 ) -> httpx.Response:
     """Perform an authenticated POST request with coalesced single-retry cookie refresh on auth failure."""
     return await _request_with_auth_retry(
@@ -292,6 +301,7 @@ async def _post_with_auth_retry(
         timeout,
         semaphore=semaphore,
         budget=budget,
+        settings=settings,
     )
 
 
@@ -371,17 +381,20 @@ def _on_shared_login_task_done(task: asyncio.Task[str | None]) -> None:
             logger.error("Shared Jackett login task failed unexpectedly (%s)", type(exc).__name__)
 
 
-async def _run_shared_jackett_login() -> str | None:
+async def _run_shared_jackett_login(settings: Settings | None = None) -> str | None:
     global _last_auth_failure_time, _in_flight_login_task
     current_task = asyncio.current_task()
-    auth_timeout = max(0.0, get_settings().AUTH_LOGIN_TIMEOUT_SECONDS)
+    current_settings = settings or get_settings()
+    auth_timeout = current_settings.AUTH_LOGIN_TIMEOUT_SECONDS
     login_deadline = time.monotonic() + auth_timeout
     try:
         async with asyncio.timeout(auth_timeout):
+            login_kwargs: dict[str, Any] = {}
             if _accepts_kwarg(get_jackett_cookie, "deadline"):
-                cookie = await get_jackett_cookie(deadline=login_deadline)
-            else:
-                cookie = await get_jackett_cookie()
+                login_kwargs["deadline"] = login_deadline
+            if settings is not None and _accepts_kwarg(get_jackett_cookie, "settings"):
+                login_kwargs["settings"] = settings
+            cookie = await get_jackett_cookie(**login_kwargs)
     except TimeoutError:
         logger.error("Shared Jackett login task timed out")
         cookie = None
@@ -402,9 +415,9 @@ async def _run_shared_jackett_login() -> str | None:
     return cookie
 
 
-def _start_shared_login_task() -> asyncio.Task[str | None]:
+def _start_shared_login_task(settings: Settings | None = None) -> asyncio.Task[str | None]:
     global _in_flight_login_task
-    task: asyncio.Task[str | None] = asyncio.create_task(_run_shared_jackett_login())
+    task: asyncio.Task[str | None] = asyncio.create_task(_run_shared_jackett_login(settings=settings))
     task.add_done_callback(_on_shared_login_task_done)
     _in_flight_login_task = task
     return task
@@ -414,6 +427,7 @@ def _get_or_start_login_task_locked(
     force_refresh: bool,
     failed_cookie: str | None,
     deadline: float | None,
+    settings: Settings | None = None,
 ) -> tuple[str | None, asyncio.Task[str | None] | None]:
     reused = _resolve_cached_cookie_locked(force_refresh, failed_cookie, deadline)
     if reused is not None:
@@ -422,7 +436,8 @@ def _get_or_start_login_task_locked(
     if _in_flight_login_task is not None and not _in_flight_login_task.done():
         return None, _in_flight_login_task
 
-    cooldown = max(0.0, get_settings().AUTH_FAILURE_COOLDOWN_SECONDS)
+    current_settings = settings or get_settings()
+    cooldown = current_settings.AUTH_FAILURE_COOLDOWN_SECONDS
     if _last_auth_failure_time is not None and cooldown > 0.0:
         if (time.monotonic() - _last_auth_failure_time) < cooldown:
             logger.warning("Skipping Jackett login during auth failure cooldown window")
@@ -432,7 +447,7 @@ def _get_or_start_login_task_locked(
         clear_jackett_cookie_cache()
 
     logger.info(f"Fetching new Jackett cookie (force_refresh={force_refresh})")
-    return None, _start_shared_login_task()
+    return None, _start_shared_login_task(settings=settings)
 
 
 async def _await_shared_login_task(
@@ -456,6 +471,7 @@ async def get_jackett_cookie_cached(
     *,
     timeout: float | None = None,
     budget: IndexerExecutionBudget | None = None,
+    settings: Settings | None = None,
 ) -> str | None:
     """
     Retrieves the 'Jackett' cookie from in-memory cache first, and if not available or refresh is requested,
@@ -473,7 +489,7 @@ async def get_jackett_cookie_cached(
 
     deadline = _compute_auth_deadline(timeout, budget)
     async with _acquire_cookie_lock(deadline):
-        reused, login_task = _get_or_start_login_task_locked(force_refresh, failed_cookie, deadline)
+        reused, login_task = _get_or_start_login_task_locked(force_refresh, failed_cookie, deadline, settings=settings)
         if reused is not None:
             return reused
         if login_task is None:
@@ -539,12 +555,14 @@ async def get_jackett_cookie(
     *,
     timeout: float | None = None,
     deadline: float | None = None,
+    settings: Settings | None = None,
 ) -> str | None:
     """
     Retrieves the 'Jackett' cookie by following the authentication flow.
     Returns the value of the 'Jackett' cookie, or None if the login fails.
     """
-    base_url = get_settings().JACKETT_API_URL.rstrip("/")
+    current_settings = settings or get_settings()
+    base_url = current_settings.JACKETT_API_URL.rstrip("/")
     if not is_secure_url(base_url):
         logger.error("Insecure JACKETT_API_URL: HTTPS or localhost is required for authentication")
         return None

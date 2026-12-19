@@ -631,3 +631,145 @@ def test_transmission_per_item_batch_overrides_and_fail_fast_save_path(
     assert rpc_adds[1]["paused"] is False
     assert "download-dir" not in rpc_adds[1]
     reset_download_client_state()
+
+
+# ---------------------------------------------------------------------------
+# Wave 14 Item 1: Transmission probe telemetry cap & batch deadline safeguards
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_transmission_warm_probe_stays_reachable_when_labels_are_slow() -> None:
+    label_cancelled = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if body["method"] == "session-get":
+            return httpx.Response(
+                200,
+                json={"result": "success", "arguments": {"rpc-version": 17, "download-dir": "/downloads"}},
+            )
+        if body["method"] == "torrent-get":
+            try:
+                await asyncio.sleep(10.0)
+            except asyncio.CancelledError:
+                label_cancelled.set()
+                raise
+            return httpx.Response(200, json={"result": "success", "arguments": {"torrents": []}})
+        return httpx.Response(200, json={"result": "success", "arguments": {}})
+
+    cfg = _make_tr_cfg("https://tr-slow-labels.test/transmission/rpc")
+    state = _get_transmission_session_state(cfg)
+    state.session_id = "sid-warm"
+    state.rpc_version = 17
+    state.labels_cached_until = 0.0
+
+    with patch(
+        "app.services.download_clients.transmission.probe._acquire_download_http_client",
+        side_effect=lambda timeout, client_type="transmission": httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ),
+    ):
+        started = time.monotonic()
+        info = await _probe_transmission(cfg, timeout=0.15)
+        elapsed = time.monotonic() - started
+
+    assert info.reachable is True
+    assert info.default_save_path == "/downloads"
+    assert info.available_tags == []
+    assert info.supports_tags is True
+    assert label_cancelled.is_set()
+    assert elapsed < 0.4
+
+
+@pytest.mark.asyncio
+async def test_transmission_warm_probe_cancels_label_task_when_session_get_fails() -> None:
+    label_started = asyncio.Event()
+    label_cancelled = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if body["method"] == "session-get":
+            await label_started.wait()
+            raise httpx.ConnectError("connection refused")
+        if body["method"] == "torrent-get":
+            label_started.set()
+            try:
+                await asyncio.sleep(10.0)
+            except asyncio.CancelledError:
+                label_cancelled.set()
+                raise
+            return httpx.Response(200, json={"result": "success", "arguments": {"torrents": []}})
+        return httpx.Response(200, json={"result": "success", "arguments": {}})
+
+    cfg = _make_tr_cfg("https://tr-fail-session.test/transmission/rpc")
+    state = _get_transmission_session_state(cfg)
+    state.session_id = "sid-warm"
+    state.rpc_version = 17
+    state.labels_cached_until = 0.0
+
+    with patch(
+        "app.services.download_clients.transmission.probe._acquire_download_http_client",
+        side_effect=lambda timeout, client_type="transmission": httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ),
+    ):
+        info = await _probe_transmission(cfg, timeout=1.0)
+
+    assert info.reachable is False
+    assert label_cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_transmission_batch_enforces_deadline_across_lock_waits_and_409_rotation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DOWNLOAD_BATCH_DEADLINE_SECONDS", "0.12")
+    monkeypatch.setenv("DOWNLOAD_CLIENT_TIMEOUT_SECONDS", "2.0")
+    monkeypatch.setenv("DOWNLOAD_BATCH_CONCURRENCY", "2")
+    reset_settings_cache()
+
+    first_call_started = asyncio.Event()
+    call_count = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        sid = request.headers.get("X-Transmission-Session-Id")
+        if sid is None:
+            # First worker holds state.lock during cold handshake past the batch deadline.
+            first_call_started.set()
+            await asyncio.sleep(0.08)
+            return httpx.Response(409, headers={"X-Transmission-Session-Id": "sid-rotated"})
+        # Second leg after 409 rotation sleeps past the remaining batch deadline.
+        await asyncio.sleep(0.2)
+        return httpx.Response(200, json={"result": "success", "arguments": {"torrent-added": {"id": 1}}})
+
+    cfg = _make_tr_cfg("https://tr-deadline.test/transmission/rpc")
+    items = [
+        _ValidatedItem(index=0, id="i0", title="T0", magnet_uri=MAGNET_1, download_url=None, info_hash=None),
+        _ValidatedItem(index=1, id="i1", title="T1", magnet_uri=MAGNET_2, download_url=None, info_hash=None),
+    ]
+
+    with patch(
+        "app.services.download_clients.transmission.batch._acquire_download_http_client",
+        side_effect=lambda timeout, client_type="transmission": httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ),
+    ):
+        started = time.monotonic()
+        results = await _send_batch_transmission(
+            cfg,
+            items,
+            tags=[],
+            paused=False,
+            save_path=None,
+            settings=get_settings(),
+        )
+        elapsed = time.monotonic() - started
+
+    assert len(results) == 2
+    assert all(r.status == "failed" for r in results)
+    assert all(r.error == "Batch download deadline exceeded" for r in results)
+    assert elapsed < 0.5
+    reset_download_client_state()

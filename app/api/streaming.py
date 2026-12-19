@@ -118,6 +118,7 @@ async def managed_indexer_tasks(
     structured: StructuredSearchParams | None = None,
     search_deadline: float | None = None,
     circuit_breaker: CircuitBreaker | None = None,
+    settings: Settings | None = None,
 ) -> AsyncIterator[asyncio.Queue[dict[str, Any]]]:
     """
     Shared async context manager owning indexer search tasks.
@@ -137,6 +138,8 @@ async def managed_indexer_tasks(
         extra_kwargs["search_deadline"] = search_deadline
     if circuit_breaker is not None and _accepts_kwarg(stream_jackett_results_for_indexer, "circuit_breaker"):
         extra_kwargs["circuit_breaker"] = circuit_breaker
+    if settings is not None and _accepts_kwarg(stream_jackett_results_for_indexer, "settings"):
+        extra_kwargs["settings"] = settings
     tasks: list[asyncio.Task[None]] = [
         asyncio.create_task(
             stream_jackett_results_for_indexer(indexer_id, query, result_queue, jackett_cookie, **extra_kwargs)
@@ -452,7 +455,7 @@ async def event_generator(
             return
 
         current_settings = settings or get_settings()
-        search_deadline = time.monotonic() + max(0.0, current_settings.SEARCH_DEADLINE_SECONDS)
+        search_deadline = time.monotonic() + current_settings.SEARCH_DEADLINE_SECONDS
         deduplicator = None if include_mirrors else ResultDeduplicator()
         stats: dict[str, Any] = {}
 
@@ -465,6 +468,7 @@ async def event_generator(
             structured=structured,
             search_deadline=search_deadline,
             circuit_breaker=circuit_breaker,
+            settings=settings,
         ) as result_queue:
             async for event in process_results_queue(
                 result_queue, configured_indexers, deduplicator, settings=settings
@@ -530,7 +534,7 @@ async def multiple_indexers_event_generator(
             return
 
         current_settings = settings or get_settings()
-        search_deadline = time.monotonic() + max(0.0, current_settings.SEARCH_DEADLINE_SECONDS)
+        search_deadline = time.monotonic() + current_settings.SEARCH_DEADLINE_SECONDS
         deduplicator = None if include_mirrors else ResultDeduplicator()
         stats: dict[str, Any] = {}
 
@@ -543,6 +547,7 @@ async def multiple_indexers_event_generator(
             structured=structured,
             search_deadline=search_deadline,
             circuit_breaker=circuit_breaker,
+            settings=settings,
         ) as result_queue:
             async for event in process_results_queue(
                 result_queue, set(valid_indexers), deduplicator, settings=settings
@@ -593,7 +598,7 @@ async def single_indexer_event_generator(
             return
 
         current_settings = settings or get_settings()
-        search_deadline = time.monotonic() + max(0.0, current_settings.SEARCH_DEADLINE_SECONDS)
+        search_deadline = time.monotonic() + current_settings.SEARCH_DEADLINE_SECONDS
         stats: dict[str, Any] = {}
 
         async with managed_indexer_tasks(
@@ -605,6 +610,7 @@ async def single_indexer_event_generator(
             structured=structured,
             search_deadline=search_deadline,
             circuit_breaker=circuit_breaker,
+            settings=settings,
         ) as result_queue:
             async for event in process_results_queue(result_queue, {indexer_id}, is_single=True, settings=settings):
                 if isinstance(event, dict):

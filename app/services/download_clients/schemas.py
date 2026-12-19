@@ -3,11 +3,37 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 ClientType = Literal["qbittorrent", "transmission"]
 ItemStatus = Literal["queued", "duplicate", "failed"]
-TorrentAction = Literal["pause", "resume", "recheck", "remove"]
+TorrentAction = Literal[
+    "pause",
+    "resume",
+    "recheck",
+    "remove",
+    "reannounce",
+    "top_prio",
+    "toggle_sequential",
+]
+TorrentFilePriority = Literal[0, 1, 6, 7]
+
+
+def _validate_non_negative_unique_indices(value: object) -> object:
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise ValueError("File indices must be a list of non-negative integers")
+    seen: set[int] = set()
+    for entry in value:
+        if isinstance(entry, bool) or not isinstance(entry, int) or entry < 0:
+            raise ValueError("File indices must be non-negative integers")
+        if entry in seen:
+            raise ValueError(f"Duplicate file index: {entry}")
+        seen.add(entry)
+    return value
+
+
 _ClientSessionKey = tuple[str, str, str]
 _TRANSPORT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.NetworkError)
 _TRANSMISSION_LABELS_MIN_RPC = 16
@@ -86,6 +112,12 @@ class DownloadItemRequest(BaseModel):
     tags: list[str] | None = None
     paused: bool | None = None
     save_path: str | None = None
+    unwanted_file_indices: list[int] | None = None
+
+    @field_validator("unwanted_file_indices", mode="before")
+    @classmethod
+    def _check_unwanted_file_indices(cls, value: object) -> object:
+        return _validate_non_negative_unique_indices(value)
 
 
 class DownloadSendRequest(BaseModel):
@@ -167,6 +199,55 @@ class DownloadTorrentActionResponse(BaseModel):
     success: bool = True
 
 
+class DownloadTorrentFileItem(BaseModel):
+    index: int
+    path: str
+    size: int
+    progress: float
+    priority: int
+
+
+class DownloadTorrentFilesResponse(BaseModel):
+    client_id: str
+    info_hash: str
+    files: list[DownloadTorrentFileItem]
+
+
+class DownloadTorrentFilesUpdateRequest(BaseModel):
+    client_id: str | None = None
+    hash: str
+    file_indices: list[int] = Field(..., min_length=1, max_length=10000)
+    priority: TorrentFilePriority
+
+    @field_validator("file_indices", mode="before")
+    @classmethod
+    def _check_file_indices(cls, value: object) -> object:
+        return _validate_non_negative_unique_indices(value)
+
+
+class DownloadTorrentFilesUpdateResponse(BaseModel):
+    client_id: str
+    info_hash: str
+    file_indices: list[int]
+    priority: TorrentFilePriority
+    success: bool = True
+
+
+class DownloadTorrentMetadataRequest(BaseModel):
+    client_id: str | None = None
+    hashes: list[str] = Field(..., min_length=1, max_length=100)
+    category: str | None = None
+    add_tags: list[str] | None = None
+    remove_tags: list[str] | None = None
+    save_path: str | None = None
+
+
+class DownloadTorrentMetadataResponse(BaseModel):
+    client_id: str
+    hashes: list[str]
+    success: bool = True
+
+
 @dataclass(frozen=True)
 class _ConfiguredClient:
     id: str
@@ -196,6 +277,7 @@ class _ValidatedItem:
     tags: tuple[str, ...] | None = None
     paused: bool | None = None
     save_path: str | None = None
+    unwanted_file_indices: tuple[int, ...] | None = None
 
 
 @dataclass

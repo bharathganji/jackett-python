@@ -11,6 +11,7 @@ from app.services.download_clients.http import (
     _get_qb_session_state,
     _remaining_budget,
 )
+from app.services.download_clients.qbittorrent.actions import _qb_post_pause_or_resume
 from app.services.download_clients.qbittorrent.auth import (
     _qb_ensure_authenticated,
     _qb_post_authed,
@@ -47,6 +48,9 @@ __all__ = [
 ]
 
 
+_QB_FILE_PRIO_RETRY_DELAYS = (0.15, 0.3)
+
+
 async def _qb_post_add(
     client: httpx.AsyncClient,
     cfg: _ConfiguredClient,
@@ -54,8 +58,53 @@ async def _qb_post_add(
     data: dict[str, str],
     files: dict[str, tuple[str, bytes, str]] | None,
     timeout: float,
+    *,
+    deadline: float | None = None,
 ) -> httpx.Response:
-    return await _qb_post_authed(client, cfg, state, "/api/v2/torrents/add", data, timeout, files=files)
+    return await _qb_post_authed(
+        client, cfg, state, "/api/v2/torrents/add", data, timeout, files=files, deadline=deadline
+    )
+
+
+async def _qb_apply_unwanted_files_after_add(
+    client: httpx.AsyncClient,
+    cfg: _ConfiguredClient,
+    state: _QbSessionState,
+    info_hash: str,
+    unwanted_indices: tuple[int, ...],
+    requested_paused: bool,
+    settings: Settings,
+    deadline: float,
+) -> str | None:
+    id_param = "|".join(str(idx) for idx in unwanted_indices)
+    payload = {"hash": info_hash, "id": id_param, "priority": "0"}
+    last_status = 0
+    for attempt in range(len(_QB_FILE_PRIO_RETRY_DELAYS) + 1):
+        prio_timeout = _remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
+        if prio_timeout is None:
+            return "Batch download deadline exceeded"
+        resp = await _qb_post_authed(
+            client, cfg, state, "/api/v2/torrents/filePrio", payload, prio_timeout, deadline=deadline
+        )
+        last_status = resp.status_code
+        if resp.status_code == 200:
+            break
+        if resp.status_code not in (404, 409) or attempt >= len(_QB_FILE_PRIO_RETRY_DELAYS):
+            return f"qBittorrent failed to apply file selection (HTTP {last_status})"
+        remaining = deadline - time.monotonic()
+        delay = _QB_FILE_PRIO_RETRY_DELAYS[attempt]
+        if remaining <= delay:
+            return "Batch download deadline exceeded"
+        await asyncio.sleep(delay)
+
+    if not requested_paused:
+        resume_timeout = _remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
+        if resume_timeout is None:
+            return "Batch download deadline exceeded"
+        resume_resp = await _qb_post_pause_or_resume(client, cfg, state, "resume", info_hash, resume_timeout, deadline)
+        if resume_resp.status_code != 200:
+            return f"qBittorrent failed to resume torrent after file selection (HTTP {resume_resp.status_code})"
+    return None
 
 
 async def _submit_prepared_qb_item(
@@ -82,12 +131,32 @@ async def _submit_prepared_qb_item(
 
         assert prepared.data is not None
         try:
-            response = await _qb_post_add(client, cfg, state, prepared.data, prepared.files, client_timeout)
-            return _parse_qb_add_response(item, response)
+            response = await _qb_post_add(
+                client, cfg, state, prepared.data, prepared.files, client_timeout, deadline=deadline
+            )
+            result = _parse_qb_add_response(item, response)
+            if result.status == "queued" and item.unwanted_file_indices:
+                if not prepared.resolved_hash:
+                    return _failed_item(item, "Unable to resolve torrent info_hash for file selection")
+                prio_err = await _qb_apply_unwanted_files_after_add(
+                    client,
+                    cfg,
+                    state,
+                    prepared.resolved_hash,
+                    item.unwanted_file_indices,
+                    prepared.requested_paused,
+                    settings,
+                    deadline,
+                )
+                if prio_err is not None:
+                    return _failed_item(item, prio_err)
+            return result
         except _TRANSPORT_ERRORS as exc:
             abort_event.set()
             logger.warning("qBittorrent transport failure; aborting remaining batch items (%s)", type(exc).__name__)
             return _failed_item(item, "Failed to connect to qBittorrent")
+        except TimeoutError:
+            return _failed_item(item, "Batch download deadline exceeded")
         except Exception as exc:  # noqa: BLE001
             logger.warning("qBittorrent item submission failed (%s)", type(exc).__name__)
             return _failed_item(item, "Failed to submit torrent to qBittorrent")

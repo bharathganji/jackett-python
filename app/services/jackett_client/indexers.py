@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from app.config import Settings, get_settings
 from app.services.auth import (
     JackettAuthError,
+    _accepts_kwarg,
     _get_with_auth_retry,
     get_jackett_cookie_cached,
 )
@@ -38,18 +39,23 @@ async def _fetch_indexers_with_retries(
     cookie: str,
     max_retries: int,
     base_delay: float,
+    *,
+    timeout: float = 30.0,
+    settings: Settings | None = None,
 ) -> httpx.Response:
     attempt = 0
     while True:
         try:
+            retry_kwargs: dict[str, Any] = {"timeout": timeout, "semaphore": None}
+            if settings is not None and _accepts_kwarg(_get_with_auth_retry, "settings"):
+                retry_kwargs["settings"] = settings
             resp = await _get_with_auth_retry(
                 active_client,
                 url,
                 params,
                 headers,
                 cookie,
-                timeout=30.0,
-                semaphore=None,
+                **retry_kwargs,
             )
             resp.raise_for_status()
             return resp
@@ -128,13 +134,15 @@ def _raise_indexers_http_error(exc: Exception) -> HTTPException:
 async def fetch_indexers_data(
     jackett_cookie: str | None = None,
     client: httpx.AsyncClient | None = None,
+    *,
+    settings: Settings | None = None,
 ) -> list[dict[str, Any]]:
     """
     Fetch raw indexer data from Jackett API.
     Used by get_detailed_configured_indexers.
     If the provided or cached cookie is expired/invalid, automatically refreshes the cookie and retries once.
     """
-    current_settings = get_settings()
+    current_settings = settings or get_settings()
     base_url = current_settings.JACKETT_API_URL.rstrip("/")
     if not is_secure_url(base_url):
         raise HTTPException(
@@ -144,7 +152,12 @@ async def fetch_indexers_data(
 
     resolved_cookie: str | None = jackett_cookie.strip() if jackett_cookie else None
     if not resolved_cookie:
-        resolved_cookie = await get_jackett_cookie_cached()
+        cookie_kwargs: dict[str, Any] = (
+            {"settings": current_settings}
+            if settings is not None and _accepts_kwarg(get_jackett_cookie_cached, "settings")
+            else {}
+        )
+        resolved_cookie = await get_jackett_cookie_cached(**cookie_kwargs)
     if not resolved_cookie:
         raise HTTPException(status_code=400, detail="Jackett cookie is required")
 
@@ -152,19 +165,38 @@ async def fetch_indexers_data(
     params = {"apikey": current_settings.API_KEY, "configured": "true"}
     headers = _build_jackett_headers(cookie)
     url = f"{base_url}/api/v2.0/indexers"
-    max_retries = max(0, current_settings.RETRY_MAX_ATTEMPTS)
-    base_delay = max(0.0, current_settings.RETRY_BASE_DELAY_SECONDS)
+    max_retries = current_settings.RETRY_MAX_ATTEMPTS
+    base_delay = current_settings.RETRY_BASE_DELAY_SECONDS
+    request_timeout = current_settings.INDEXER_REQUEST_TIMEOUT_SECONDS
 
     try:
         active_client = client or get_http_client()
         if active_client is not None:
             response = await _fetch_indexers_with_retries(
-                active_client, url, params, headers, cookie, max_retries, base_delay
+                active_client,
+                url,
+                params,
+                headers,
+                cookie,
+                max_retries,
+                base_delay,
+                timeout=request_timeout,
+                settings=settings,
             )
         else:
-            async with httpx.AsyncClient(timeout=30.0, follow_redirects=True, verify=True) as fallback_client:
+            async with httpx.AsyncClient(
+                timeout=request_timeout, follow_redirects=True, verify=True
+            ) as fallback_client:
                 response = await _fetch_indexers_with_retries(
-                    fallback_client, url, params, headers, cookie, max_retries, base_delay
+                    fallback_client,
+                    url,
+                    params,
+                    headers,
+                    cookie,
+                    max_retries,
+                    base_delay,
+                    timeout=request_timeout,
+                    settings=settings,
                 )
         return await _parse_indexers_response_offloaded(response, settings=current_settings)
     except HTTPException:
@@ -258,16 +290,21 @@ def _parse_indexer_categories(caps: Any) -> list[str]:
 async def get_detailed_configured_indexers(
     jackett_cookie: str | None = None,
     client: httpx.AsyncClient | None = None,
+    *,
+    settings: Settings | None = None,
 ) -> list[DetailedIndexer]:
     """
     Get detailed information about configured indexers including id, name, type, last_error,
     site_link, categories, subcategories, tags, language, and description.
     """
-    current_settings = get_settings()
+    current_settings = settings or get_settings()
     base_url = current_settings.JACKETT_API_URL.rstrip("/")
     api_key = current_settings.API_KEY
 
-    indexers_data = await fetch_indexers_data(jackett_cookie, client=client)
+    fetch_kwargs: dict[str, Any] = {"client": client}
+    if settings is not None and _accepts_kwarg(fetch_indexers_data, "settings"):
+        fetch_kwargs["settings"] = settings
+    indexers_data = await fetch_indexers_data(jackett_cookie, **fetch_kwargs)
     detailed_indexers: list[DetailedIndexer] = []
     for indexer in indexers_data:
         if isinstance(indexer, dict) and indexer.get("configured", False) and indexer.get("id"):
