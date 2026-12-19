@@ -1373,3 +1373,146 @@ async def test_test_jackett_indexer_handles_ok_http_error_and_timeout() -> None:
     ok_timeout, _, err_timeout = await probe_jackett_indexer("idx1", "cookie", client=mock_client)
     assert ok_timeout is False
     assert err_timeout == "Timeout testing upstream indexer"
+
+
+# ---------------------------------------------------------------------------
+# Wave 12: Decoupled shared Jackett login task with bounded caller wait
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_tight_budget_caller_timeout_does_not_poison_cooldown_or_cancel_shared_login(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services import auth as auth_module
+    from app.services.auth import IndexerExecutionBudget, _request_with_auth_retry
+
+    monkeypatch.setenv("AUTH_FAILURE_COOLDOWN_SECONDS", "5.0")
+    monkeypatch.setenv("AUTH_LOGIN_TIMEOUT_SECONDS", "5.0")
+    reset_settings_cache()
+    reset_auth_failure_cooldown()
+    set_jackett_cookie_in_cache("stale_cookie")
+
+    login_calls = 0
+    login_started = asyncio.Event()
+
+    async def healthy_slow_login(*, deadline: float | None = None) -> str:
+        nonlocal login_calls
+        login_calls += 1
+        assert deadline is not None
+        # Shared login deadline must use AUTH_LOGIN_TIMEOUT_SECONDS, not Caller A's ~0.12s budget.
+        assert (deadline - time.monotonic()) > 1.0
+        login_started.set()
+        await asyncio.sleep(0.25)
+        return "fresh_shared_cookie"
+
+    async def auth_challenge_handler(request: httpx.Request) -> httpx.Response:
+        if "fresh_shared_cookie" in request.headers.get("Cookie", ""):
+            return httpx.Response(200, json={"Results": [{"Title": "OK"}]}, request=request)
+        return httpx.Response(401, text="Unauthorized", request=request)
+
+    with patch("app.services.auth.get_jackett_cookie", side_effect=healthy_slow_login):
+        # Caller A hits 401 with only 0.08s budget remaining against a 0.25s healthy login.
+        budget_a = IndexerExecutionBudget(total_timeout=0.08, search_deadline=time.monotonic() + 0.08)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(auth_challenge_handler)) as mock_client:
+            started_a = time.monotonic()
+            with pytest.raises(JackettAuthError, match="Timed out refreshing Jackett cookie"):
+                await _request_with_auth_retry(
+                    mock_client,
+                    "GET",
+                    "https://jackett.test/api/v2.0/indexers/slow/results",
+                    {},
+                    {"Cookie": "Jackett=stale_cookie"},
+                    "stale_cookie",
+                    timeout=5.0,
+                    budget=budget_a,
+                )
+            elapsed_a = time.monotonic() - started_a
+
+        assert elapsed_a < 0.22
+        assert login_started.is_set()
+        # Caller A's timeout must NOT poison global cooldown.
+        assert auth_module._last_auth_failure_time is None
+
+        # Healthy Caller B joins the still-running shared login task and receives the fresh cookie.
+        budget_b = IndexerExecutionBudget(total_timeout=5.0, search_deadline=time.monotonic() + 5.0)
+        cookie_b = await get_jackett_cookie_cached(force_refresh=True, failed_cookie="stale_cookie", budget=budget_b)
+        assert cookie_b == "fresh_shared_cookie"
+
+    assert login_calls == 1
+    assert auth_module._last_auth_failure_time is None
+    assert get_jackett_cookie_from_cache() == "fresh_shared_cookie"
+
+    # A subsequent caller passing the old failed_cookie gets the newer cached cookie immediately.
+    with patch("app.services.auth.get_jackett_cookie", new_callable=AsyncMock) as mock_no_login:
+        reused = await get_jackett_cookie_cached(force_refresh=True, failed_cookie="stale_cookie")
+    assert reused == "fresh_shared_cookie"
+    mock_no_login.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_shared_login_task_own_timeout_triggers_cooldown_and_cleans_unobserved_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services import auth as auth_module
+
+    monkeypatch.setenv("AUTH_FAILURE_COOLDOWN_SECONDS", "5.0")
+    monkeypatch.setenv("AUTH_LOGIN_TIMEOUT_SECONDS", "0.08")
+    reset_settings_cache()
+    reset_auth_failure_cooldown()
+
+    login_calls = 0
+
+    async def hung_login(*, deadline: float | None = None) -> str | None:
+        nonlocal login_calls
+        login_calls += 1
+        await asyncio.sleep(1.0)
+        return "too_late"
+
+    with patch("app.services.auth.get_jackett_cookie", side_effect=hung_login):
+        # Caller times out at 0.03s while shared login task times out at 0.08s.
+        with pytest.raises(TimeoutError):
+            await get_jackett_cookie_cached(force_refresh=True, timeout=0.03)
+        assert auth_module._last_auth_failure_time is None
+
+        # Wait for the shared login task to hit its own AUTH_LOGIN_TIMEOUT_SECONDS.
+        await asyncio.sleep(0.10)
+        assert auth_module._last_auth_failure_time is not None
+
+        # Subsequent caller during cooldown skips duplicate login and returns None.
+        during_cooldown = await get_jackett_cookie_cached(force_refresh=True, timeout=1.0)
+        assert during_cooldown is None
+
+    assert login_calls == 1
+
+    # Verify reset_auth_failure_cooldown cancels any in-flight login task cleanly.
+    reset_auth_failure_cooldown()
+    monkeypatch.setenv("AUTH_LOGIN_TIMEOUT_SECONDS", "5.0")
+    reset_settings_cache()
+
+    started = asyncio.Event()
+    cancelled = False
+
+    async def cancellable_login() -> str | None:
+        nonlocal cancelled
+        started.set()
+        try:
+            await asyncio.sleep(5.0)
+            return "never"
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    with patch("app.services.auth.get_jackett_cookie", side_effect=cancellable_login):
+        with pytest.raises(TimeoutError):
+            await get_jackett_cookie_cached(force_refresh=True, timeout=0.02)
+        await started.wait()
+        task_ref = auth_module._in_flight_login_task
+        assert task_ref is not None
+        reset_auth_failure_cooldown()
+        assert auth_module._in_flight_login_task is None
+        with pytest.raises(asyncio.CancelledError):
+            await task_ref
+
+    assert cancelled is True
+    assert auth_module._last_auth_failure_time is None

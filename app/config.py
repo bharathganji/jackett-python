@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     RETRY_MAX_ATTEMPTS: int = 2
     RETRY_BASE_DELAY_SECONDS: float = 0.25
     AUTH_FAILURE_COOLDOWN_SECONDS: float = 5.0
+    AUTH_LOGIN_TIMEOUT_SECONDS: float = Field(default=30.0, gt=0.0)
     TORZNAB_UNSUPPORTED_CACHE_TTL_SECONDS: float = Field(default=3600.0, ge=0.0)
     TORZNAB_XML_PARSE_WORKERS: int = Field(default=2, ge=0)
     TORZNAB_XML_PROCESS_POOL_MIN_BYTES: int = Field(default=65536, ge=0)

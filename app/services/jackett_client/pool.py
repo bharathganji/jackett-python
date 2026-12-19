@@ -11,7 +11,6 @@ from app.services.cpu_pool import (
 )
 from app.services.resilience import TRANSIENT_HTTP_STATUSES
 
-_torznab_xml_pool: ProcessPoolExecutor | None = None
 _indexer_test_locks: dict[str, asyncio.Lock] = {}
 
 INVALID_RESPONSE_FORMAT = "Invalid response format from Jackett API"
@@ -48,24 +47,16 @@ def _get_indexer_test_lock(indexer_id: str) -> asyncio.Lock:
 
 def init_torznab_xml_pool(settings: Settings | None = None) -> ProcessPoolExecutor | None:
     """Initialize a bounded, fork-safe ProcessPoolExecutor for CPU-bound Torznab XML and bencode parsing."""
-    global _torznab_xml_pool
-    pool = init_cpu_pool(settings)
-    _torznab_xml_pool = pool
-    return pool
+    return init_cpu_pool(settings)
 
 
 def get_torznab_xml_pool() -> ProcessPoolExecutor | None:
     """Return the active Torznab XML ProcessPoolExecutor if initialized."""
-    active = get_active_cpu_pool()
-    if active is not None:
-        return active
-    return _torznab_xml_pool
+    return get_active_cpu_pool()
 
 
 def close_torznab_xml_pool() -> None:
     """Shut down and clear the Torznab XML ProcessPoolExecutor cleanly."""
-    global _torznab_xml_pool
-    _torznab_xml_pool = None
     close_cpu_pool()
 
 

@@ -2008,3 +2008,242 @@ def test_inspect_torrent_endpoint_truncates_at_500_files_and_handles_magnet_redi
     assert mag_data["info_hash"] == "0123456789abcdef0123456789abcdef01234567"
     assert mag_data["name"] == "Ubuntu 24.04 ISO"
     assert mag_data["files"] == []
+
+
+# ---------------------------------------------------------------------------
+# Wave 12: qBittorrent batch hash-claim only after successful submission
+# ---------------------------------------------------------------------------
+
+
+def test_qbittorrent_batch_promotes_fallback_on_upfront_fetch_failure(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("QBITTORRENT_URL", "http://qbittorrent:8080")
+    monkeypatch.setenv("QBITTORRENT_USERNAME", "admin")
+    monkeypatch.setenv("QBITTORRENT_PASSWORD", "secret")
+    reset_settings_cache()
+
+    from app.services.download_helpers import extract_torrent_bytes_infohash
+
+    torrent_hash = extract_torrent_bytes_infohash(SAMPLE_TORRENT_BYTES)
+    assert torrent_hash is not None
+    add_count = 0
+
+    def qb_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal add_count
+        if request.url.path == "/api/v2/auth/login":
+            return httpx.Response(200, text="Ok.")
+        if request.url.path == "/api/v2/torrents/info":
+            return httpx.Response(200, json=[])
+        if request.url.path == "/api/v2/torrents/add":
+            add_count += 1
+            return httpx.Response(200, text="Ok.")
+        return httpx.Response(404)
+
+    def jackett_handler(request: httpx.Request) -> httpx.Response:
+        if "bad.torrent" in str(request.url):
+            return httpx.Response(502, text="Upstream mirror failed")
+        return httpx.Response(200, content=SAMPLE_TORRENT_BYTES)
+
+    with (
+        patch(
+            "app.services.download_clients.http._create_download_http_client",
+            side_effect=lambda timeout: _mock_async_client(qb_handler),
+        ),
+        patch(
+            "app.services.torrent_proxy.fetch.get_torrent_proxy_client",
+            return_value=_mock_async_client(jackett_handler),
+        ),
+    ):
+        # Case 1: upfront-to-upfront fetch failure promotes item-1 and deduplicates item-2.
+        resp = client.post(
+            "/downloads/send",
+            headers=AUTH_HEADERS,
+            json={
+                "client_id": "qbittorrent",
+                "items": [
+                    {
+                        "id": "u0",
+                        "title": "Mirror 0",
+                        "info_hash": torrent_hash,
+                        "download_url": f"{TEST_JACKETT_URL}/dl/tracker/bad.torrent",
+                    },
+                    {
+                        "id": "u1",
+                        "title": "Mirror 1",
+                        "info_hash": torrent_hash,
+                        "download_url": f"{TEST_JACKETT_URL}/dl/tracker/good1.torrent",
+                    },
+                    {
+                        "id": "u2",
+                        "title": "Mirror 2",
+                        "info_hash": torrent_hash,
+                        "download_url": f"{TEST_JACKETT_URL}/dl/tracker/good2.torrent",
+                    },
+                ],
+            },
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert [r["status"] for r in data["results"]] == ["failed", "queued", "duplicate"]
+        assert data["queued"] == 1
+        assert data["duplicates"] == 1
+        assert data["failed"] == 1
+        assert add_count == 1
+
+        # Case 2: upfront-to-deferred fetch failure promotes deferred item-1 with the same resolved hash.
+        add_count = 0
+        resp2 = client.post(
+            "/downloads/send",
+            headers=AUTH_HEADERS,
+            json={
+                "client_id": "qbittorrent",
+                "items": [
+                    {
+                        "id": "d0",
+                        "title": "Upfront Bad",
+                        "info_hash": torrent_hash,
+                        "download_url": f"{TEST_JACKETT_URL}/dl/tracker/bad.torrent",
+                    },
+                    {
+                        "id": "d1",
+                        "title": "Deferred Good",
+                        "download_url": f"{TEST_JACKETT_URL}/dl/tracker/good-deferred.torrent",
+                    },
+                ],
+            },
+        )
+        assert resp2.status_code == 200
+        data2 = resp2.json()
+        assert [r["status"] for r in data2["results"]] == ["failed", "queued"]
+        assert data2["queued"] == 1
+        assert data2["duplicates"] == 0
+        assert data2["failed"] == 1
+        assert add_count == 1
+
+
+def test_qbittorrent_batch_promotes_fallback_on_submission_rejection_and_exception(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("QBITTORRENT_URL", "http://qbittorrent:8080")
+    monkeypatch.setenv("QBITTORRENT_USERNAME", "admin")
+    monkeypatch.setenv("QBITTORRENT_PASSWORD", "secret")
+    reset_settings_cache()
+
+    add_attempt = 0
+
+    def qb_rejection_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal add_attempt
+        if request.url.path == "/api/v2/auth/login":
+            return httpx.Response(200, text="Ok.")
+        if request.url.path == "/api/v2/torrents/info":
+            return httpx.Response(200, json=[])
+        if request.url.path == "/api/v2/torrents/add":
+            add_attempt += 1
+            if add_attempt == 1:
+                return httpx.Response(200, text="Fails.")
+            if add_attempt == 2:
+                return httpx.Response(415, text="Unsupported Media Type")
+            return httpx.Response(200, text="Ok.")
+        return httpx.Response(404)
+
+    with patch(
+        "app.services.download_clients.http._create_download_http_client",
+        side_effect=lambda timeout: _mock_async_client(qb_rejection_handler),
+    ):
+        resp = client.post(
+            "/downloads/send",
+            headers=AUTH_HEADERS,
+            json={
+                "client_id": "qbittorrent",
+                "items": [
+                    {"id": "m0", "magnet_uri": SAMPLE_MAGNET},
+                    {"id": "m1", "magnet_uri": SAMPLE_MAGNET},
+                    {"id": "m2", "magnet_uri": SAMPLE_MAGNET},
+                    {"id": "m3", "magnet_uri": SAMPLE_MAGNET},
+                ],
+            },
+        )
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert [r["status"] for r in data["results"]] == ["failed", "failed", "queued", "duplicate"]
+    assert data["queued"] == 1
+    assert data["duplicates"] == 1
+    assert data["failed"] == 2
+    assert add_attempt == 3
+
+    # Non-transport submission exception on item-0 promotes item-1 to queued.
+    post_calls = 0
+
+    async def flaky_post_add(*args: Any, **kwargs: Any) -> httpx.Response:
+        nonlocal post_calls
+        post_calls += 1
+        if post_calls == 1:
+            raise RuntimeError("transient client glitch")
+        return httpx.Response(200, text="Ok.")
+
+    def qb_info_only_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v2/auth/login":
+            return httpx.Response(200, text="Ok.")
+        if request.url.path == "/api/v2/torrents/info":
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    with (
+        patch(
+            "app.services.download_clients.http._create_download_http_client",
+            side_effect=lambda timeout: _mock_async_client(qb_info_only_handler),
+        ),
+        patch("app.services.download_clients.qbittorrent.batch._qb_post_add", side_effect=flaky_post_add),
+    ):
+        resp_exc = client.post(
+            "/downloads/send",
+            headers=AUTH_HEADERS,
+            json={
+                "client_id": "qbittorrent",
+                "items": [
+                    {"id": "e0", "magnet_uri": SAMPLE_MAGNET},
+                    {"id": "e1", "magnet_uri": SAMPLE_MAGNET},
+                ],
+            },
+        )
+
+    assert resp_exc.status_code == 200
+    data_exc = resp_exc.json()
+    assert [r["status"] for r in data_exc["results"]] == ["failed", "queued"]
+    assert post_calls == 2
+
+    # Transport error sets abort_event so remaining same-hash candidate fails instead of becoming duplicate.
+    def qb_transport_fail_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v2/auth/login":
+            return httpx.Response(200, text="Ok.")
+        if request.url.path == "/api/v2/torrents/info":
+            return httpx.Response(200, json=[])
+        if request.url.path == "/api/v2/torrents/add":
+            raise httpx.ConnectError("connection refused")
+        return httpx.Response(404)
+
+    with patch(
+        "app.services.download_clients.http._create_download_http_client",
+        side_effect=lambda timeout: _mock_async_client(qb_transport_fail_handler),
+    ):
+        resp_abort = client.post(
+            "/downloads/send",
+            headers=AUTH_HEADERS,
+            json={
+                "client_id": "qbittorrent",
+                "items": [
+                    {"id": "a0", "magnet_uri": SAMPLE_MAGNET},
+                    {"id": "a1", "magnet_uri": SAMPLE_MAGNET},
+                ],
+            },
+        )
+
+    assert resp_abort.status_code == 200
+    data_abort = resp_abort.json()
+    assert [r["status"] for r in data_abort["results"]] == ["failed", "failed"]
+    assert data_abort["duplicates"] == 0
+    assert data_abort["failed"] == 2

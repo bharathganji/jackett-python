@@ -9,8 +9,7 @@ from app.services.auth import (
     JackettAuthError,
     _get_with_auth_retry,
 )
-from app.services.cpu_pool import get_active_cpu_pool, run_in_cpu_pool_with_fallback
-from app.services.jackett_client import pool as pool_module
+from app.services.cpu_pool import run_in_cpu_pool_with_fallback
 from app.services.jackett_client.pool import _build_jackett_headers
 from app.services.jackett_client.retry import _execute_indexer_fetch
 from app.services.resilience import get_indexer_semaphore
@@ -32,15 +31,11 @@ async def _parse_torznab_xml_offloaded(
     if current.TORZNAB_XML_PARSE_WORKERS <= 0 or len(content) < current.TORZNAB_XML_PROCESS_POOL_MIN_BYTES:
         return parse_torznab_xml(content, indexer_id)
 
-    pool_override = (
-        pool_module._torznab_xml_pool if pool_module._torznab_xml_pool is not get_active_cpu_pool() else None
-    )
     return await run_in_cpu_pool_with_fallback(
         parse_torznab_xml,
         content,
         indexer_id,
         settings=current,
-        pool_override=pool_override,
     )
 
 
