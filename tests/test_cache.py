@@ -324,3 +324,44 @@ def test_negative_torznab_cache_scoping_ttl_and_clear() -> None:
     cache_module.clear_torznab_negative_cache()
     assert cache_module.is_torznab_query_unsupported_in_cache("idx1", "movie", ("imdbid",)) is False
     assert cache_module.is_torznab_query_unsupported_in_cache("idx1", "tvsearch", ("tvdbid",)) is False
+
+
+def test_negative_torznab_cache_lru_eviction_sweep_and_zero_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.config import Settings
+
+    now = 3000.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+
+    bounded = Settings(NEGATIVE_CACHE_MAX_ENTRIES=2)
+    cache_module.record_torznab_unsupported_in_cache("idx1", "movie", ("imdbid",), ttl_seconds=60.0, settings=bounded)
+    cache_module.record_torznab_unsupported_in_cache("idx2", "movie", ("tmdbid",), ttl_seconds=60.0, settings=bounded)
+
+    # Reading idx1 moves it to MRU; idx2 becomes LRU.
+    assert cache_module.is_torznab_query_unsupported_in_cache("idx1", "movie", ("imdbid",)) is True
+
+    # Updating idx1 refreshes TTL without increasing size.
+    cache_module.record_torznab_unsupported_in_cache("idx1", "movie", ("imdbid",), ttl_seconds=120.0, settings=bounded)
+    assert len(cache_module._torznab_negative_cache) == 2
+
+    # Inserting idx3 evicts idx2.
+    cache_module.record_torznab_unsupported_in_cache(
+        "idx3", "tvsearch", ("tvdbid",), ttl_seconds=60.0, settings=bounded
+    )
+    assert len(cache_module._torznab_negative_cache) == 2
+    assert ("idx2", "movie", ("tmdbid",)) not in cache_module._torznab_negative_cache
+    assert cache_module.is_torznab_query_unsupported_in_cache("idx1", "movie", ("imdbid",)) is True
+    assert cache_module.is_torznab_query_unsupported_in_cache("idx3", "tvsearch", ("tvdbid",)) is True
+
+    # Sweep expired idx3 before cap enforcement so active idx1 is retained.
+    now = 3070.0
+    cache_module.record_torznab_unsupported_in_cache("idx4", "book", ("author",), ttl_seconds=60.0, settings=bounded)
+    assert len(cache_module._torznab_negative_cache) == 2
+    assert ("idx3", "tvsearch", ("tvdbid",)) not in cache_module._torznab_negative_cache
+    assert cache_module.is_torznab_query_unsupported_in_cache("idx1", "movie", ("imdbid",)) is True
+    assert cache_module.is_torznab_query_unsupported_in_cache("idx4", "book", ("author",)) is True
+
+    # NEGATIVE_CACHE_MAX_ENTRIES=0 disables recording cleanly.
+    cache_module.clear_torznab_negative_cache()
+    disabled = Settings(NEGATIVE_CACHE_MAX_ENTRIES=0)
+    cache_module.record_torznab_unsupported_in_cache("idx5", "movie", ("imdbid",), ttl_seconds=60.0, settings=disabled)
+    assert len(cache_module._torznab_negative_cache) == 0

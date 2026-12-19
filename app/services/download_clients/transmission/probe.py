@@ -1,4 +1,3 @@
-import asyncio
 import logging
 import time
 from typing import Any
@@ -10,6 +9,7 @@ from app.services.download_clients.http import (
     _acquire_download_http_client,
     _get_transmission_session_state,
     _remaining_budget,
+    _run_primary_with_telemetry,
 )
 from app.services.download_clients.schemas import (
     _TRANSMISSION_LABELS_MIN_RPC,
@@ -103,14 +103,17 @@ async def _probe_transmission(cfg: _ConfiguredClient, timeout: float) -> Downloa
                 remaining = _remaining_budget(deadline, timeout)
                 if remaining is None:
                     return _client_info(cfg, reachable=False, categories=[])
-                response, gathered_labels = await asyncio.wait_for(
-                    asyncio.gather(
-                        _transmission_rpc_call_shared(
-                            client, cfg, session_payload, state, timeout=remaining, deadline=deadline
-                        ),
-                        _transmission_fetch_labels_best_effort(client, cfg, state, remaining, deadline=deadline),
+                response, (gathered_labels,) = await _run_primary_with_telemetry(
+                    _transmission_rpc_call_shared(
+                        client, cfg, session_payload, state, timeout=remaining, deadline=deadline
                     ),
-                    timeout=remaining,
+                    [
+                        (
+                            _transmission_fetch_labels_best_effort(client, cfg, state, remaining, deadline=deadline),
+                            [],
+                        )
+                    ],
+                    deadline=deadline,
                 )
                 reachable, supports_tags, default_save_path = _parse_transmission_probe_session(response, state)
                 if not reachable:

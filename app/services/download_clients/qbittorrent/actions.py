@@ -90,6 +90,14 @@ async def _qb_post_pause_or_resume(
     return response
 
 
+_QB_SIMPLE_ACTION_PATHS: dict[str, str] = {
+    "recheck": "/api/v2/torrents/recheck",
+    "reannounce": "/api/v2/torrents/reannounce",
+    "top_prio": "/api/v2/torrents/topPrio",
+    "toggle_sequential": "/api/v2/torrents/toggleSequentialDownload",
+}
+
+
 async def _qb_perform_action(
     cfg: _ConfiguredClient,
     action: TorrentAction,
@@ -114,15 +122,104 @@ async def _qb_perform_action(
                 timeout,
                 deadline=deadline,
             )
-        elif action == "recheck":
+        elif action in _QB_SIMPLE_ACTION_PATHS:
             response = await _qb_post_authed(
-                client, cfg, state, "/api/v2/torrents/recheck", {"hashes": hashes_param}, timeout, deadline=deadline
+                client,
+                cfg,
+                state,
+                _QB_SIMPLE_ACTION_PATHS[action],
+                {"hashes": hashes_param},
+                timeout,
+                deadline=deadline,
             )
-        else:
+        elif action in ("pause", "resume"):
             response = await _qb_post_pause_or_resume(client, cfg, state, action, hashes_param, timeout, deadline)
+        else:
+            raise DownloadClientUpstreamError(f"Unsupported qBittorrent action: {action}", status_code=400)
 
         if response.status_code != 200:
             raise DownloadClientUpstreamError(
                 f"qBittorrent rejected {action} action (HTTP {response.status_code})",
                 status_code=502,
+            )
+
+
+async def _qb_post_metadata_step(
+    client: httpx.AsyncClient,
+    cfg: _ConfiguredClient,
+    state: _QbSessionState,
+    path: str,
+    data: dict[str, str],
+    step_name: str,
+    timeout: float,
+    deadline: float,
+) -> None:
+    response = await _qb_post_authed(client, cfg, state, path, data, timeout, deadline=deadline)
+    if response.status_code != 200:
+        raise DownloadClientUpstreamError(
+            f"qBittorrent rejected {step_name} update (HTTP {response.status_code})",
+            status_code=502,
+        )
+
+
+async def _qb_update_metadata(
+    cfg: _ConfiguredClient,
+    hashes: list[str],
+    *,
+    category: str | None,
+    add_tags: list[str] | None,
+    remove_tags: list[str] | None,
+    save_path: str | None,
+    timeout: float,
+) -> None:
+    deadline = time.monotonic() + timeout
+    hashes_param = "|".join(hashes)
+    async with _acquire_download_http_client(timeout, client_type="qbittorrent") as client:
+        state = _get_qb_session_state(cfg, client)
+        if not await _qb_ensure_authenticated(client, cfg, state, timeout, deadline=deadline):
+            raise DownloadClientUpstreamError("Failed to authenticate with qBittorrent", status_code=502)
+
+        if category is not None:
+            await _qb_post_metadata_step(
+                client,
+                cfg,
+                state,
+                "/api/v2/torrents/setCategory",
+                {"hashes": hashes_param, "category": category},
+                "category",
+                timeout,
+                deadline,
+            )
+        if add_tags:
+            await _qb_post_metadata_step(
+                client,
+                cfg,
+                state,
+                "/api/v2/torrents/addTags",
+                {"hashes": hashes_param, "tags": ",".join(add_tags)},
+                "add_tags",
+                timeout,
+                deadline,
+            )
+        if remove_tags:
+            await _qb_post_metadata_step(
+                client,
+                cfg,
+                state,
+                "/api/v2/torrents/removeTags",
+                {"hashes": hashes_param, "tags": ",".join(remove_tags)},
+                "remove_tags",
+                timeout,
+                deadline,
+            )
+        if save_path is not None:
+            await _qb_post_metadata_step(
+                client,
+                cfg,
+                state,
+                "/api/v2/torrents/setLocation",
+                {"hashes": hashes_param, "location": save_path},
+                "save_path",
+                timeout,
+                deadline,
             )

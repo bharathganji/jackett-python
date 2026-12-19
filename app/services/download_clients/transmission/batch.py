@@ -48,6 +48,8 @@ async def _prepare_transmission_arguments(
         arguments["labels"] = labels
     if save_path:
         arguments["download-dir"] = save_path
+    if item.unwanted_file_indices:
+        arguments["files-unwanted"] = list(item.unwanted_file_indices)
 
     if item.magnet_uri is not None:
         arguments["filename"] = item.magnet_uri
@@ -84,6 +86,24 @@ def _parse_transmission_add_response(item: _ValidatedItem, response: httpx.Respo
     return _failed_item(item, str(rpc_err) if rpc_err else "Transmission rejected torrent")
 
 
+def _map_transmission_submit_exception(
+    item: _ValidatedItem,
+    exc: Exception,
+    deadline: float,
+    abort_event: asyncio.Event,
+) -> DownloadItemResult:
+    if isinstance(exc, (TorrentUrlValidationError, TorrentTooLargeError, TorrentTimeoutError, TorrentFetchError)):
+        return _failed_item(item, str(exc))
+    if isinstance(exc, _TRANSPORT_ERRORS):
+        abort_event.set()
+        logger.warning("Transmission transport failure; aborting remaining batch items (%s)", type(exc).__name__)
+        return _failed_item(item, "Failed to connect to Transmission")
+    if isinstance(exc, TimeoutError) or (isinstance(exc, httpx.TimeoutException) and time.monotonic() >= deadline):
+        return _failed_item(item, "Batch download deadline exceeded")
+    logger.warning("Transmission item submission failed (%s)", type(exc).__name__)
+    return _failed_item(item, "Failed to submit torrent to Transmission")
+
+
 async def _transmission_submit_item(
     client: httpx.AsyncClient,
     cfg: _ConfiguredClient,
@@ -118,17 +138,11 @@ async def _transmission_submit_item(
             {"method": "torrent-add", "arguments": arguments},
             state,
             timeout=client_timeout,
+            deadline=deadline,
         )
         return _parse_transmission_add_response(item, response)
-    except (TorrentUrlValidationError, TorrentTooLargeError, TorrentTimeoutError, TorrentFetchError) as exc:
-        return _failed_item(item, str(exc))
-    except _TRANSPORT_ERRORS as exc:
-        abort_event.set()
-        logger.warning("Transmission transport failure; aborting remaining batch items (%s)", type(exc).__name__)
-        return _failed_item(item, "Failed to connect to Transmission")
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Transmission item submission failed (%s)", type(exc).__name__)
-        return _failed_item(item, "Failed to submit torrent to Transmission")
+        return _map_transmission_submit_exception(item, exc, deadline, abort_event)
 
 
 def _resolve_transmission_item_labels(item: _ValidatedItem, default_tags: list[str]) -> list[str]:

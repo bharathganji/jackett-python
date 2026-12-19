@@ -1,8 +1,13 @@
 from app.services.download_clients.transmission.actions import (
     _transmission_perform_action,
     _transmission_set_speed_limit,
+    _transmission_update_metadata,
 )
 from app.services.download_clients.transmission.batch import _send_batch_transmission
+from app.services.download_clients.transmission.files import (
+    _transmission_list_torrent_files,
+    _transmission_set_torrent_file_priorities,
+)
 from app.services.download_clients.transmission.probe import (
     _probe_transmission,
     _transmission_fetch_labels_best_effort,
@@ -18,6 +23,9 @@ __all__ = [
     "_probe_transmission",
     "_send_batch_transmission",
     "_transmission_fetch_labels_best_effort",
+    "_transmission_list_torrent_files",
     "_transmission_perform_action",
     "_transmission_set_speed_limit",
+    "_transmission_set_torrent_file_priorities",
+    "_transmission_update_metadata",
 ]

@@ -49,6 +49,8 @@ async def _fetch_torznab_once(
     timeout: float = 30.0,
     semaphore: asyncio.Semaphore | None = None,
     budget: IndexerExecutionBudget | None = None,
+    *,
+    settings: Settings | None = None,
 ) -> list[dict[str, Any]]:
     response = await _get_with_auth_retry(
         client,
@@ -59,6 +61,7 @@ async def _fetch_torznab_once(
         timeout=timeout,
         semaphore=semaphore,
         budget=budget,
+        settings=settings,
     )
     if response.status_code in (400, 501):
         raise TorznabUnsupportedError(
@@ -67,7 +70,7 @@ async def _fetch_torznab_once(
         )
     response.raise_for_status()
     try:
-        return await _parse_torznab_xml_offloaded(response.content, indexer_id)
+        return await _parse_torznab_xml_offloaded(response.content, indexer_id, settings=settings)
     except TorznabAuthError as exc:
         raise JackettAuthError(str(exc)) from exc
 
@@ -81,6 +84,7 @@ async def _fetch_torznab_results_from_jackett(
     categories: list[str] | None = None,
     *,
     search_deadline: float | None = None,
+    settings: Settings | None = None,
 ) -> list[dict[str, Any]]:
     """
     Fetch structured movie/TV or browse results via Jackett's Torznab XML endpoint using the same
@@ -91,7 +95,7 @@ async def _fetch_torznab_results_from_jackett(
     if not jackett_cookie or not jackett_cookie.strip():
         raise ValueError("Invalid jackett_cookie provided")
 
-    current_settings = get_settings()
+    current_settings = settings or get_settings()
     base_url = current_settings.JACKETT_API_URL.rstrip("/")
     cookie = jackett_cookie.strip()
     url = f"{base_url}/api/v2.0/indexers/{indexer_id.strip()}/results/torznab/api"
@@ -105,7 +109,7 @@ async def _fetch_torznab_results_from_jackett(
         **_build_jackett_headers(cookie),
         "Accept": "application/rss+xml, application/xml, text/xml, */*",
     }
-    semaphore = get_indexer_semaphore()
+    semaphore = get_indexer_semaphore(settings=current_settings)
 
     async def _attempt(
         active_client: httpx.AsyncClient,
@@ -122,6 +126,7 @@ async def _fetch_torznab_results_from_jackett(
             timeout=attempt_timeout,
             semaphore=semaphore,
             budget=budget,
+            settings=current_settings,
         )
 
     return await _execute_indexer_fetch(

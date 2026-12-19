@@ -38,7 +38,7 @@ async def test_jackett_indexer(
     url = f"{base_url}/api/v2.0/indexers/{indexer_id.strip()}/test"
     params = {"apikey": api_key}
     headers = _build_jackett_headers(cookie)
-    timeout = max(0.001, current_settings.INDEXER_REQUEST_TIMEOUT_SECONDS)
+    timeout = current_settings.INDEXER_REQUEST_TIMEOUT_SECONDS
 
     lock = _get_indexer_test_lock(indexer_id)
     async with lock:
@@ -54,6 +54,7 @@ async def test_jackett_indexer(
                     cookie,
                     timeout=timeout,
                     semaphore=None,
+                    settings=current_settings,
                 )
             else:
                 async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, verify=True) as fallback_client:
@@ -65,6 +66,7 @@ async def test_jackett_indexer(
                         cookie,
                         timeout=timeout,
                         semaphore=None,
+                        settings=current_settings,
                     )
             latency_ms = round((time.monotonic() - started) * 1000.0, 1)
             if 200 <= response.status_code < 300:

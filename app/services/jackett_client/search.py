@@ -4,7 +4,7 @@ from typing import Any
 
 import httpx
 
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.services.auth import IndexerExecutionBudget
 from app.services.cache import (
     get_indexer_search_capabilities_from_cache,
@@ -47,6 +47,7 @@ async def _fetch_browse_torznab_fallback(
     client: httpx.AsyncClient | None = None,
     categories: list[str] | None = None,
     search_deadline: float | None = None,
+    settings: Settings | None = None,
 ) -> list[dict[str, Any]]:
     try:
         return await _fetch_torznab_results_from_jackett(
@@ -57,10 +58,11 @@ async def _fetch_browse_torznab_fallback(
             client=client,
             categories=categories,
             search_deadline=search_deadline,
+            settings=settings,
         )
     except TorznabUnsupportedError as exc:
         cache_scope = () if exc.is_function_level else category_scope
-        record_browse_backend_unsupported_in_cache(indexer_id, "torznab", cache_scope)
+        record_browse_backend_unsupported_in_cache(indexer_id, "torznab", cache_scope, settings=settings)
         return []
 
 
@@ -92,9 +94,10 @@ async def _handle_browse_json_status_error(
     categories: list[str] | None,
     search_deadline: float | None,
     force: bool,
+    settings: Settings | None = None,
 ) -> list[dict[str, Any]]:
     json_scope = () if exc.response.status_code == 501 else category_scope
-    record_browse_backend_unsupported_in_cache(indexer_id, "json", json_scope)
+    record_browse_backend_unsupported_in_cache(indexer_id, "json", json_scope, settings=settings)
     if not force and is_browse_backend_unsupported_in_cache(indexer_id, "torznab", category_scope):
         return []
     logger.info(
@@ -109,6 +112,7 @@ async def _handle_browse_json_status_error(
         client=client,
         categories=categories,
         search_deadline=search_deadline,
+        settings=settings,
     )
 
 
@@ -121,6 +125,7 @@ async def _fetch_results_from_jackett(
     *,
     search_deadline: float | None = None,
     force: bool = False,
+    settings: Settings | None = None,
 ) -> list[dict[str, Any]]:
     """
     Fetch results from the Jackett API for a single indexer with bounded retries,
@@ -147,9 +152,10 @@ async def _fetch_results_from_jackett(
             client=client,
             categories=categories,
             search_deadline=search_deadline,
+            settings=settings,
         )
 
-    current_settings = get_settings()
+    current_settings = settings or get_settings()
     base_url = current_settings.JACKETT_API_URL.rstrip("/")
     cookie = jackett_cookie.strip()
     url = f"{base_url}/api/v2.0/indexers/{indexer_id.strip()}/results"
@@ -159,7 +165,7 @@ async def _fetch_results_from_jackett(
     if categories:
         params["Category[]"] = list(categories)
     headers = _build_jackett_headers(cookie)
-    semaphore = get_indexer_semaphore()
+    semaphore = get_indexer_semaphore(settings=current_settings)
 
     async def _attempt(
         active_client: httpx.AsyncClient,
@@ -175,6 +181,7 @@ async def _fetch_results_from_jackett(
             timeout=attempt_timeout,
             semaphore=semaphore,
             budget=budget,
+            settings=current_settings,
         )
 
     try:
@@ -197,6 +204,7 @@ async def _fetch_results_from_jackett(
                 categories=categories,
                 search_deadline=search_deadline,
                 force=force,
+                settings=current_settings,
             )
         raise
 
@@ -211,6 +219,7 @@ async def _fetch_structured_with_fallback(
     categories: list[str] | None = None,
     capabilities_snapshot: dict[str, IndexerSearchCapabilities] | None = None,
     search_deadline: float | None = None,
+    settings: Settings | None = None,
 ) -> list[dict[str, Any]]:
     """
     Dispatch a structured search to Torznab XML when supported, falling back gracefully to
@@ -241,10 +250,11 @@ async def _fetch_structured_with_fallback(
                 client=client,
                 categories=categories,
                 search_deadline=search_deadline,
+                settings=settings,
             )
         except TorznabUnsupportedError as exc:
             cache_scope = () if exc.is_function_level else param_scope
-            record_torznab_unsupported_in_cache(indexer_id, torznab_func, cache_scope)
+            record_torznab_unsupported_in_cache(indexer_id, torznab_func, cache_scope, settings=settings)
             logger.info(
                 "Torznab structured query unsupported by indexer %r; falling back to JSON text search",
                 indexer_id,
@@ -258,6 +268,7 @@ async def _fetch_structured_with_fallback(
     fallback_query = synthesize_fallback_text_query(query, structured)
     if not fallback_query:
         return []
+    extra_settings: dict[str, Any] = {"settings": settings} if settings is not None else {}
     if categories:
         return await _fetch_results_from_jackett(
             indexer_id,
@@ -266,6 +277,7 @@ async def _fetch_structured_with_fallback(
             client=client,
             categories=categories,
             search_deadline=search_deadline,
+            **extra_settings,
         )
     return await _fetch_results_from_jackett(
         indexer_id,
@@ -273,4 +285,5 @@ async def _fetch_structured_with_fallback(
         jackett_cookie,
         client=client,
         search_deadline=search_deadline,
+        **extra_settings,
     )

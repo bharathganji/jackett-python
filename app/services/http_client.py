@@ -6,7 +6,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from app.config import get_settings
+from app.config import Settings, get_settings
 
 _APIKEY_PARAM_RE = re.compile(r"(?i)(apikey=)([^&\s'\"]+)")
 _http_client: httpx.AsyncClient | None = None
@@ -68,11 +68,11 @@ def is_secure_url(url: str) -> bool:
     return "." not in hostname
 
 
-def init_http_client() -> httpx.AsyncClient:
+def init_http_client(settings: Settings | None = None) -> httpx.AsyncClient:
     """Initialize the shared pooled httpx.AsyncClient and isolated torrent proxy client."""
     global _http_client, _torrent_proxy_client
 
-    current_settings = get_settings()
+    current_settings = settings or get_settings()
     limits = httpx.Limits(
         max_connections=current_settings.HTTP_MAX_CONNECTIONS,
         max_keepalive_connections=current_settings.HTTP_MAX_KEEPALIVE_CONNECTIONS,

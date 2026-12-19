@@ -11,6 +11,7 @@ from app.services.download_clients.config import (
     get_configured_clients,
     resolve_default_client_id,
 )
+from app.services.download_clients.mutations import _validate_action_hashes as _validate_action_hashes
 from app.services.download_clients.qbittorrent import (
     _list_qb_torrents_json,
     _list_qb_torrents_with_telemetry,
@@ -126,6 +127,7 @@ def _validate_send_items(
 
         explicit_hash = validate_infohash(item.info_hash) if item.info_hash else None
         resolved_hash = explicit_hash or extract_magnet_infohash(magnet_uri)
+        unwanted_indices = _validate_item_unwanted_indices(item.unwanted_file_indices, index)
 
         validated.append(
             _ValidatedItem(
@@ -139,9 +141,25 @@ def _validate_send_items(
                 tags=resolved_tags,
                 paused=resolved_paused,
                 save_path=resolved_save_path,
+                unwanted_file_indices=unwanted_indices,
             )
         )
     return validated
+
+
+def _validate_item_unwanted_indices(raw_indices: list[int] | None, item_index: int) -> tuple[int, ...] | None:
+    if not raw_indices:
+        return None
+    seen: set[int] = set()
+    normalized: list[int] = []
+    for entry in raw_indices:
+        if isinstance(entry, bool) or not isinstance(entry, int) or entry < 0:
+            raise DownloadItemValidationError(f"Item {item_index}: unwanted_file_indices must be non-negative integers")
+        if entry in seen:
+            raise DownloadItemValidationError(f"Item {item_index}: duplicate index {entry} in unwanted_file_indices")
+        seen.add(entry)
+        normalized.append(entry)
+    return tuple(normalized)
 
 
 async def send_to_download_client(
@@ -287,27 +305,12 @@ async def set_download_speed_limit(
         raise DownloadClientUpstreamError(f"Failed to connect to {target.name}", status_code=502) from exc
 
 
-def _validate_action_hashes(raw_hashes: list[str]) -> list[str]:
-    normalized: list[str] = []
-    seen: set[str] = set()
-    for raw in raw_hashes:
-        valid = validate_infohash(raw)
-        if valid is None:
-            raise DownloadItemValidationError("Invalid torrent info_hash in hashes list")
-        if valid not in seen:
-            seen.add(valid)
-            normalized.append(valid)
-    if not normalized:
-        raise DownloadItemValidationError("At least one valid torrent info_hash is required")
-    return normalized
-
-
 async def perform_download_torrent_action(
     request: DownloadTorrentActionRequest,
     *,
     settings: Settings | None = None,
 ) -> DownloadTorrentActionResponse:
-    """Pause, resume, or remove one or more torrents in the target download client."""
+    """Pause, resume, recheck, remove, reannounce, reprioritize, or toggle sequential mode on queued torrents."""
     current = settings or get_settings()
     target = _resolve_target_client(request.client_id, current)
     validated_hashes = _validate_action_hashes(request.hashes)
@@ -324,7 +327,7 @@ async def perform_download_torrent_action(
             hashes=validated_hashes,
             success=True,
         )
-    except (DownloadClientConfigError, DownloadClientUpstreamError):
+    except (DownloadClientConfigError, DownloadClientUpstreamError, DownloadItemValidationError):
         raise
     except (httpx.TimeoutException, TimeoutError) as exc:
         raise DownloadClientUpstreamError(f"Timeout connecting to {target.name}", status_code=504) from exc

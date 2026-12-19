@@ -29,6 +29,7 @@ class _PreparedQbItem:
     data: dict[str, str] | None = None
     files: dict[str, tuple[str, bytes, str]] | None = None
     resolved_hash: str | None = None
+    requested_paused: bool = False
     early_result: DownloadItemResult | None = None
 
 
@@ -61,10 +62,17 @@ def _prepare_ready_magnet_item(
     item_category = item.category if item.category is not None else category
     item_tags = list(item.tags) if item.tags is not None else tags
     item_paused = item.paused if item.paused is not None else paused
+    effective_paused = True if item.unwanted_file_indices else item_paused
     item_save_path = item.save_path if item.save_path is not None else save_path
-    data = _build_qb_form_data(item_category, item_tags, item_paused, item_save_path)
+    data = _build_qb_form_data(item_category, item_tags, effective_paused, item_save_path)
     data["urls"] = item.magnet_uri
-    return _PreparedQbItem(item=item, data=data, files=None, resolved_hash=item.info_hash)
+    return _PreparedQbItem(
+        item=item,
+        data=data,
+        files=None,
+        resolved_hash=item.info_hash,
+        requested_paused=item_paused,
+    )
 
 
 async def _prepare_qb_payload(
@@ -130,11 +138,18 @@ async def _prepare_single_qb_item(
             item_category = item.category if item.category is not None else category
             item_tags = list(item.tags) if item.tags is not None else tags
             item_paused = item.paused if item.paused is not None else paused
+            effective_paused = True if item.unwanted_file_indices else item_paused
             item_save_path = item.save_path if item.save_path is not None else save_path
             data, files, resolved_hash = await _prepare_qb_payload(
-                item, item_category, item_tags, item_paused, item_save_path, settings, fetch_timeout
+                item, item_category, item_tags, effective_paused, item_save_path, settings, fetch_timeout
             )
-            return _PreparedQbItem(item=item, data=data, files=files, resolved_hash=resolved_hash)
+            return _PreparedQbItem(
+                item=item,
+                data=data,
+                files=files,
+                resolved_hash=resolved_hash,
+                requested_paused=item_paused,
+            )
         except (TorrentUrlValidationError, TorrentTooLargeError, TorrentTimeoutError, TorrentFetchError) as exc:
             return _PreparedQbItem(item=item, early_result=_failed_item(item, str(exc)))
         except Exception as exc:  # noqa: BLE001

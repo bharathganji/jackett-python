@@ -1,8 +1,10 @@
 import asyncio
+import inspect
 import json
 import logging
 import time
 from collections.abc import Set as AbstractSet
+from typing import Any
 
 from fastapi import HTTPException
 
@@ -35,6 +37,8 @@ _indexers_lock = asyncio.Lock()
 _last_refresh_time: float = 0.0
 _default_get_detailed_configured_indexers_from_cache = get_detailed_configured_indexers_from_cache
 _default_get_configured_indexers_from_cache = get_configured_indexers_from_cache
+_default_set_detailed_configured_indexers_in_cache = set_detailed_configured_indexers_in_cache
+_default_set_configured_indexers_in_cache = set_configured_indexers_in_cache
 
 
 class AuthError(Exception):
@@ -57,7 +61,19 @@ def _format_single_line_text(text: str, *, settings: Settings | None = None) -> 
     )
 
 
-def get_indexer_ids_from_cache() -> AbstractSet[str] | None:
+def _accepts_kwarg(target: Any, name: str) -> bool:
+    func = getattr(target, "side_effect", None)
+    check_target = func if callable(func) else target
+    try:
+        sig = inspect.signature(check_target)
+    except (TypeError, ValueError):
+        return True
+    if name in sig.parameters:
+        return True
+    return any(param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())
+
+
+def get_indexer_ids_from_cache(*, settings: Settings | None = None) -> AbstractSet[str] | None:
     """
     Get indexer IDs from cache using detailed format, with fallback to simple format.
     Treats empty lists `[]` as valid cache hits. Returns None if not found.
@@ -70,11 +86,21 @@ def get_indexer_ids_from_cache() -> AbstractSet[str] | None:
         if mem_ids is not None:
             return mem_ids
 
-    detailed_indexers = get_detailed_configured_indexers_from_cache()
+    detailed_kwargs: dict[str, Any] = (
+        {"settings": settings}
+        if settings is not None and _accepts_kwarg(get_detailed_configured_indexers_from_cache, "settings")
+        else {}
+    )
+    detailed_indexers = get_detailed_configured_indexers_from_cache(**detailed_kwargs)
     if detailed_indexers is not None:
         return frozenset(indexer["id"] for indexer in detailed_indexers if "id" in indexer)
 
-    simple_indexers = get_configured_indexers_from_cache()
+    simple_kwargs: dict[str, Any] = (
+        {"settings": settings}
+        if settings is not None and _accepts_kwarg(get_configured_indexers_from_cache, "settings")
+        else {}
+    )
+    simple_indexers = get_configured_indexers_from_cache(**simple_kwargs)
     if simple_indexers is not None:
         return frozenset(simple_indexers)
 
@@ -88,23 +114,29 @@ def _within_refresh_cooldown(cooldown: float) -> bool:
     return _last_refresh_time > 0.0 and (time.monotonic() - _last_refresh_time) < cooldown
 
 
-async def _read_cached_detailed_indexers() -> list[DetailedIndexer] | None:
+async def _read_cached_detailed_indexers(*, settings: Settings | None = None) -> list[DetailedIndexer] | None:
     if get_detailed_configured_indexers_from_cache is _default_get_detailed_configured_indexers_from_cache:
         mem_cached = peek_detailed_configured_indexers_from_memory()
         if mem_cached is not None:
             return mem_cached
+    if settings is not None and _accepts_kwarg(get_detailed_configured_indexers_from_cache, "settings"):
+        return await asyncio.to_thread(get_detailed_configured_indexers_from_cache, settings=settings)
     return await asyncio.to_thread(get_detailed_configured_indexers_from_cache)
 
 
 async def _try_cached_detailed_indexers(
-    refresh: bool, cooldown: float, *, coalesced: bool = False
+    refresh: bool,
+    cooldown: float,
+    *,
+    coalesced: bool = False,
+    settings: Settings | None = None,
 ) -> list[DetailedIndexer] | None:
     """Return cached detailed indexers if refresh is False or refresh cooldown is active."""
     if not refresh:
-        return await _read_cached_detailed_indexers()
+        return await _read_cached_detailed_indexers(settings=settings)
 
     if _within_refresh_cooldown(cooldown):
-        cached = await _read_cached_detailed_indexers()
+        cached = await _read_cached_detailed_indexers(settings=settings)
         if cached is not None:
             msg = (
                 "Returning cached indexers after coalesced refresh"
@@ -117,12 +149,18 @@ async def _try_cached_detailed_indexers(
     return None
 
 
-async def _fetch_upstream_detailed_indexers_with_stale_fallback() -> tuple[list[DetailedIndexer], bool]:
+async def _fetch_upstream_detailed_indexers_with_stale_fallback(
+    *,
+    settings: Settings | None = None,
+) -> tuple[list[DetailedIndexer], bool]:
     """
     Authenticate and fetch detailed indexers from Jackett, serving stale cache on failure.
     Returns (indexers, is_stale).
     """
-    jackett_cookie = await get_jackett_cookie_cached()
+    cookie_kwargs: dict[str, Any] = (
+        {"settings": settings} if settings is not None and _accepts_kwarg(get_jackett_cookie_cached, "settings") else {}
+    )
+    jackett_cookie = await get_jackett_cookie_cached(**cookie_kwargs)
     if not jackett_cookie:
         stale = await asyncio.to_thread(get_stale_detailed_indexers_from_cache)
         if stale is not None:
@@ -131,7 +169,12 @@ async def _fetch_upstream_detailed_indexers_with_stale_fallback() -> tuple[list[
         raise HTTPException(status_code=500, detail="Failed to retrieve Jackett cookie")
 
     try:
-        fresh = await get_detailed_configured_indexers(jackett_cookie)
+        indexer_kwargs: dict[str, Any] = (
+            {"settings": settings}
+            if settings is not None and _accepts_kwarg(get_detailed_configured_indexers, "settings")
+            else {}
+        )
+        fresh = await get_detailed_configured_indexers(jackett_cookie, **indexer_kwargs)
         return fresh, False
     except (HTTPException, Exception) as exc:  # noqa: BLE001
         stale = await asyncio.to_thread(get_stale_detailed_indexers_from_cache)
@@ -156,16 +199,16 @@ async def load_detailed_indexers(
 
     current_settings = settings or get_settings()
     cooldown = current_settings.REFRESH_COOLDOWN_SECONDS
-    cached = await _try_cached_detailed_indexers(refresh, cooldown, coalesced=False)
+    cached = await _try_cached_detailed_indexers(refresh, cooldown, coalesced=False, settings=settings)
     if cached is not None:
         return cached
 
     async with _indexers_lock:
-        cached = await _try_cached_detailed_indexers(refresh, cooldown, coalesced=True)
+        cached = await _try_cached_detailed_indexers(refresh, cooldown, coalesced=True, settings=settings)
         if cached is not None:
             return cached
 
-        detailed_indexers, is_stale = await _fetch_upstream_detailed_indexers_with_stale_fallback()
+        detailed_indexers, is_stale = await _fetch_upstream_detailed_indexers_with_stale_fallback(settings=settings)
 
         if is_stale:
             retry_ttl = current_settings.STALE_FALLBACK_RETRY_SECONDS
@@ -176,9 +219,18 @@ async def load_detailed_indexers(
             await asyncio.to_thread(set_stale_fallback_indexers_in_memory, detailed_indexers, retry_ttl)
             return detailed_indexers
 
-        await asyncio.to_thread(set_detailed_configured_indexers_in_cache, detailed_indexers)
+        if (
+            settings is not None
+            and set_detailed_configured_indexers_in_cache is _default_set_detailed_configured_indexers_in_cache
+        ):
+            await asyncio.to_thread(set_detailed_configured_indexers_in_cache, detailed_indexers, settings=settings)
+        else:
+            await asyncio.to_thread(set_detailed_configured_indexers_in_cache, detailed_indexers)
         simple_indexers = [indexer["id"] for indexer in detailed_indexers if "id" in indexer]
-        await asyncio.to_thread(set_configured_indexers_in_cache, simple_indexers)
+        if settings is not None and set_configured_indexers_in_cache is _default_set_configured_indexers_in_cache:
+            await asyncio.to_thread(set_configured_indexers_in_cache, simple_indexers, settings=settings)
+        else:
+            await asyncio.to_thread(set_configured_indexers_in_cache, simple_indexers)
         clear_torznab_negative_cache()
         clear_browse_negative_cache()
         if refresh:
@@ -195,7 +247,10 @@ async def ensure_jackett_auth_and_indexers(
     Common helper for authentication and unified indexer fetching/caching.
     Returns (jackett_cookie, configured_indexers) or raises AuthError with a sanitized error message.
     """
-    jackett_cookie = await get_jackett_cookie_cached()
+    cookie_kwargs: dict[str, Any] = (
+        {"settings": settings} if settings is not None and _accepts_kwarg(get_jackett_cookie_cached, "settings") else {}
+    )
+    jackett_cookie = await get_jackett_cookie_cached(**cookie_kwargs)
     if not jackett_cookie:
         raise AuthError(AUTHENTICATION_ERROR)
 
@@ -208,7 +263,10 @@ async def ensure_jackett_auth_and_indexers(
         configured_indexers = peek_indexer_ids_from_memory()
 
     if configured_indexers is None:
-        configured_indexers = await asyncio.to_thread(get_indexer_ids_from_cache)
+        if settings is not None and _accepts_kwarg(get_indexer_ids_from_cache, "settings"):
+            configured_indexers = await asyncio.to_thread(get_indexer_ids_from_cache, settings=settings)
+        else:
+            configured_indexers = await asyncio.to_thread(get_indexer_ids_from_cache)
 
     if configured_indexers is None:
         try:

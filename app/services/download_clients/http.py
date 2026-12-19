@@ -6,7 +6,7 @@ from typing import Any
 
 import httpx
 
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.services.download_clients.schemas import (
     ClientType,
     DownloadItemResult,
@@ -31,8 +31,8 @@ def _create_download_http_client(timeout: float) -> httpx.AsyncClient:
 _default_create_download_http_client = _create_download_http_client
 
 
-def _build_pooled_client() -> httpx.AsyncClient:
-    current = get_settings()
+def _build_pooled_client(settings: Settings | None = None) -> httpx.AsyncClient:
+    current = settings or get_settings()
     limits = httpx.Limits(
         max_connections=current.HTTP_MAX_CONNECTIONS,
         max_keepalive_connections=current.HTTP_MAX_KEEPALIVE_CONNECTIONS,
@@ -45,13 +45,17 @@ def _build_pooled_client() -> httpx.AsyncClient:
     )
 
 
-def init_download_http_client(client_type: ClientType | None = None) -> httpx.AsyncClient:
+def init_download_http_client(
+    client_type: ClientType | None = None,
+    *,
+    settings: Settings | None = None,
+) -> httpx.AsyncClient:
     """Initialize isolated pooled httpx.AsyncClient instances per download client type."""
     target_types: tuple[ClientType, ...] = (client_type,) if client_type is not None else _CLIENT_TYPES
     for ctype in target_types:
         existing = _download_http_clients.get(ctype)
         if existing is None or existing.is_closed:
-            _download_http_clients[ctype] = _build_pooled_client()
+            _download_http_clients[ctype] = _build_pooled_client(settings=settings)
     return _download_http_clients[client_type or "qbittorrent"]
 
 

@@ -2,11 +2,12 @@ import logging
 import os
 import threading
 import time
+from collections import OrderedDict
 from typing import Any, NotRequired, TypedDict
 
 from diskcache import Cache
 
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.services.torznab import IndexerSearchCapabilities
 
 logger = logging.getLogger(__name__)
@@ -52,9 +53,9 @@ _indexer_capabilities_map: dict[str, IndexerSearchCapabilities] = {}
 # Derived immutable set of indexer IDs synchronized with CACHE_KEY_DETAILED
 _indexer_ids_set: frozenset[str] = frozenset()
 # In-memory negative Torznab cache: (indexer_id, torznab_func, param_scope) -> expires_at_monotonic
-_torznab_negative_cache: dict[tuple[str, str, tuple[str, ...]], float] = {}
+_torznab_negative_cache: OrderedDict[tuple[str, str, tuple[str, ...]], float] = OrderedDict()
 # In-memory negative queryless browse cache: (indexer_id, backend, category_scope) -> expires_at_monotonic
-_browse_negative_cache: dict[tuple[str, str, tuple[str, ...]], float] = {}
+_browse_negative_cache: OrderedDict[tuple[str, str, tuple[str, ...]], float] = OrderedDict()
 # Stale fallback copy of detailed indexers for transient upstream failures
 _stale_detailed_indexers: list[DetailedIndexer] | None = None
 
@@ -86,9 +87,10 @@ def _clear_detailed_derived_state_locked() -> None:
     _indexer_ids_set = frozenset()
 
 
-def _resolve_cache_dir() -> str:
+def _resolve_cache_dir(settings: Settings | None = None) -> str:
     """Resolve diskcache directory lazily from Settings.CACHE_DIR with fallback to module CACHE_DIR."""
-    configured = get_settings().CACHE_DIR.strip()
+    current = settings or get_settings()
+    configured = current.CACHE_DIR.strip()
     return configured if configured else CACHE_DIR
 
 
@@ -136,7 +138,7 @@ def _tighten_cache_files_permissions(cache_dir: str) -> None:
         logger.warning(f"Could not inspect cache directory permissions: {type(e).__name__}")
 
 
-def _get_disk_cache() -> Any | None:
+def _get_disk_cache(settings: Settings | None = None) -> Any | None:
     """
     Lazily initialize diskcache.Cache on first use with owner-only permissions.
     Respects explicit test overrides (including None) on the module-level `cache` attribute.
@@ -150,7 +152,7 @@ def _get_disk_cache() -> Any | None:
         if cache is not _UNSET:
             return cache
 
-        cache_dir = _resolve_cache_dir()
+        cache_dir = _resolve_cache_dir(settings=settings)
         try:
             os.makedirs(cache_dir, mode=0o700, exist_ok=True)
             _tighten_path_permissions(cache_dir, 0o700)
@@ -209,7 +211,7 @@ def reset_cache_state(reset_disk_cache: bool = False) -> None:
             cache = _UNSET
 
 
-def get_configured_indexers_from_cache() -> list[str] | None:
+def get_configured_indexers_from_cache(*, settings: Settings | None = None) -> list[str] | None:
     """
     Loads configured indexers from in-memory TTL cache first, falling back to diskcache on miss or expiry.
     Treats empty lists `[]` as valid cache hits and preserves remaining TTL from diskcache.
@@ -224,7 +226,7 @@ def get_configured_indexers_from_cache() -> list[str] | None:
                 return list(cached_val)
             _indexer_memory_cache.pop(CACHE_KEY, None)
 
-    disk_cache = _get_disk_cache()
+    disk_cache = _get_disk_cache(settings=settings)
     if disk_cache is None:
         logger.debug("Cache not available")
         return None
@@ -242,7 +244,7 @@ def get_configured_indexers_from_cache() -> list[str] | None:
         return None
 
 
-def set_configured_indexers_in_cache(indexers: list[str]) -> bool:
+def set_configured_indexers_in_cache(indexers: list[str], *, settings: Settings | None = None) -> bool:
     """
     Saves configured indexers to in-memory TTL cache first, with best-effort diskcache persistence.
     Returns True if the in-memory write succeeded, False on invalid input.
@@ -254,7 +256,7 @@ def set_configured_indexers_in_cache(indexers: list[str]) -> bool:
     with _cache_lock:
         _indexer_memory_cache[CACHE_KEY] = (list(indexers), time.monotonic() + CACHE_DURATION)
 
-    disk_cache = _get_disk_cache()
+    disk_cache = _get_disk_cache(settings=settings)
     if disk_cache is None:
         logger.debug("Disk cache not available for writing; kept in-memory cache")
         return True
@@ -330,7 +332,7 @@ def peek_all_indexer_search_capabilities_from_memory() -> dict[str, IndexerSearc
         return None
 
 
-def get_detailed_configured_indexers_from_cache() -> list[DetailedIndexer] | None:
+def get_detailed_configured_indexers_from_cache(*, settings: Settings | None = None) -> list[DetailedIndexer] | None:
     """
     Loads detailed configured indexers from in-memory TTL cache first, falling back to diskcache on miss or expiry.
     Treats empty lists `[]` as valid cache hits and preserves remaining TTL from diskcache.
@@ -342,7 +344,7 @@ def get_detailed_configured_indexers_from_cache() -> list[DetailedIndexer] | Non
     if mem_cached is not None:
         return mem_cached
 
-    disk_cache = _get_disk_cache()
+    disk_cache = _get_disk_cache(settings=settings)
     if disk_cache is None:
         logger.warning("Cache not available for detailed indexers")
         return None
@@ -367,7 +369,11 @@ def get_detailed_configured_indexers_from_cache() -> list[DetailedIndexer] | Non
         return None
 
 
-def set_detailed_configured_indexers_in_cache(indexers: list[DetailedIndexer]) -> bool:
+def set_detailed_configured_indexers_in_cache(
+    indexers: list[DetailedIndexer],
+    *,
+    settings: Settings | None = None,
+) -> bool:
     """
     Saves detailed configured indexers to in-memory TTL cache and stale fallback first,
     with best-effort diskcache persistence.
@@ -398,7 +404,7 @@ def set_detailed_configured_indexers_in_cache(indexers: list[DetailedIndexer]) -
         if indexers:
             _stale_detailed_indexers = list(indexers)
 
-    disk_cache = _get_disk_cache()
+    disk_cache = _get_disk_cache(settings=settings)
     if disk_cache is None:
         logger.warning("Disk cache not available for writing detailed indexers; kept in-memory cache")
         return True
@@ -446,26 +452,60 @@ def get_indexer_search_capabilities_from_cache(indexer_id: str) -> IndexerSearch
         return _indexer_capabilities_map.get(indexer_id)
 
 
+_NegativeCacheKey = tuple[str, str, tuple[str, ...]]
+
+
+def _is_negative_cached(
+    store: OrderedDict[_NegativeCacheKey, float],
+    keys_to_check: list[_NegativeCacheKey],
+) -> bool:
+    now = time.monotonic()
+    with _cache_lock:
+        for key in keys_to_check:
+            expires_at = store.get(key)
+            if expires_at is None:
+                continue
+            if now < expires_at:
+                store.move_to_end(key)
+                return True
+            store.pop(key, None)
+    return False
+
+
+def _record_negative_cache_entry(
+    store: OrderedDict[_NegativeCacheKey, float],
+    key: _NegativeCacheKey,
+    *,
+    ttl_seconds: float | None = None,
+    settings: Settings | None = None,
+) -> None:
+    current = settings or get_settings()
+    ttl = current.TORZNAB_UNSUPPORTED_CACHE_TTL_SECONDS if ttl_seconds is None else ttl_seconds
+    max_entries = current.NEGATIVE_CACHE_MAX_ENTRIES
+    if ttl <= 0.0 or max_entries <= 0:
+        return
+
+    now = time.monotonic()
+    with _cache_lock:
+        expired_keys = [k for k, exp in store.items() if exp <= now]
+        for expired_key in expired_keys:
+            store.pop(expired_key, None)
+        store[key] = now + ttl
+        store.move_to_end(key)
+        while len(store) > max_entries:
+            store.popitem(last=False)
+
+
 def is_torznab_query_unsupported_in_cache(
     indexer_id: str,
     torznab_func: str,
     param_scope: tuple[str, ...],
 ) -> bool:
     """Check whether a Torznab function or parameter scope is negatively cached for indexer_id."""
-    now = time.monotonic()
-    keys_to_check: list[tuple[str, str, tuple[str, ...]]] = [(indexer_id, torznab_func, ())]
+    keys_to_check: list[_NegativeCacheKey] = [(indexer_id, torznab_func, ())]
     if param_scope:
         keys_to_check.append((indexer_id, torznab_func, param_scope))
-
-    with _cache_lock:
-        for key in keys_to_check:
-            expires_at = _torznab_negative_cache.get(key)
-            if expires_at is None:
-                continue
-            if now < expires_at:
-                return True
-            _torznab_negative_cache.pop(key, None)
-    return False
+    return _is_negative_cached(_torznab_negative_cache, keys_to_check)
 
 
 def record_torznab_unsupported_in_cache(
@@ -473,13 +513,16 @@ def record_torznab_unsupported_in_cache(
     torznab_func: str,
     param_scope: tuple[str, ...],
     ttl_seconds: float | None = None,
+    *,
+    settings: Settings | None = None,
 ) -> None:
-    """Record a Torznab function or parameter-scope rejection in memory with a monotonic TTL."""
-    ttl = get_settings().TORZNAB_UNSUPPORTED_CACHE_TTL_SECONDS if ttl_seconds is None else ttl_seconds
-    if ttl <= 0.0:
-        return
-    with _cache_lock:
-        _torznab_negative_cache[(indexer_id, torznab_func, param_scope)] = time.monotonic() + ttl
+    """Record a Torznab function or parameter-scope rejection in memory with a monotonic TTL and LRU bound."""
+    _record_negative_cache_entry(
+        _torznab_negative_cache,
+        (indexer_id, torznab_func, param_scope),
+        ttl_seconds=ttl_seconds,
+        settings=settings,
+    )
 
 
 def clear_torznab_negative_cache() -> None:
@@ -494,20 +537,10 @@ def is_browse_backend_unsupported_in_cache(
     category_scope: tuple[str, ...],
 ) -> bool:
     """Check whether queryless browse is negatively cached for (indexer_id, backend, category_scope)."""
-    now = time.monotonic()
-    keys_to_check: list[tuple[str, str, tuple[str, ...]]] = [(indexer_id, backend, ())]
+    keys_to_check: list[_NegativeCacheKey] = [(indexer_id, backend, ())]
     if category_scope:
         keys_to_check.append((indexer_id, backend, category_scope))
-
-    with _cache_lock:
-        for key in keys_to_check:
-            expires_at = _browse_negative_cache.get(key)
-            if expires_at is None:
-                continue
-            if now < expires_at:
-                return True
-            _browse_negative_cache.pop(key, None)
-    return False
+    return _is_negative_cached(_browse_negative_cache, keys_to_check)
 
 
 def record_browse_backend_unsupported_in_cache(
@@ -515,13 +548,16 @@ def record_browse_backend_unsupported_in_cache(
     backend: str,
     category_scope: tuple[str, ...],
     ttl_seconds: float | None = None,
+    *,
+    settings: Settings | None = None,
 ) -> None:
-    """Record a queryless browse rejection in memory with a monotonic TTL."""
-    ttl = get_settings().TORZNAB_UNSUPPORTED_CACHE_TTL_SECONDS if ttl_seconds is None else ttl_seconds
-    if ttl <= 0.0:
-        return
-    with _cache_lock:
-        _browse_negative_cache[(indexer_id, backend, category_scope)] = time.monotonic() + ttl
+    """Record a queryless browse rejection in memory with a monotonic TTL and LRU bound."""
+    _record_negative_cache_entry(
+        _browse_negative_cache,
+        (indexer_id, backend, category_scope),
+        ttl_seconds=ttl_seconds,
+        settings=settings,
+    )
 
 
 def clear_browse_negative_cache() -> None:

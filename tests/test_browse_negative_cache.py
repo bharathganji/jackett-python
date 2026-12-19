@@ -190,6 +190,47 @@ async def test_load_detailed_indexers_clears_browse_negative_cache() -> None:
     assert is_browse_backend_unsupported_in_cache("idx_refresh", "json", ()) is False
 
 
+def test_browse_negative_cache_lru_eviction_sweep_and_zero_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time as time_module
+
+    from app.config import Settings
+    from app.services import cache as cache_module
+
+    now = 2000.0
+    monkeypatch.setattr(time_module, "monotonic", lambda: now)
+
+    bounded = Settings(NEGATIVE_CACHE_MAX_ENTRIES=2)
+    record_browse_backend_unsupported_in_cache("idx_a", "json", ("2000",), ttl_seconds=60.0, settings=bounded)
+    record_browse_backend_unsupported_in_cache("idx_b", "json", ("5000",), ttl_seconds=60.0, settings=bounded)
+
+    # Reading idx_a refreshes its recency so idx_b becomes the least-recently-used key.
+    assert is_browse_backend_unsupported_in_cache("idx_a", "json", ("2000",)) is True
+
+    # Updating an existing key does not grow cache size.
+    record_browse_backend_unsupported_in_cache("idx_a", "json", ("2000",), ttl_seconds=120.0, settings=bounded)
+    assert len(cache_module._browse_negative_cache) == 2
+
+    # Inserting a third key evicts idx_b (LRU) while keeping idx_a and idx_c.
+    record_browse_backend_unsupported_in_cache("idx_c", "json", ("3000",), ttl_seconds=60.0, settings=bounded)
+    assert len(cache_module._browse_negative_cache) == 2
+    assert is_browse_backend_unsupported_in_cache("idx_b", "json", ("5000",)) is False
+    assert is_browse_backend_unsupported_in_cache("idx_a", "json", ("2000",)) is True
+    assert is_browse_backend_unsupported_in_cache("idx_c", "json", ("3000",)) is True
+
+    # Expired entries are swept before enforcing cap so active entries are not evicted.
+    now = 2070.0  # idx_c (exp 2060) expired, idx_a (exp 2120) still active.
+    record_browse_backend_unsupported_in_cache("idx_d", "json", ("4000",), ttl_seconds=60.0, settings=bounded)
+    assert len(cache_module._browse_negative_cache) == 2
+    assert is_browse_backend_unsupported_in_cache("idx_a", "json", ("2000",)) is True
+    assert is_browse_backend_unsupported_in_cache("idx_d", "json", ("4000",)) is True
+
+    # NEGATIVE_CACHE_MAX_ENTRIES=0 disables recording without raising.
+    clear_browse_negative_cache()
+    disabled = Settings(NEGATIVE_CACHE_MAX_ENTRIES=0)
+    record_browse_backend_unsupported_in_cache("idx_zero", "json", (), ttl_seconds=60.0, settings=disabled)
+    assert len(cache_module._browse_negative_cache) == 0
+
+
 # ---------------------------------------------------------------------------
 # Item 5: Propagate Jackett auth & insecure URL errors from indexer test probe
 # ---------------------------------------------------------------------------

@@ -129,7 +129,7 @@ def _summarize_multifile_spans(
     suspicious_files: list[str] = []
     bounded_files: list[dict[str, Any]] = []
 
-    for entry in entries:
+    for file_index, entry in enumerate(entries):
         last_seg = _last_non_empty_segment(payload, entry.path_spans)
         if last_seg is None:
             continue
@@ -149,7 +149,7 @@ def _summarize_multifile_spans(
         if need_bounded or need_suspicious:
             full_path = _join_normalized_path(payload, entry.path_spans)
             if need_bounded:
-                bounded_files.append({"path": full_path, "size": size})
+                bounded_files.append({"index": file_index, "path": full_path, "size": size})
             if need_suspicious:
                 suspicious_files.append(full_path)
 
@@ -173,7 +173,7 @@ def _summarize_single_file(
         size,
         1,
         False,
-        [{"path": name, "size": size}],
+        [{"index": 0, "path": name, "size": size}],
         [{"extension": ext, "count": 1, "size": size}],
         suspicious_files,
     )

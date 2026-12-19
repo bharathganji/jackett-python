@@ -9,29 +9,30 @@ class Settings(BaseSettings):
 
     JACKETT_API_URL: str = ""
     API_KEY: str = ""
-    PORT: int = 9889
+    PORT: int = Field(default=9889, ge=1, le=65535)
     APP_AUTH_TOKEN: str = ""
     CORS_ALLOWED_ORIGINS: str = ""
     CORS_ALLOW_CREDENTIALS: bool = False
     CACHE_DIR: str = ""
-    MAX_CONCURRENT_INDEXERS: int = 10
-    MAX_INDEXER_IDS: int = 100
-    MAX_QUERY_LENGTH: int = 500
-    SEARCH_DEADLINE_SECONDS: float = 120.0
+    MAX_CONCURRENT_INDEXERS: int = Field(default=10, ge=1)
+    MAX_INDEXER_IDS: int = Field(default=100, ge=1)
+    MAX_QUERY_LENGTH: int = Field(default=500, ge=1)
+    SEARCH_DEADLINE_SECONDS: float = Field(default=120.0, gt=0.0, allow_inf_nan=False)
     SSE_KEEPALIVE_INTERVAL_SECONDS: float = Field(default=15.0, ge=0.0)
-    INDEXER_REQUEST_TIMEOUT_SECONDS: float = 30.0
-    INDEXER_TOTAL_TIMEOUT_SECONDS: float = 60.0
-    REFRESH_COOLDOWN_SECONDS: float = 5.0
+    INDEXER_REQUEST_TIMEOUT_SECONDS: float = Field(default=30.0, gt=0.0, allow_inf_nan=False)
+    INDEXER_TOTAL_TIMEOUT_SECONDS: float = Field(default=60.0, gt=0.0, allow_inf_nan=False)
+    REFRESH_COOLDOWN_SECONDS: float = Field(default=5.0, ge=0.0, allow_inf_nan=False)
     STALE_FALLBACK_RETRY_SECONDS: float = Field(default=30.0, ge=0.0)
-    CIRCUIT_BREAKER_FAILURE_THRESHOLD: int = 5
-    CIRCUIT_BREAKER_COOLDOWN_SECONDS: float = 60.0
-    HTTP_MAX_CONNECTIONS: int = 100
-    HTTP_MAX_KEEPALIVE_CONNECTIONS: int = 20
-    RETRY_MAX_ATTEMPTS: int = 2
-    RETRY_BASE_DELAY_SECONDS: float = 0.25
-    AUTH_FAILURE_COOLDOWN_SECONDS: float = 5.0
+    CIRCUIT_BREAKER_FAILURE_THRESHOLD: int = Field(default=5, ge=1)
+    CIRCUIT_BREAKER_COOLDOWN_SECONDS: float = Field(default=60.0, ge=0.0, allow_inf_nan=False)
+    HTTP_MAX_CONNECTIONS: int = Field(default=100, ge=1)
+    HTTP_MAX_KEEPALIVE_CONNECTIONS: int = Field(default=20, ge=0)
+    RETRY_MAX_ATTEMPTS: int = Field(default=2, ge=0)
+    RETRY_BASE_DELAY_SECONDS: float = Field(default=0.25, ge=0.0, allow_inf_nan=False)
+    AUTH_FAILURE_COOLDOWN_SECONDS: float = Field(default=5.0, ge=0.0, allow_inf_nan=False)
     AUTH_LOGIN_TIMEOUT_SECONDS: float = Field(default=30.0, gt=0.0)
     TORZNAB_UNSUPPORTED_CACHE_TTL_SECONDS: float = Field(default=3600.0, ge=0.0)
+    NEGATIVE_CACHE_MAX_ENTRIES: int = Field(default=1024, ge=0)
     TORZNAB_XML_PARSE_WORKERS: int = Field(default=2, ge=0)
     TORZNAB_XML_PROCESS_POOL_MIN_BYTES: int = Field(default=65536, ge=0)
     JACKETT_JSON_PROCESS_POOL_MIN_BYTES: int = Field(default=65536, ge=0)
@@ -52,11 +53,11 @@ class Settings(BaseSettings):
     TRANSMISSION_DEFAULT_PAUSED: bool = False
     DOWNLOAD_CLIENT_DEFAULT: str = ""
     DOWNLOAD_ALLOWED_SAVE_PATHS: str = ""
-    DOWNLOAD_CLIENT_TIMEOUT_SECONDS: float = 15.0
+    DOWNLOAD_CLIENT_TIMEOUT_SECONDS: float = Field(default=15.0, gt=0.0, allow_inf_nan=False)
     DOWNLOAD_BATCH_CONCURRENCY: int = Field(default=5, ge=1)
     DOWNLOAD_BATCH_DEADLINE_SECONDS: float = Field(default=60.0, gt=0.0)
-    TORRENT_PROXY_TIMEOUT_SECONDS: float = 15.0
-    TORRENT_PROXY_MAX_BYTES: int = 10 * 1024 * 1024
+    TORRENT_PROXY_TIMEOUT_SECONDS: float = Field(default=15.0, gt=0.0, allow_inf_nan=False)
+    TORRENT_PROXY_MAX_BYTES: int = Field(default=10 * 1024 * 1024, ge=1)
 
 
 @functools.lru_cache(maxsize=1)
