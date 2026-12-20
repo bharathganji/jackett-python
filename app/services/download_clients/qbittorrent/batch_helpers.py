@@ -1,11 +1,15 @@
 import asyncio
 import json
+import logging
+import time
 from collections.abc import Iterable
 
 import httpx
 
+from app.config import Settings
 from app.services.download_clients.http import _remaining_budget
-from app.services.download_clients.qbittorrent.auth import _qb_get_authed
+from app.services.download_clients.qbittorrent.actions import _qb_post_pause_or_resume
+from app.services.download_clients.qbittorrent.auth import _qb_get_authed, _qb_post_authed
 from app.services.download_clients.qbittorrent.payload import _PreparedQbItem
 from app.services.download_clients.schemas import (
     DownloadItemResult,
@@ -14,7 +18,11 @@ from app.services.download_clients.schemas import (
     _ValidatedItem,
 )
 
+logger = logging.getLogger(__name__)
+
 _QB_HASH_CHUNK_SIZE = 25
+_QB_FILE_PRIO_RETRY_DELAYS = (0.15, 0.3, 0.5, 1.0, 1.5)
+_QB_ROLLBACK_DELETE_TIMEOUT_SECONDS = 3.0
 
 
 async def _qb_fetch_hash_chunk_best_effort(
@@ -166,8 +174,10 @@ def _record_ready_results(
     ready_results: list[DownloadItemResult],
     ready_hash_by_index: dict[int, str],
     results_by_index: dict[int, DownloadItemResult],
+    *,
+    extra_present_hashes: set[str] | None = None,
 ) -> set[str]:
-    queued_hashes: set[str] = set()
+    queued_hashes: set[str] = set(extra_present_hashes) if extra_present_hashes else set()
     for res in ready_results:
         results_by_index[res.index] = res
         if res.status == "queued":
@@ -175,3 +185,110 @@ def _record_ready_results(
             if resolved:
                 queued_hashes.add(resolved)
     return queued_hashes
+
+
+async def _qb_rollback_added_torrent(
+    client: httpx.AsyncClient,
+    cfg: _ConfiguredClient,
+    state: _QbSessionState,
+    info_hash: str,
+) -> bool:
+    """Best-effort delete of a newly added torrent with deleteFiles=false after a post-add failure."""
+    rollback_timeout = _QB_ROLLBACK_DELETE_TIMEOUT_SECONDS
+    rollback_deadline = time.monotonic() + rollback_timeout
+    try:
+        resp = await _qb_post_authed(
+            client,
+            cfg,
+            state,
+            "/api/v2/torrents/delete",
+            {"hashes": info_hash, "deleteFiles": "false"},
+            rollback_timeout,
+            deadline=rollback_deadline,
+        )
+        return resp.status_code == 200
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("qBittorrent rollback delete failed (%s)", type(exc).__name__)
+        return False
+
+
+async def _qb_resume_after_file_selection(
+    client: httpx.AsyncClient,
+    cfg: _ConfiguredClient,
+    state: _QbSessionState,
+    info_hash: str,
+    settings: Settings,
+    deadline: float,
+) -> str | None:
+    resume_timeout = _remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
+    if resume_timeout is None:
+        return "Batch download deadline exceeded"
+    try:
+        resume_resp = await _qb_post_pause_or_resume(client, cfg, state, "resume", info_hash, resume_timeout, deadline)
+    except (TimeoutError, httpx.TimeoutException):
+        return "Batch download deadline exceeded"
+    if resume_resp.status_code != 200:
+        return f"qBittorrent failed to resume torrent after file selection (HTTP {resume_resp.status_code})"
+    return None
+
+
+async def _qb_apply_unwanted_files_after_add(
+    client: httpx.AsyncClient,
+    cfg: _ConfiguredClient,
+    state: _QbSessionState,
+    info_hash: str,
+    unwanted_indices: tuple[int, ...],
+    requested_paused: bool,
+    settings: Settings,
+    deadline: float,
+) -> str | None:
+    payload = {"hash": info_hash, "id": "|".join(str(idx) for idx in unwanted_indices), "priority": "0"}
+    for attempt in range(len(_QB_FILE_PRIO_RETRY_DELAYS) + 1):
+        prio_timeout = _remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
+        if prio_timeout is None:
+            return "Batch download deadline exceeded"
+        try:
+            resp = await _qb_post_authed(
+                client, cfg, state, "/api/v2/torrents/filePrio", payload, prio_timeout, deadline=deadline
+            )
+        except (TimeoutError, httpx.TimeoutException):
+            return "Batch download deadline exceeded"
+        if resp.status_code == 200:
+            break
+        if resp.status_code not in (404, 409) or attempt >= len(_QB_FILE_PRIO_RETRY_DELAYS):
+            return f"qBittorrent failed to apply file selection (HTTP {resp.status_code})"
+        delay = _QB_FILE_PRIO_RETRY_DELAYS[attempt]
+        if deadline - time.monotonic() <= delay:
+            return "Batch download deadline exceeded"
+        await asyncio.sleep(delay)
+
+    if not requested_paused:
+        return await _qb_resume_after_file_selection(client, cfg, state, info_hash, settings, deadline)
+    return None
+
+
+async def _qb_handle_post_add_file_selection(
+    client: httpx.AsyncClient,
+    cfg: _ConfiguredClient,
+    state: _QbSessionState,
+    info_hash: str,
+    unwanted_indices: tuple[int, ...],
+    requested_paused: bool,
+    settings: Settings,
+    deadline: float,
+) -> tuple[str | None, bool]:
+    """Apply file selection post-add and roll back on failure. Returns (error_message, remains_in_client)."""
+    try:
+        prio_err = await _qb_apply_unwanted_files_after_add(
+            client, cfg, state, info_hash, unwanted_indices, requested_paused, settings, deadline
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("qBittorrent post-add file selection failed (%s)", type(exc).__name__)
+        prio_err = "Failed to apply file selection in qBittorrent"
+
+    if prio_err is None:
+        return None, False
+
+    if await _qb_rollback_added_torrent(client, cfg, state, info_hash):
+        return f"{prio_err}; rolled back added torrent", False
+    return f"{prio_err}; rollback failed, torrent remains paused in qBittorrent", True

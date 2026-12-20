@@ -8,12 +8,14 @@ import httpx
 from app.config import Settings
 from app.services.download_clients.http import (
     _acquire_download_http_client,
+    _decode_json_response,
     _failed_item,
     _get_transmission_session_state,
     _remaining_budget,
 )
 from app.services.download_clients.schemas import (
     _TRANSPORT_ERRORS,
+    DownloadClientUpstreamError,
     DownloadItemResult,
     _ConfiguredClient,
     _TransmissionSessionState,
@@ -76,7 +78,7 @@ async def _prepare_transmission_arguments(
 def _parse_transmission_add_response(item: _ValidatedItem, response: httpx.Response) -> DownloadItemResult:
     if response.status_code != 200:
         return _failed_item(item, f"Transmission RPC error (HTTP {response.status_code})")
-    body = response.json()
+    body = _decode_json_response(response, "Invalid torrent submission response from Transmission")
     if isinstance(body, dict) and body.get("result") == "success":
         resp_args = body.get("arguments")
         if isinstance(resp_args, dict) and "torrent-duplicate" in resp_args:
@@ -93,6 +95,8 @@ def _map_transmission_submit_exception(
     abort_event: asyncio.Event,
 ) -> DownloadItemResult:
     if isinstance(exc, (TorrentUrlValidationError, TorrentTooLargeError, TorrentTimeoutError, TorrentFetchError)):
+        return _failed_item(item, str(exc))
+    if isinstance(exc, DownloadClientUpstreamError):
         return _failed_item(item, str(exc))
     if isinstance(exc, _TRANSPORT_ERRORS):
         abort_event.set()

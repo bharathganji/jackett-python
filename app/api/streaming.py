@@ -1,5 +1,4 @@
 import asyncio
-import inspect
 import json
 import logging
 import time
@@ -17,6 +16,7 @@ from app.services.cache import (
     get_all_indexer_search_capabilities_from_cache,
     peek_all_indexer_search_capabilities_from_memory,
 )
+from app.services.compat import _accepts_kwarg
 from app.services.jackett_client import stream_jackett_results_for_indexer
 from app.services.resilience import CircuitBreaker
 from app.services.torznab import IndexerSearchCapabilities, StructuredSearchParams
@@ -86,24 +86,16 @@ def _format_search_complete(payload: SearchCompletePayload) -> str:
     return format_sse_event(encoded, event="search_complete")
 
 
-def _accepts_kwarg(target: Any, name: str) -> bool:
-    """Return True if target (or a mock's callable side_effect) accepts the named keyword argument."""
-    func = getattr(target, "side_effect", None)
-    check_target = func if callable(func) else target
-    try:
-        sig = inspect.signature(check_target)
-    except (TypeError, ValueError):
-        return True
-    if name in sig.parameters:
-        return True
-    return any(param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())
-
-
-async def _load_cached_capabilities_snapshot() -> dict[str, IndexerSearchCapabilities]:
+async def _load_cached_capabilities_snapshot(
+    *,
+    settings: Settings | None = None,
+) -> dict[str, IndexerSearchCapabilities]:
     if get_all_indexer_search_capabilities_from_cache is _default_get_all_indexer_search_capabilities_from_cache:
         mem_caps = peek_all_indexer_search_capabilities_from_memory()
         if mem_caps is not None:
             return mem_caps
+    if settings is not None and _accepts_kwarg(get_all_indexer_search_capabilities_from_cache, "settings"):
+        return await asyncio.to_thread(get_all_indexer_search_capabilities_from_cache, settings=settings)
     return await asyncio.to_thread(get_all_indexer_search_capabilities_from_cache)
 
 
@@ -133,7 +125,7 @@ async def managed_indexer_tasks(
         extra_kwargs["force"] = True
     if structured is not None and structured.is_structured:
         extra_kwargs["structured"] = structured
-        extra_kwargs["capabilities_snapshot"] = await _load_cached_capabilities_snapshot()
+        extra_kwargs["capabilities_snapshot"] = await _load_cached_capabilities_snapshot(settings=settings)
     if search_deadline is not None and _accepts_kwarg(stream_jackett_results_for_indexer, "search_deadline"):
         extra_kwargs["search_deadline"] = search_deadline
     if circuit_breaker is not None and _accepts_kwarg(stream_jackett_results_for_indexer, "circuit_breaker"):

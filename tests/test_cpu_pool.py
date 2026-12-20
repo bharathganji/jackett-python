@@ -281,3 +281,116 @@ async def test_torznab_xml_offloaded_uses_generation_2_recovered_by_another_call
     finally:
         close_torznab_xml_pool()
         assert get_torznab_xml_pool() is None
+
+
+@pytest.mark.asyncio
+async def test_cpu_pool_spawn_failure_during_init_and_lifespan_falls_back_with_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.api import create_app
+
+    monkeypatch.setenv("TORZNAB_XML_PARSE_WORKERS", "2")
+    monkeypatch.setenv("PROCESS_POOL_RECOVERY_COOLDOWN_SECONDS", "10.0")
+    reset_settings_cache()
+    settings = get_settings()
+
+    fresh_pool = MagicMock(spec=ProcessPoolExecutor)
+    now = 500.0
+    create_calls = 0
+
+    def _flaky_create(_workers: int) -> ProcessPoolExecutor:
+        nonlocal create_calls
+        create_calls += 1
+        if create_calls == 1:
+            raise PermissionError("SemLock denied in restricted container")
+        return fresh_pool
+
+    with (
+        patch.object(cpu_pool_module, "_create_process_pool", side_effect=_flaky_create),
+        patch.object(time, "monotonic", side_effect=lambda: now),
+    ):
+        # init_cpu_pool catches PermissionError, enters cooldown, and returns None
+        assert init_cpu_pool(settings) is None
+        assert get_active_cpu_pool() is None
+        assert create_calls == 1
+
+        # During cooldown, run_in_cpu_pool_with_fallback uses thread fallback without retrying spawn
+        assert await run_in_cpu_pool_with_fallback(_square_worker, 11, settings=settings) == 121
+        assert create_calls == 1
+
+        # After cooldown, lazy recreation succeeds
+        now = 515.0
+        recovered, _ = get_cpu_pool(settings)
+        assert recovered is fresh_pool
+        assert create_calls == 2
+
+    close_cpu_pool()
+
+    # Lifespan startup also survives PermissionError cleanly
+    with patch.object(cpu_pool_module, "_create_process_pool", side_effect=PermissionError("no /dev/shm")):
+        with TestClient(create_app(settings=settings)) as client:
+            resp = client.get("/health")
+            assert resp.status_code == 200
+    close_cpu_pool()
+
+
+@pytest.mark.asyncio
+async def test_cpu_pool_first_submit_spawn_failure_falls_back_and_gates_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TORZNAB_XML_PARSE_WORKERS", "2")
+    monkeypatch.setenv("PROCESS_POOL_RECOVERY_COOLDOWN_SECONDS", "10.0")
+    reset_settings_cache()
+    settings = get_settings()
+
+    fake_pool = MagicMock(spec=ProcessPoolExecutor)
+    with patch.object(cpu_pool_module, "_create_process_pool", return_value=fake_pool):
+        assert init_cpu_pool(settings) is fake_pool
+        loop = asyncio.get_running_loop()
+        real_run_in_executor = loop.run_in_executor
+
+        def _oserror_on_submit(executor: object, fn: object, *args: object) -> asyncio.Future[Any]:
+            if executor is fake_pool:
+                raise OSError("fork failed")
+            return real_run_in_executor(executor, fn, *args)  # type: ignore[arg-type]
+
+        with patch.object(loop, "run_in_executor", side_effect=_oserror_on_submit):
+            result = await run_in_cpu_pool_with_fallback(_square_worker, 12, settings=settings)
+
+    assert result == 144
+    fake_pool.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
+    assert get_active_cpu_pool() is None
+    close_cpu_pool()
+
+
+@pytest.mark.asyncio
+async def test_classify_stream_error_and_stream_keep_breaker_closed_on_cpu_pool_execution_error() -> None:
+    from unittest.mock import AsyncMock
+
+    from app.services.cpu_pool import CpuPoolExecutionError
+    from app.services.jackett_client.stream import stream_jackett_results_for_indexer
+    from app.services.resilience import CircuitBreaker
+
+    record_failure, msg = _classify_stream_error(
+        CpuPoolExecutionError("local pool failure"),
+        "idx1",
+        api_key="test-key",
+        base_url="https://jackett.test",
+    )
+    assert record_failure is False
+    assert msg
+
+    cb = CircuitBreaker()
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    with patch(
+        "app.services.jackett_client.stream._fetch_results_from_jackett",
+        new_callable=AsyncMock,
+        side_effect=CpuPoolExecutionError("local pool failure"),
+    ):
+        await stream_jackett_results_for_indexer("idx1", "ubuntu", queue, "cookie", circuit_breaker=cb)
+
+    ev = await queue.get()
+    assert ev["type"] == "indexer_error"
+    assert cb.get_status("idx1")["consecutive_failures"] == 0

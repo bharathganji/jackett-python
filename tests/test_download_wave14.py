@@ -586,3 +586,207 @@ def test_transmission_update_metadata_labels_location_and_capability_checks(monk
         )
         assert old_rpc_resp.status_code == 400
         assert "rpc >= 16" in old_rpc_resp.json()["detail"].lower()
+
+
+def test_send_qbittorrent_rejects_missing_hash_before_add_when_unwanted_files_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reset_download_client_state()
+    settings = Settings(
+        JACKETT_API_URL="https://jackett.test",
+        API_KEY="test-key",
+        APP_AUTH_TOKEN="test-app-auth-token",
+        QBITTORRENT_URL="http://qbittorrent:8080",
+    )
+    add_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal add_calls
+        if request.url.path == "/api/v2/torrents/add":
+            add_calls += 1
+        return httpx.Response(200, text="Ok.")
+
+    async def fake_fetch_torrent(*_args: Any, **_kwargs: Any) -> Any:
+        from types import SimpleNamespace
+
+        # Malformed torrent bytes without valid info_hash so resolved_hash is None
+        return SimpleNamespace(
+            torrent_bytes=b"not-a-valid-bencode",
+            magnet_uri=None,
+            filename="broken.torrent",
+            info_hash=None,
+            info_span=None,
+        )
+
+    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: mock_http)
+    monkeypatch.setattr("app.services.download_clients.qbittorrent.payload.fetch_jackett_torrent", fake_fetch_torrent)
+
+    with _make_client_with_settings(settings) as client:
+        resp = client.post(
+            "/downloads/send",
+            headers=AUTH_HEADERS,
+            json={
+                "client_id": "qbittorrent",
+                "items": [
+                    {
+                        "download_url": "https://jackett.test/dl/broken.torrent",
+                        "unwanted_file_indices": [0],
+                    }
+                ],
+            },
+        )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["failed"] == 1
+    assert body["queued"] == 0
+    assert "info_hash" in body["results"][0]["error"]
+    assert add_calls == 0
+
+
+def test_send_qbittorrent_rolls_back_with_delete_files_false_on_file_prio_exhaustion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reset_download_client_state()
+    settings = Settings(
+        JACKETT_API_URL="https://jackett.test",
+        API_KEY="test-key",
+        APP_AUTH_TOKEN="test-app-auth-token",
+        QBITTORRENT_URL="http://qbittorrent:8080",
+    )
+    delete_payloads: list[dict[str, list[str]]] = []
+    prio_attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal prio_attempts
+        path = request.url.path
+        if path == "/api/v2/torrents/info":
+            return httpx.Response(200, json=[])
+        if path == "/api/v2/torrents/add":
+            return httpx.Response(200, text="Ok.")
+        if path == "/api/v2/torrents/filePrio":
+            prio_attempts += 1
+            return httpx.Response(404 if prio_attempts % 2 else 409, text="Not ready")
+        if path == "/api/v2/torrents/delete":
+            delete_payloads.append(parse_qs(request.content.decode("utf-8")))
+            return httpx.Response(200, text="")
+        return httpx.Response(200, text="")
+
+    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: mock_http)
+    monkeypatch.setattr(
+        "app.services.download_clients.qbittorrent.batch_helpers._QB_FILE_PRIO_RETRY_DELAYS",
+        (0.001, 0.001, 0.001, 0.001, 0.001),
+    )
+
+    with _make_client_with_settings(settings) as client:
+        resp = client.post(
+            "/downloads/send",
+            headers=AUTH_HEADERS,
+            json={
+                "client_id": "qbittorrent",
+                "items": [{"magnet_uri": f"magnet:?xt=urn:btih:{VALID_HASH}", "unwanted_file_indices": [1]}],
+            },
+        )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["failed"] == 1
+    assert body["queued"] == 0
+    assert prio_attempts == 6
+    assert "rolled back added torrent" in body["results"][0]["error"]
+    assert delete_payloads == [{"hashes": [VALID_HASH], "deleteFiles": ["false"]}]
+
+
+def test_send_qbittorrent_rolls_back_on_resume_failure_after_file_prio(monkeypatch: pytest.MonkeyPatch) -> None:
+    reset_download_client_state()
+    settings = Settings(
+        JACKETT_API_URL="https://jackett.test",
+        API_KEY="test-key",
+        APP_AUTH_TOKEN="test-app-auth-token",
+        QBITTORRENT_URL="http://qbittorrent:8080",
+    )
+    delete_payloads: list[dict[str, list[str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/v2/torrents/info":
+            return httpx.Response(200, json=[])
+        if path in ("/api/v2/torrents/add", "/api/v2/torrents/filePrio"):
+            return httpx.Response(200, text="Ok.")
+        if path in ("/api/v2/torrents/start", "/api/v2/torrents/resume"):
+            return httpx.Response(500, text="Internal error")
+        if path == "/api/v2/torrents/delete":
+            delete_payloads.append(parse_qs(request.content.decode("utf-8")))
+            return httpx.Response(200, text="")
+        return httpx.Response(200, text="")
+
+    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: mock_http)
+
+    with _make_client_with_settings(settings) as client:
+        resp = client.post(
+            "/downloads/send",
+            headers=AUTH_HEADERS,
+            json={
+                "client_id": "qbittorrent",
+                "paused": False,
+                "items": [{"magnet_uri": f"magnet:?xt=urn:btih:{VALID_HASH}", "unwanted_file_indices": [0]}],
+            },
+        )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["failed"] == 1
+    assert "failed to resume" in body["results"][0]["error"]
+    assert "rolled back added torrent" in body["results"][0]["error"]
+    assert delete_payloads == [{"hashes": [VALID_HASH], "deleteFiles": ["false"]}]
+
+
+def test_send_qbittorrent_failed_rollback_reports_paused_and_deduplicates_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reset_download_client_state()
+    settings = Settings(
+        JACKETT_API_URL="https://jackett.test",
+        API_KEY="test-key",
+        APP_AUTH_TOKEN="test-app-auth-token",
+        QBITTORRENT_URL="http://qbittorrent:8080",
+    )
+    add_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal add_calls
+        path = request.url.path
+        if path == "/api/v2/torrents/info":
+            return httpx.Response(200, json=[])
+        if path == "/api/v2/torrents/add":
+            add_calls += 1
+            return httpx.Response(200, text="Ok.")
+        if path == "/api/v2/torrents/filePrio":
+            return httpx.Response(500, text="Server error")
+        if path == "/api/v2/torrents/delete":
+            return httpx.Response(503, text="Unavailable")
+        return httpx.Response(200, text="")
+
+    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: mock_http)
+
+    with _make_client_with_settings(settings) as client:
+        resp = client.post(
+            "/downloads/send",
+            headers=AUTH_HEADERS,
+            json={
+                "client_id": "qbittorrent",
+                "items": [
+                    {"magnet_uri": f"magnet:?xt=urn:btih:{VALID_HASH}", "unwanted_file_indices": [0]},
+                    {"magnet_uri": f"magnet:?xt=urn:btih:{VALID_HASH}"},
+                ],
+            },
+        )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert add_calls == 1
+    assert body["failed"] == 1
+    assert body["duplicates"] == 1
+    assert body["results"][0]["status"] == "failed"
+    assert "rollback failed, torrent remains paused in qBittorrent" in body["results"][0]["error"]
+    assert body["results"][1]["status"] == "duplicate"

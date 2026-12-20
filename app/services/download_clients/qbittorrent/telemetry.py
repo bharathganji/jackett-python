@@ -22,7 +22,6 @@ from app.services.download_clients.qbittorrent.sync_state import (
     _decode_sync_payload,
     _encode_torrents_response_json,
     _ensure_cached_sync_json,
-    _parse_qb_sync_maindata_snapshot,
 )
 from app.services.download_clients.schemas import (
     DownloadClientUpstreamError,
@@ -37,10 +36,8 @@ from app.services.download_helpers import (
 )
 
 __all__ = [
-    "_list_qb_torrents",
     "_list_qb_torrents_json",
     "_list_qb_torrents_with_telemetry",
-    "_parse_qb_sync_maindata_snapshot",
 ]
 
 
@@ -220,7 +217,7 @@ async def _run_qb_sync_singleflight(
 ) -> tuple[list[dict[str, Any]], dict[str, Any], bytes | None]:
     state, switched = _get_or_create_qb_session_state(cfg)
     flight = state.sync_flight
-    if flight is None or flight.task.done():
+    if flight is None or flight.task.done() or flight.task.cancelling() > 0:
         task = asyncio.create_task(
             _execute_qb_sync_flight(cfg, state, timeout, clear_cookies=switched, encode_json=encode_json)
         )
@@ -233,11 +230,12 @@ async def _run_qb_sync_singleflight(
             return await asyncio.shield(flight.task)
     finally:
         flight.waiters -= 1
-        if flight.waiters <= 0 and not flight.task.done():
-            flight.task.cancel()
-            await asyncio.gather(flight.task, return_exceptions=True)
+        should_cancel = flight.waiters <= 0 and not flight.task.done()
         if state.sync_flight is flight and (flight.task.done() or flight.waiters <= 0):
             state.sync_flight = None
+        if should_cancel:
+            flight.task.cancel()
+            await asyncio.gather(flight.task, return_exceptions=True)
 
 
 async def _list_qb_torrents_with_telemetry(
@@ -258,8 +256,3 @@ async def _list_qb_torrents_json(
     if len(torrents) >= _QB_JSON_ENCODE_OFFLOAD_MIN_ITEMS:
         return await asyncio.to_thread(_encode_torrents_response_json, cfg.id, torrents, telemetry)
     return _encode_torrents_response_json(cfg.id, torrents, telemetry)
-
-
-async def _list_qb_torrents(cfg: _ConfiguredClient, timeout: float) -> list[dict[str, Any]]:
-    torrents, _ = await _list_qb_torrents_with_telemetry(cfg, timeout)
-    return torrents

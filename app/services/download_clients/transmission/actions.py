@@ -6,6 +6,7 @@ import httpx
 from app.services.download_clients.http import (
     _acquire_download_http_client,
     _acquire_lock_with_deadline,
+    _decode_json_response,
     _get_transmission_session_state,
 )
 from app.services.download_clients.schemas import (
@@ -43,7 +44,7 @@ async def _transmission_set_speed_limit(
                         f"Transmission returned HTTP {get_resp.status_code} while reading speed limit",
                         status_code=502,
                     )
-                get_body = get_resp.json()
+                get_body = _decode_json_response(get_resp, "Invalid speed limit response from Transmission")
                 if not isinstance(get_body, dict) or get_body.get("result") != "success":
                     raise DownloadClientUpstreamError("Transmission rejected session-get request", status_code=502)
                 raw_current = get_body.get("arguments", {}).get("alt-speed-enabled")
@@ -66,7 +67,7 @@ async def _transmission_set_speed_limit(
                     f"Transmission returned HTTP {set_resp.status_code} while setting speed limit",
                     status_code=502,
                 )
-            set_body = set_resp.json()
+            set_body = _decode_json_response(set_resp, "Invalid speed limit update response from Transmission")
             if not isinstance(set_body, dict) or set_body.get("result") != "success":
                 raise DownloadClientUpstreamError("Transmission rejected session-set request", status_code=502)
             return target_enabled
@@ -96,7 +97,7 @@ async def _transmission_rpc_expect_success(
             f"Transmission returned HTTP {response.status_code} for {action_label}",
             status_code=502,
         )
-    body = response.json()
+    body = _decode_json_response(response, f"Invalid {action_label} response from Transmission")
     if not isinstance(body, dict) or body.get("result") != "success":
         raise DownloadClientUpstreamError(f"Transmission rejected {action_label}", status_code=502)
     return body

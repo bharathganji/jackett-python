@@ -19,9 +19,26 @@ _cpu_pool_enabled: bool = False
 _cpu_pool_cooldown_until: float = 0.0
 
 
+class CpuPoolExecutionError(RuntimeError):
+    """Raised when local CPU worker pool execution fails due to an unrecoverable local error."""
+
+
 def _create_process_pool(workers: int) -> ProcessPoolExecutor:
     mp_context = multiprocessing.get_context("spawn")
     return ProcessPoolExecutor(max_workers=workers, mp_context=mp_context)
+
+
+def _enter_spawn_cooldown_locked(current: Settings, exc: Exception, context: str) -> None:
+    global _cpu_pool, _cpu_pool_cooldown_until
+    cooldown = max(0.0, current.PROCESS_POOL_RECOVERY_COOLDOWN_SECONDS)
+    _cpu_pool = None
+    _cpu_pool_cooldown_until = time.monotonic() + cooldown
+    logger.warning(
+        "Failed to %s CPU ProcessPoolExecutor (%s); entering %.1fs cooldown and falling back to threads",
+        context,
+        type(exc).__name__,
+        cooldown,
+    )
 
 
 def init_cpu_pool(settings: Settings | None = None) -> ProcessPoolExecutor | None:
@@ -35,7 +52,11 @@ def init_cpu_pool(settings: Settings | None = None) -> ProcessPoolExecutor | Non
         _cpu_pool_enabled = True
         if _cpu_pool is not None:
             return _cpu_pool
-        _cpu_pool = _create_process_pool(workers)
+        try:
+            _cpu_pool = _create_process_pool(workers)
+        except (OSError, RuntimeError) as exc:
+            _enter_spawn_cooldown_locked(current, exc, "initialize")
+            return None
         _cpu_pool_generation += 1
         _cpu_pool_cooldown_until = 0.0
         return _cpu_pool
@@ -59,7 +80,11 @@ def get_cpu_pool(settings: Settings | None = None) -> tuple[ProcessPoolExecutor 
             return None, _cpu_pool_generation
         if time.monotonic() < _cpu_pool_cooldown_until:
             return None, _cpu_pool_generation
-        _cpu_pool = _create_process_pool(workers)
+        try:
+            _cpu_pool = _create_process_pool(workers)
+        except (OSError, RuntimeError) as exc:
+            _enter_spawn_cooldown_locked(current, exc, "recreate")
+            return None, _cpu_pool_generation
         _cpu_pool_generation += 1
         _cpu_pool_cooldown_until = 0.0
         logger.info("Recreated CPU ProcessPoolExecutor (generation=%d)", _cpu_pool_generation)
@@ -116,15 +141,22 @@ async def run_in_cpu_pool_with_fallback[R](
 ) -> R:
     """
     Execute a CPU-bound picklable function in the shared ProcessPoolExecutor.
-    If the pool is unavailable, in cooldown, or crashes (BrokenProcessPool / RuntimeError),
-    shut down the broken generation once and fall back to asyncio.to_thread for this payload.
+    If the pool is unavailable, in cooldown, or fails to spawn/execute
+    (BrokenProcessPool / OSError / RuntimeError), shut down the broken generation once
+    and fall back to asyncio.to_thread for this payload.
     """
     if pool_override is not None:
         pool: ProcessPoolExecutor | None = pool_override
         generation = _cpu_pool_generation
         managed = pool_override is get_active_cpu_pool()
     else:
-        pool, generation = get_cpu_pool(settings)
+        try:
+            pool, generation = get_cpu_pool(settings)
+        except (OSError, RuntimeError) as exc:
+            logger.warning(
+                "CPU ProcessPoolExecutor lookup failed (%s); falling back to thread execution", type(exc).__name__
+            )
+            return await asyncio.to_thread(fn, *args)
         managed = True
 
     if pool is None:
@@ -133,7 +165,7 @@ async def run_in_cpu_pool_with_fallback[R](
     loop = asyncio.get_running_loop()
     try:
         return await loop.run_in_executor(pool, fn, *args)
-    except (BrokenProcessPool, RuntimeError) as exc:
+    except (BrokenProcessPool, OSError, RuntimeError) as exc:
         logger.warning("CPU ProcessPoolExecutor failed (%s); falling back to thread execution", type(exc).__name__)
         if managed:
             mark_cpu_pool_broken(generation, settings=settings)

@@ -3,14 +3,13 @@ import json
 import logging
 from typing import Any
 
-import httpx
-
 from app.config import Settings, get_settings
 from app.services.download_clients.config import (
     _resolve_target_client,
     get_configured_clients,
     resolve_default_client_id,
 )
+from app.services.download_clients.http import _translate_download_client_errors
 from app.services.download_clients.mutations import _validate_action_hashes as _validate_action_hashes
 from app.services.download_clients.qbittorrent import (
     _list_qb_torrents_json,
@@ -21,9 +20,7 @@ from app.services.download_clients.qbittorrent import (
     _send_batch_qbittorrent,
 )
 from app.services.download_clients.schemas import (
-    DownloadClientConfigError,
     DownloadClientsResponse,
-    DownloadClientUpstreamError,
     DownloadItemRequest,
     DownloadItemValidationError,
     DownloadSendRequest,
@@ -231,19 +228,12 @@ async def list_download_torrents(
     target = _resolve_target_client(client_id, current)
     timeout = current.DOWNLOAD_CLIENT_TIMEOUT_SECONDS
 
-    try:
+    async with _translate_download_client_errors(target.name, "Failed to list torrents from", log=logger):
         if target.type == "qbittorrent":
             torrents, telemetry = await _list_qb_torrents_with_telemetry(target, timeout)
         else:
             torrents, telemetry = await _list_transmission_torrents_with_telemetry(target, timeout)
         return {"client_id": target.id, "torrents": torrents, **telemetry}
-    except (DownloadClientConfigError, DownloadClientUpstreamError):
-        raise
-    except (httpx.TimeoutException, TimeoutError) as exc:
-        raise DownloadClientUpstreamError(f"Timeout connecting to {target.name}", status_code=504) from exc
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Failed to list torrents from %s (%s)", target.name, type(exc).__name__)
-        raise DownloadClientUpstreamError(f"Failed to connect to {target.name}", status_code=502) from exc
 
 
 def _encode_json_payload(payload: dict[str, Any]) -> bytes:
@@ -260,7 +250,7 @@ async def list_download_torrents_json(
     target = _resolve_target_client(client_id, current)
     timeout = current.DOWNLOAD_CLIENT_TIMEOUT_SECONDS
 
-    try:
+    async with _translate_download_client_errors(target.name, "Failed to list torrents from", log=logger):
         if (
             target.type == "qbittorrent"
             and _list_qb_torrents_with_telemetry is _default_list_qb_torrents_with_telemetry
@@ -271,13 +261,6 @@ async def list_download_torrents_json(
         if isinstance(torrents, list) and len(torrents) >= _JSON_ENCODE_OFFLOAD_MIN_ITEMS:
             return await asyncio.to_thread(_encode_json_payload, payload)
         return _encode_json_payload(payload)
-    except (DownloadClientConfigError, DownloadClientUpstreamError):
-        raise
-    except (httpx.TimeoutException, TimeoutError) as exc:
-        raise DownloadClientUpstreamError(f"Timeout connecting to {target.name}", status_code=504) from exc
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Failed to list torrents from %s (%s)", target.name, type(exc).__name__)
-        raise DownloadClientUpstreamError(f"Failed to connect to {target.name}", status_code=502) from exc
 
 
 async def set_download_speed_limit(
@@ -290,19 +273,12 @@ async def set_download_speed_limit(
     target = _resolve_target_client(request.client_id, current)
     timeout = current.DOWNLOAD_CLIENT_TIMEOUT_SECONDS
 
-    try:
+    async with _translate_download_client_errors(target.name, "Failed to update speed limit on", log=logger):
         if target.type == "qbittorrent":
             enabled = await _qb_set_speed_limit(target, request.alt_speed_enabled, timeout)
         else:
             enabled = await _transmission_set_speed_limit(target, request.alt_speed_enabled, timeout)
         return DownloadSpeedLimitResponse(client_id=target.id, alt_speed_enabled=enabled)
-    except (DownloadClientConfigError, DownloadClientUpstreamError):
-        raise
-    except (httpx.TimeoutException, TimeoutError) as exc:
-        raise DownloadClientUpstreamError(f"Timeout connecting to {target.name}", status_code=504) from exc
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Failed to update speed limit on %s (%s)", target.name, type(exc).__name__)
-        raise DownloadClientUpstreamError(f"Failed to connect to {target.name}", status_code=502) from exc
 
 
 async def perform_download_torrent_action(
@@ -316,7 +292,9 @@ async def perform_download_torrent_action(
     validated_hashes = _validate_action_hashes(request.hashes)
     timeout = current.DOWNLOAD_CLIENT_TIMEOUT_SECONDS
 
-    try:
+    async with _translate_download_client_errors(
+        target.name, f"Failed to perform {request.action} action on", log=logger
+    ):
         if target.type == "qbittorrent":
             await _qb_perform_action(target, request.action, validated_hashes, request.delete_files, timeout)
         else:
@@ -327,10 +305,3 @@ async def perform_download_torrent_action(
             hashes=validated_hashes,
             success=True,
         )
-    except (DownloadClientConfigError, DownloadClientUpstreamError, DownloadItemValidationError):
-        raise
-    except (httpx.TimeoutException, TimeoutError) as exc:
-        raise DownloadClientUpstreamError(f"Timeout connecting to {target.name}", status_code=504) from exc
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Failed to perform %s action on %s (%s)", request.action, target.name, type(exc).__name__)
-        raise DownloadClientUpstreamError(f"Failed to connect to {target.name}", status_code=502) from exc

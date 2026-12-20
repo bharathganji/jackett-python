@@ -7,6 +7,7 @@ import httpx
 
 from app.config import Settings, get_settings
 from app.services.auth import IndexerQueueTimeoutError, JackettAuthError
+from app.services.cpu_pool import CpuPoolExecutionError
 from app.services.http_client import is_secure_url, sanitize_error_text
 from app.services.jackett_client.pool import INVALID_RESPONSE_FORMAT
 from app.services.jackett_client.search import (
@@ -78,7 +79,7 @@ def _classify_stream_error(
     if isinstance(exc, JackettAuthError):
         logger.warning(f"Authentication failed fetching from indexer {indexer_id!r}")
         return False, "Authentication failed with Jackett API"
-    if isinstance(exc, BrokenExecutor):
+    if isinstance(exc, (BrokenExecutor, CpuPoolExecutionError)):
         logger.error(f"Local parser worker failed while processing indexer {indexer_id!r} ({type(exc).__name__})")
         return False, "Internal parser error while processing indexer response"
     if isinstance(exc, httpx.HTTPStatusError):
@@ -149,6 +150,7 @@ async def stream_jackett_results_for_indexer(
                 categories=categories,
                 capabilities_snapshot=capabilities_snapshot,
                 search_deadline=search_deadline,
+                force=force,
                 **extra_settings,
             )
         elif categories:

@@ -1,4 +1,5 @@
 import asyncio
+import weakref
 from concurrent.futures import ProcessPoolExecutor
 
 import httpx
@@ -11,7 +12,7 @@ from app.services.cpu_pool import (
 )
 from app.services.resilience import TRANSIENT_HTTP_STATUSES
 
-_indexer_test_locks: dict[str, asyncio.Lock] = {}
+_indexer_test_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 
 INVALID_RESPONSE_FORMAT = "Invalid response format from Jackett API"
 NO_CONFIGURED_INDEXERS = "No configured indexers found"

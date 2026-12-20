@@ -419,7 +419,10 @@ def set_detailed_configured_indexers_in_cache(
     return True
 
 
-def get_all_indexer_search_capabilities_from_cache() -> dict[str, IndexerSearchCapabilities]:
+def get_all_indexer_search_capabilities_from_cache(
+    *,
+    settings: Settings | None = None,
+) -> dict[str, IndexerSearchCapabilities]:
     """
     Return a shallow snapshot of cached Torznab search capabilities keyed by indexer ID.
     Reads from the O(1) derived map on warm hits and hydrates from diskcache on memory miss or expiry.
@@ -428,13 +431,17 @@ def get_all_indexer_search_capabilities_from_cache() -> dict[str, IndexerSearchC
     if mem_caps is not None:
         return mem_caps
 
-    if get_detailed_configured_indexers_from_cache() is None:
+    if get_detailed_configured_indexers_from_cache(settings=settings) is None:
         return {}
     with _cache_lock:
         return dict(_indexer_capabilities_map)
 
 
-def get_indexer_search_capabilities_from_cache(indexer_id: str) -> IndexerSearchCapabilities | None:
+def get_indexer_search_capabilities_from_cache(
+    indexer_id: str,
+    *,
+    settings: Settings | None = None,
+) -> IndexerSearchCapabilities | None:
     """Return cached Torznab search capabilities for a single indexer ID in O(1), or None if unavailable."""
     now = time.monotonic()
     with _cache_lock:
@@ -446,7 +453,7 @@ def get_indexer_search_capabilities_from_cache(indexer_id: str) -> IndexerSearch
             _indexer_memory_cache.pop(CACHE_KEY_DETAILED, None)
             _clear_detailed_derived_state_locked()
 
-    if get_detailed_configured_indexers_from_cache() is None:
+    if get_detailed_configured_indexers_from_cache(settings=settings) is None:
         return None
     with _cache_lock:
         return _indexer_capabilities_map.get(indexer_id)
@@ -523,6 +530,18 @@ def record_torznab_unsupported_in_cache(
         ttl_seconds=ttl_seconds,
         settings=settings,
     )
+
+
+def clear_torznab_unsupported_in_cache(
+    indexer_id: str,
+    torznab_func: str,
+    param_scope: tuple[str, ...],
+) -> None:
+    """Evict function-level and param-scope Torznab negative-cache entries for an indexer."""
+    with _cache_lock:
+        _torznab_negative_cache.pop((indexer_id, torznab_func, ()), None)
+        if param_scope:
+            _torznab_negative_cache.pop((indexer_id, torznab_func, param_scope), None)
 
 
 def clear_torznab_negative_cache() -> None:
@@ -611,12 +630,12 @@ def get_jackett_cookie_from_cache() -> str | None:
         if entry is not None:
             cookie, expires_at = entry
             if now < expires_at and isinstance(cookie, str):
-                logger.info("Retrieved Jackett cookie from in-memory cache")
+                logger.debug("Retrieved Jackett cookie from in-memory cache")
                 return cookie
             _memory_cache.pop(CACHE_KEY_COOKIE, None)
-            logger.info("Cached Jackett cookie expired and was evicted")
+            logger.debug("Cached Jackett cookie expired and was evicted")
 
-    logger.info("No cached cookie found in memory")
+    logger.debug("No cached cookie found in memory")
     return None
 
 

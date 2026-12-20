@@ -2,6 +2,7 @@ import time
 
 from app.services.download_clients.http import (
     _acquire_download_http_client,
+    _decode_json_response,
     _get_qb_session_state,
 )
 from app.services.download_clients.qbittorrent.auth import (
@@ -84,7 +85,8 @@ async def _qb_list_torrent_files(
                 f"qBittorrent returned HTTP {response.status_code} while listing torrent files",
                 status_code=502,
             )
-        return _normalize_qb_torrent_files(response.json())
+        payload = _decode_json_response(response, "Invalid torrent files response from qBittorrent")
+        return _normalize_qb_torrent_files(payload)
 
 
 async def _qb_set_torrent_file_priorities(

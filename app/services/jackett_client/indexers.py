@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import time
 from typing import Any
 
 import httpx
@@ -9,11 +10,11 @@ from fastapi import HTTPException
 from app.config import Settings, get_settings
 from app.services.auth import (
     JackettAuthError,
-    _accepts_kwarg,
     _get_with_auth_retry,
     get_jackett_cookie_cached,
 )
 from app.services.cache import DetailedIndexer, IndexerSubcategory
+from app.services.compat import _accepts_kwarg
 from app.services.cpu_pool import run_in_cpu_pool_with_fallback
 from app.services.http_client import get_http_client, is_secure_url, sanitize_error_text
 from app.services.jackett_client.pool import (
@@ -41,22 +42,25 @@ async def _fetch_indexers_with_retries(
     base_delay: float,
     *,
     timeout: float = 30.0,
+    total_timeout: float | None = None,
     settings: Settings | None = None,
 ) -> httpx.Response:
+    current_settings = settings or get_settings()
+    effective_total_timeout = (
+        total_timeout if total_timeout is not None else current_settings.INDEXER_TOTAL_TIMEOUT_SECONDS
+    )
+    deadline = time.monotonic() + max(0.0, effective_total_timeout)
     attempt = 0
     while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise httpx.TimeoutException("Timed out fetching indexers")
+        attempt_timeout = min(timeout, remaining)
         try:
-            retry_kwargs: dict[str, Any] = {"timeout": timeout, "semaphore": None}
+            retry_kwargs: dict[str, Any] = {"timeout": attempt_timeout, "semaphore": None}
             if settings is not None and _accepts_kwarg(_get_with_auth_retry, "settings"):
                 retry_kwargs["settings"] = settings
-            resp = await _get_with_auth_retry(
-                active_client,
-                url,
-                params,
-                headers,
-                cookie,
-                **retry_kwargs,
-            )
+            resp = await _get_with_auth_retry(active_client, url, params, headers, cookie, **retry_kwargs)
             resp.raise_for_status()
             return resp
         except (httpx.HTTPStatusError, httpx.TimeoutException, httpx.TransportError) as e:
@@ -64,6 +68,12 @@ async def _fetch_indexers_with_retries(
                 raise
             attempt += 1
             delay = compute_retry_delay(attempt, base_delay)
+            remaining_after = deadline - time.monotonic()
+            if remaining_after <= delay or remaining_after <= 0.0:
+                logger.warning(
+                    f"Skipping retry ({attempt}/{max_retries}) fetching indexers: insufficient remaining timeout budget"
+                )
+                raise
             logger.warning(
                 f"Transient {_describe_transient_error(e)} fetching indexers, retrying ({attempt}/{max_retries})..."
             )
@@ -168,36 +178,19 @@ async def fetch_indexers_data(
     max_retries = current_settings.RETRY_MAX_ATTEMPTS
     base_delay = current_settings.RETRY_BASE_DELAY_SECONDS
     request_timeout = current_settings.INDEXER_REQUEST_TIMEOUT_SECONDS
+    total_timeout = current_settings.INDEXER_TOTAL_TIMEOUT_SECONDS
 
+    fetch_args = (url, params, headers, cookie, max_retries, base_delay)
+    fetch_kwargs: dict[str, Any] = {"timeout": request_timeout, "total_timeout": total_timeout, "settings": settings}
     try:
         active_client = client or get_http_client()
         if active_client is not None:
-            response = await _fetch_indexers_with_retries(
-                active_client,
-                url,
-                params,
-                headers,
-                cookie,
-                max_retries,
-                base_delay,
-                timeout=request_timeout,
-                settings=settings,
-            )
+            response = await _fetch_indexers_with_retries(active_client, *fetch_args, **fetch_kwargs)
         else:
             async with httpx.AsyncClient(
                 timeout=request_timeout, follow_redirects=True, verify=True
             ) as fallback_client:
-                response = await _fetch_indexers_with_retries(
-                    fallback_client,
-                    url,
-                    params,
-                    headers,
-                    cookie,
-                    max_retries,
-                    base_delay,
-                    timeout=request_timeout,
-                    settings=settings,
-                )
+                response = await _fetch_indexers_with_retries(fallback_client, *fetch_args, **fetch_kwargs)
         return await _parse_indexers_response_offloaded(response, settings=current_settings)
     except HTTPException:
         raise
@@ -238,11 +231,7 @@ def _parse_indexer_subcategories(caps: Any) -> list[IndexerSubcategory]:
         if num_id <= 0 or num_id in by_id:
             continue
 
-        by_id[num_id] = {
-            "id": num_id,
-            "name": name,
-            "group": _resolve_torznab_parent_group(num_id),
-        }
+        by_id[num_id] = {"id": num_id, "name": name, "group": _resolve_torznab_parent_group(num_id)}
 
     return [by_id[sub_id] for sub_id in sorted(by_id)]
 

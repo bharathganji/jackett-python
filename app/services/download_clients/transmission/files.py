@@ -3,6 +3,7 @@ from typing import Any
 
 from app.services.download_clients.http import (
     _acquire_download_http_client,
+    _decode_json_response,
     _get_transmission_session_state,
 )
 from app.services.download_clients.schemas import (
@@ -79,7 +80,7 @@ async def _transmission_list_torrent_files(
                 f"Transmission returned HTTP {response.status_code} while listing torrent files",
                 status_code=502,
             )
-        body = response.json()
+        body = _decode_json_response(response, "Invalid torrent files response from Transmission")
         if not isinstance(body, dict) or body.get("result") != "success":
             raise DownloadClientUpstreamError("Transmission rejected torrent-get files request", status_code=502)
         torrents = body.get("arguments", {}).get("torrents")
@@ -115,6 +116,6 @@ async def _transmission_set_torrent_file_priorities(
                 f"Transmission returned HTTP {response.status_code} while updating file priorities",
                 status_code=502,
             )
-        body = response.json()
+        body = _decode_json_response(response, "Invalid file priority response from Transmission")
         if not isinstance(body, dict) or body.get("result") != "success":
             raise DownloadClientUpstreamError("Transmission rejected torrent-set file priority update", status_code=502)

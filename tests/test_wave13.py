@@ -503,6 +503,112 @@ async def test_qb_sync_singleflight_coalescing_and_per_caller_timeout() -> None:
 
 
 @pytest.mark.asyncio
+async def test_qb_sync_singleflight_last_waiter_timeout_does_not_poison_new_caller() -> None:
+    cfg = _qb_cfg()
+    first_started = asyncio.Event()
+    release_first_cancel = asyncio.Event()
+    sync_calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal sync_calls
+        if request.url.path == "/api/v2/auth/login":
+            return httpx.Response(200, text="Ok.")
+        if request.url.path == "/api/v2/sync/maindata":
+            sync_calls += 1
+            if sync_calls == 1:
+                first_started.set()
+                try:
+                    await asyncio.sleep(5.0)
+                finally:
+                    # Simulate non-instant teardown on cancellation while a new caller arrives.
+                    await release_first_cancel.wait()
+            return httpx.Response(
+                200,
+                json={
+                    "rid": sync_calls,
+                    "full_update": True,
+                    "torrents": {"b" * 40: {"name": "Fresh", "state": "downloading", "progress": 0.2, "size": 50}},
+                    "server_state": {},
+                },
+            )
+        return httpx.Response(404)
+
+    with patch(
+        "app.services.download_clients.http._create_download_http_client",
+        side_effect=lambda timeout: _mock_async_client(handler),
+    ):
+        t1 = asyncio.create_task(_list_qb_torrents_with_telemetry(cfg, timeout=0.04))
+        await first_started.wait()
+        await asyncio.sleep(0.06)  # t1 times out and begins cancelling orphaned flight
+
+        # New healthy caller arrives while first flight is still tearing down.
+        t2 = asyncio.create_task(_list_qb_torrents_with_telemetry(cfg, timeout=5.0))
+        await asyncio.sleep(0.02)
+        release_first_cancel.set()
+
+        res1, res2 = await asyncio.gather(t1, t2, return_exceptions=True)
+
+    assert isinstance(res1, TimeoutError)
+    assert isinstance(res2, tuple) and len(res2[0]) == 1
+    assert res2[0][0]["name"] == "Fresh"
+    assert sync_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_qb_sync_singleflight_last_waiter_cancel_does_not_poison_new_caller() -> None:
+    cfg = _qb_cfg()
+    first_started = asyncio.Event()
+    release_first_cancel = asyncio.Event()
+    sync_calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal sync_calls
+        if request.url.path == "/api/v2/auth/login":
+            return httpx.Response(200, text="Ok.")
+        if request.url.path == "/api/v2/sync/maindata":
+            sync_calls += 1
+            if sync_calls == 1:
+                first_started.set()
+                try:
+                    await asyncio.sleep(5.0)
+                finally:
+                    await release_first_cancel.wait()
+            return httpx.Response(
+                200,
+                json={
+                    "rid": sync_calls,
+                    "full_update": True,
+                    "torrents": {
+                        "c" * 40: {"name": "AfterDisconnect", "state": "seeding", "progress": 1.0, "size": 10}
+                    },
+                    "server_state": {},
+                },
+            )
+        return httpx.Response(404)
+
+    with patch(
+        "app.services.download_clients.http._create_download_http_client",
+        side_effect=lambda timeout: _mock_async_client(handler),
+    ):
+        t1 = asyncio.create_task(_list_qb_torrents_with_telemetry(cfg, timeout=5.0))
+        await first_started.wait()
+        t1.cancel()
+        await asyncio.sleep(0.02)  # t1 enters teardown and clears slot before cancelling flight
+
+        t2 = asyncio.create_task(_list_qb_torrents_with_telemetry(cfg, timeout=5.0))
+        await asyncio.sleep(0.02)
+        release_first_cancel.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await t1
+        res2 = await t2
+
+    assert len(res2[0]) == 1
+    assert res2[0][0]["name"] == "AfterDisconnect"
+    assert sync_calls == 2
+
+
+@pytest.mark.asyncio
 async def test_qb_sync_resets_on_reset_state_and_reauth() -> None:
     cfg = _qb_cfg()
     rids_seen: list[str | None] = []

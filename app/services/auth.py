@@ -1,5 +1,4 @@
 import asyncio
-import inspect
 import logging
 import time
 from collections.abc import AsyncIterator
@@ -15,6 +14,7 @@ from app.services.cache import (
     get_jackett_cookie_from_cache,
     set_jackett_cookie_in_cache,
 )
+from app.services.compat import _accepts_kwarg
 from app.services.http_client import is_secure_url, redact_url
 
 logger = logging.getLogger(__name__)
@@ -63,6 +63,16 @@ def reset_auth_failure_cooldown() -> None:
     _in_flight_login_task = None
     if task is not None and not task.done():
         task.cancel()
+
+
+async def close_auth_tasks() -> None:
+    """Cancel and await any detached in-flight Jackett login task during application shutdown."""
+    global _in_flight_login_task
+    task = _in_flight_login_task
+    _in_flight_login_task = None
+    if task is not None and not task.done():
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 def _has_login_redirect_location(headers: Any) -> bool:
@@ -183,6 +193,20 @@ async def _send_get(
     )
 
 
+def _resolve_live_cookie(current_cookie: str, *, use_cached_cookie: bool) -> str:
+    if use_cached_cookie:
+        cached = get_jackett_cookie_from_cache()
+        if cached and cached.strip():
+            return cached.strip()
+    return current_cookie.strip()
+
+
+def _headers_with_cookie(headers: dict[str, str], cookie: str) -> dict[str, str]:
+    updated = dict(headers)
+    updated["Cookie"] = f"Jackett={cookie}"
+    return updated
+
+
 async def _request_with_auth_retry(
     client: httpx.AsyncClient,
     method: str,
@@ -195,18 +219,22 @@ async def _request_with_auth_retry(
     budget: IndexerExecutionBudget | None = None,
     *,
     settings: Settings | None = None,
+    use_cached_cookie: bool = True,
 ) -> httpx.Response:
     """
-    Perform an authenticated HTTP request with coalesced single-retry cookie refresh on auth failure.
+    Perform an authenticated HTTP request with live in-memory cookie resolution and
+    coalesced single-retry cookie refresh on auth failure.
     Releases any semaphore before awaiting cookie refresh / _cookie_lock, and re-acquires it only for the retry.
     Raises JackettAuthError if re-authentication fails or auth still fails after retry.
     """
+    active_cookie = _resolve_live_cookie(current_cookie, use_cached_cookie=use_cached_cookie)
+    attempt_headers = _headers_with_cookie(headers, active_cookie)
     response = await _send_request(
         client,
         method,
         url,
         params,
-        headers,
+        attempt_headers,
         timeout,
         semaphore=semaphore,
         budget=budget,
@@ -220,7 +248,7 @@ async def _request_with_auth_retry(
         if budget is not None and budget.remaining_budget(time.monotonic()) <= 0.0:
             raise JackettAuthError("Timed out refreshing Jackett cookie")
         try:
-            refresh_kwargs: dict[str, Any] = {"force_refresh": True, "failed_cookie": current_cookie}
+            refresh_kwargs: dict[str, Any] = {"force_refresh": True, "failed_cookie": active_cookie}
             if budget is not None and _accepts_kwarg(get_jackett_cookie_cached, "budget"):
                 refresh_kwargs["budget"] = budget
             if settings is not None and _accepts_kwarg(get_jackett_cookie_cached, "settings"):
@@ -231,8 +259,11 @@ async def _request_with_auth_retry(
         if not new_cookie:
             raise JackettAuthError("Failed to re-authenticate with Jackett")
 
-        retry_headers = dict(headers)
-        retry_headers["Cookie"] = f"Jackett={new_cookie.strip()}"
+        cleaned_new_cookie = new_cookie.strip()
+        if get_jackett_cookie_from_cache() != cleaned_new_cookie:
+            set_jackett_cookie_in_cache(cleaned_new_cookie)
+
+        retry_headers = _headers_with_cookie(headers, cleaned_new_cookie)
         response = await _send_request(
             client,
             method,
@@ -262,6 +293,7 @@ async def _get_with_auth_retry(
     budget: IndexerExecutionBudget | None = None,
     *,
     settings: Settings | None = None,
+    use_cached_cookie: bool = True,
 ) -> httpx.Response:
     """Perform an authenticated GET request with coalesced single-retry cookie refresh on auth failure."""
     return await _request_with_auth_retry(
@@ -275,6 +307,7 @@ async def _get_with_auth_retry(
         semaphore=semaphore,
         budget=budget,
         settings=settings,
+        use_cached_cookie=use_cached_cookie,
     )
 
 
@@ -289,6 +322,7 @@ async def _post_with_auth_retry(
     budget: IndexerExecutionBudget | None = None,
     *,
     settings: Settings | None = None,
+    use_cached_cookie: bool = True,
 ) -> httpx.Response:
     """Perform an authenticated POST request with coalesced single-retry cookie refresh on auth failure."""
     return await _request_with_auth_retry(
@@ -302,19 +336,8 @@ async def _post_with_auth_retry(
         semaphore=semaphore,
         budget=budget,
         settings=settings,
+        use_cached_cookie=use_cached_cookie,
     )
-
-
-def _accepts_kwarg(target: Any, name: str) -> bool:
-    func = getattr(target, "side_effect", None)
-    check_target = func if callable(func) else target
-    try:
-        sig = inspect.signature(check_target)
-    except (TypeError, ValueError):
-        return True
-    if name in sig.parameters:
-        return True
-    return any(param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())
 
 
 def _compute_auth_deadline(
