@@ -7,12 +7,14 @@ import httpx
 from app.config import Settings, get_settings
 from app.services.auth import IndexerExecutionBudget
 from app.services.cache import (
+    clear_torznab_unsupported_in_cache,
     get_indexer_search_capabilities_from_cache,
     is_browse_backend_unsupported_in_cache,
     is_torznab_query_unsupported_in_cache,
     record_browse_backend_unsupported_in_cache,
     record_torznab_unsupported_in_cache,
 )
+from app.services.compat import _accepts_kwarg
 from app.services.jackett_client.pool import _build_jackett_headers
 from app.services.jackett_client.retry import (
     _execute_indexer_fetch,
@@ -209,6 +211,18 @@ async def _fetch_results_from_jackett(
         raise
 
 
+async def _resolve_indexer_capabilities(
+    indexer_id: str,
+    capabilities_snapshot: dict[str, IndexerSearchCapabilities] | None,
+    settings: Settings | None,
+) -> IndexerSearchCapabilities | None:
+    if capabilities_snapshot is not None:
+        return capabilities_snapshot.get(indexer_id)
+    if settings is not None and _accepts_kwarg(get_indexer_search_capabilities_from_cache, "settings"):
+        return await asyncio.to_thread(get_indexer_search_capabilities_from_cache, indexer_id, settings=settings)
+    return await asyncio.to_thread(get_indexer_search_capabilities_from_cache, indexer_id)
+
+
 async def _fetch_structured_with_fallback(
     indexer_id: str,
     query: str,
@@ -219,21 +233,18 @@ async def _fetch_structured_with_fallback(
     categories: list[str] | None = None,
     capabilities_snapshot: dict[str, IndexerSearchCapabilities] | None = None,
     search_deadline: float | None = None,
+    force: bool = False,
     settings: Settings | None = None,
 ) -> list[dict[str, Any]]:
     """
     Dispatch a structured search to Torznab XML when supported, falling back gracefully to
     Jackett's JSON manual search with a synthesized text query when unsupported.
     """
-    if capabilities_snapshot is not None:
-        caps = capabilities_snapshot.get(indexer_id)
-    else:
-        caps = await asyncio.to_thread(get_indexer_search_capabilities_from_cache, indexer_id)
-
+    caps = await _resolve_indexer_capabilities(indexer_id, capabilities_snapshot, settings)
     torznab_func = resolve_torznab_function(structured)
     param_scope = get_torznab_param_scope(structured, query)
 
-    if is_torznab_query_unsupported_in_cache(indexer_id, torznab_func, param_scope):
+    if not force and is_torznab_query_unsupported_in_cache(indexer_id, torznab_func, param_scope):
         logger.debug(
             "Negative Torznab cache hit for indexer %r (func=%s, scope=%s); using JSON fallback",
             indexer_id,
@@ -242,7 +253,7 @@ async def _fetch_structured_with_fallback(
         )
     elif indexer_supports_structured_search(caps, structured, query):
         try:
-            return await _fetch_torznab_results_from_jackett(
+            results = await _fetch_torznab_results_from_jackett(
                 indexer_id,
                 query,
                 jackett_cookie,
@@ -252,6 +263,9 @@ async def _fetch_structured_with_fallback(
                 search_deadline=search_deadline,
                 settings=settings,
             )
+            if force:
+                clear_torznab_unsupported_in_cache(indexer_id, torznab_func, param_scope)
+            return results
         except TorznabUnsupportedError as exc:
             cache_scope = () if exc.is_function_level else param_scope
             record_torznab_unsupported_in_cache(indexer_id, torznab_func, cache_scope, settings=settings)
@@ -268,22 +282,18 @@ async def _fetch_structured_with_fallback(
     fallback_query = synthesize_fallback_text_query(query, structured)
     if not fallback_query:
         return []
-    extra_settings: dict[str, Any] = {"settings": settings} if settings is not None else {}
+    extra_kwargs: dict[str, Any] = {}
+    if force:
+        extra_kwargs["force"] = True
+    if settings is not None:
+        extra_kwargs["settings"] = settings
     if categories:
-        return await _fetch_results_from_jackett(
-            indexer_id,
-            fallback_query,
-            jackett_cookie,
-            client=client,
-            categories=categories,
-            search_deadline=search_deadline,
-            **extra_settings,
-        )
+        extra_kwargs["categories"] = categories
     return await _fetch_results_from_jackett(
         indexer_id,
         fallback_query,
         jackett_cookie,
         client=client,
         search_deadline=search_deadline,
-        **extra_settings,
+        **extra_kwargs,
     )

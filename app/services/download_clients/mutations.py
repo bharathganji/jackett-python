@@ -1,17 +1,14 @@
 import logging
 
-import httpx
-
 from app.config import Settings, get_settings
 from app.services.download_clients.config import _resolve_target_client
+from app.services.download_clients.http import _translate_download_client_errors
 from app.services.download_clients.qbittorrent import (
     _qb_list_torrent_files,
     _qb_set_torrent_file_priorities,
     _qb_update_metadata,
 )
 from app.services.download_clients.schemas import (
-    DownloadClientConfigError,
-    DownloadClientUpstreamError,
     DownloadItemValidationError,
     DownloadTorrentFilesResponse,
     DownloadTorrentFilesUpdateRequest,
@@ -64,19 +61,12 @@ async def list_download_torrent_files(
     validated_hash = _validate_single_torrent_hash(torrent_hash)
     timeout = current.DOWNLOAD_CLIENT_TIMEOUT_SECONDS
 
-    try:
+    async with _translate_download_client_errors(target.name, "Failed to list torrent files from", log=logger):
         if target.type == "qbittorrent":
             files = await _qb_list_torrent_files(target, validated_hash, timeout)
         else:
             files = await _transmission_list_torrent_files(target, validated_hash, timeout)
         return DownloadTorrentFilesResponse(client_id=target.id, info_hash=validated_hash, files=files)
-    except (DownloadClientConfigError, DownloadClientUpstreamError, DownloadItemValidationError):
-        raise
-    except (httpx.TimeoutException, TimeoutError) as exc:
-        raise DownloadClientUpstreamError(f"Timeout connecting to {target.name}", status_code=504) from exc
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Failed to list torrent files from %s (%s)", target.name, type(exc).__name__)
-        raise DownloadClientUpstreamError(f"Failed to connect to {target.name}", status_code=502) from exc
 
 
 async def update_download_torrent_files(
@@ -90,7 +80,9 @@ async def update_download_torrent_files(
     validated_hash = _validate_single_torrent_hash(request.hash)
     timeout = current.DOWNLOAD_CLIENT_TIMEOUT_SECONDS
 
-    try:
+    async with _translate_download_client_errors(
+        target.name, "Failed to update torrent file priorities on", log=logger
+    ):
         if target.type == "qbittorrent":
             await _qb_set_torrent_file_priorities(
                 target, validated_hash, request.file_indices, request.priority, timeout
@@ -106,13 +98,6 @@ async def update_download_torrent_files(
             priority=request.priority,
             success=True,
         )
-    except (DownloadClientConfigError, DownloadClientUpstreamError, DownloadItemValidationError):
-        raise
-    except (httpx.TimeoutException, TimeoutError) as exc:
-        raise DownloadClientUpstreamError(f"Timeout connecting to {target.name}", status_code=504) from exc
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Failed to update torrent file priorities on %s (%s)", target.name, type(exc).__name__)
-        raise DownloadClientUpstreamError(f"Failed to connect to {target.name}", status_code=502) from exc
 
 
 def _clean_tag_list(raw_tags: list[str] | None) -> list[str] | None:
@@ -161,7 +146,7 @@ async def update_download_torrent_metadata(
         raise DownloadItemValidationError("Category updates are not supported by Transmission")
 
     timeout = current.DOWNLOAD_CLIENT_TIMEOUT_SECONDS
-    try:
+    async with _translate_download_client_errors(target.name, "Failed to update torrent metadata on", log=logger):
         if target.type == "qbittorrent":
             await _qb_update_metadata(
                 target,
@@ -182,10 +167,3 @@ async def update_download_torrent_metadata(
                 timeout=timeout,
             )
         return DownloadTorrentMetadataResponse(client_id=target.id, hashes=validated_hashes, success=True)
-    except (DownloadClientConfigError, DownloadClientUpstreamError, DownloadItemValidationError):
-        raise
-    except (httpx.TimeoutException, TimeoutError) as exc:
-        raise DownloadClientUpstreamError(f"Timeout connecting to {target.name}", status_code=504) from exc
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Failed to update torrent metadata on %s (%s)", target.name, type(exc).__name__)
-        raise DownloadClientUpstreamError(f"Failed to connect to {target.name}", status_code=502) from exc

@@ -1,5 +1,4 @@
 import asyncio
-import inspect
 import json
 import logging
 import time
@@ -22,6 +21,7 @@ from app.services.cache import (
     set_detailed_configured_indexers_in_cache,
     set_stale_fallback_indexers_in_memory,
 )
+from app.services.compat import _accepts_kwarg
 from app.services.http_client import sanitize_error_text
 from app.services.jackett_client import (
     get_detailed_configured_indexers,
@@ -59,18 +59,6 @@ def _format_single_line_text(text: str, *, settings: Settings | None = None) -> 
         api_key=current_settings.API_KEY,
         base_url=current_settings.JACKETT_API_URL.rstrip("/"),
     )
-
-
-def _accepts_kwarg(target: Any, name: str) -> bool:
-    func = getattr(target, "side_effect", None)
-    check_target = func if callable(func) else target
-    try:
-        sig = inspect.signature(check_target)
-    except (TypeError, ValueError):
-        return True
-    if name in sig.parameters:
-        return True
-    return any(param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())
 
 
 def get_indexer_ids_from_cache(*, settings: Settings | None = None) -> AbstractSet[str] | None:

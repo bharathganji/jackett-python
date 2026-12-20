@@ -13,12 +13,10 @@ from app.services.download_clients.transmission.probe import (
     _transmission_fetch_labels_best_effort,
 )
 from app.services.download_clients.transmission.telemetry import (
-    _list_transmission_torrents,
     _list_transmission_torrents_with_telemetry,
 )
 
 __all__ = [
-    "_list_transmission_torrents",
     "_list_transmission_torrents_with_telemetry",
     "_probe_transmission",
     "_send_batch_transmission",

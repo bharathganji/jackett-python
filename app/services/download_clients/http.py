@@ -1,4 +1,6 @@
 import asyncio
+import json
+import logging
 import time
 from collections.abc import AsyncIterator, Coroutine
 from contextlib import asynccontextmanager
@@ -9,13 +11,18 @@ import httpx
 from app.config import Settings, get_settings
 from app.services.download_clients.schemas import (
     ClientType,
+    DownloadClientConfigError,
+    DownloadClientUpstreamError,
     DownloadItemResult,
+    DownloadItemValidationError,
     _ClientSessionKey,
     _ConfiguredClient,
     _QbSessionState,
     _TransmissionSessionState,
     _ValidatedItem,
 )
+
+logger = logging.getLogger(__name__)
 
 _CLIENT_TYPES: tuple[ClientType, ...] = ("qbittorrent", "transmission")
 _download_http_clients: dict[ClientType, httpx.AsyncClient] = {}
@@ -59,8 +66,21 @@ def init_download_http_client(
     return _download_http_clients[client_type or "qbittorrent"]
 
 
+def _collect_and_clear_qb_sync_flights() -> list[asyncio.Task[Any]]:
+    tasks: list[asyncio.Task[Any]] = []
+    for state in _qb_sessions.values():
+        flight = state.sync_flight
+        if flight is not None:
+            state.sync_flight = None
+            if not flight.task.done():
+                tasks.append(flight.task)
+    return tasks
+
+
 async def close_download_http_client() -> None:
-    """Close and clear all pooled per-client download httpx.AsyncClient instances and cached sessions."""
+    """Cancel active sync flights, then close all pooled download httpx.AsyncClient instances and cached sessions."""
+    sync_tasks = _collect_and_clear_qb_sync_flights()
+    await _cancel_and_await_tasks(sync_tasks)
     clients_to_close = list(_download_http_clients.values())
     _download_http_clients.clear()
     for client in clients_to_close:
@@ -117,6 +137,8 @@ def _get_or_create_qb_session_state(cfg: _ConfiguredClient) -> tuple[_QbSessionS
     if state is None:
         switched = bool(_qb_sessions)
         if switched:
+            for task in _collect_and_clear_qb_sync_flights():
+                task.cancel()
             _qb_sessions.clear()
         state = _QbSessionState()
         _qb_sessions[key] = state
@@ -144,6 +166,33 @@ def _get_transmission_session_state(cfg: _ConfiguredClient) -> _TransmissionSess
 
 def _failed_item(item: _ValidatedItem, error: str) -> DownloadItemResult:
     return DownloadItemResult(index=item.index, id=item.id, title=item.title, status="failed", error=error)
+
+
+def _decode_json_response(response: httpx.Response, error_message: str) -> Any:
+    """Decode an HTTP JSON response or raise DownloadClientUpstreamError(502) on malformed payloads."""
+    try:
+        return response.json()
+    except (json.JSONDecodeError, ValueError, TypeError) as exc:
+        raise DownloadClientUpstreamError(error_message, status_code=502) from exc
+
+
+@asynccontextmanager
+async def _translate_download_client_errors(
+    client_name: str,
+    failure_log_prefix: str,
+    *,
+    log: logging.Logger = logger,
+) -> AsyncIterator[None]:
+    """Translate download client timeouts to HTTP 504 and unexpected exceptions to HTTP 502."""
+    try:
+        yield
+    except (DownloadClientConfigError, DownloadClientUpstreamError, DownloadItemValidationError):
+        raise
+    except (httpx.TimeoutException, TimeoutError) as exc:
+        raise DownloadClientUpstreamError(f"Timeout connecting to {client_name}", status_code=504) from exc
+    except Exception as exc:  # noqa: BLE001
+        log.warning("%s %s (%s)", failure_log_prefix, client_name, type(exc).__name__)
+        raise DownloadClientUpstreamError(f"Failed to connect to {client_name}", status_code=502) from exc
 
 
 _TELEMETRY_TAIL_WAIT_SECONDS = 1.5

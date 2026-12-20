@@ -4,8 +4,9 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from app.api.indexers import (
     AUTHENTICATION_ERROR,
@@ -46,10 +47,21 @@ from app.api.streaming import (
     single_indexer_event_generator,
 )
 from app.config import Settings, get_settings
+from app.services.auth import close_auth_tasks
 from app.services.cache import close_cache
-from app.services.download_clients import close_download_http_client, init_download_http_client
+from app.services.download_clients import (
+    DownloadClientConfigError,
+    DownloadClientUpstreamError,
+    DownloadItemValidationError,
+    close_download_http_client,
+    init_download_http_client,
+)
 from app.services.http_client import close_http_client, init_http_client
-from app.services.jackett_client import close_torznab_xml_pool, init_torznab_xml_pool
+from app.services.jackett_client import (
+    close_torznab_xml_pool,
+    init_torznab_xml_pool,
+    reset_indexer_test_locks,
+)
 from app.services.resilience import CircuitBreaker, circuit_breaker, get_indexer_semaphore
 
 __all__ = [
@@ -99,6 +111,16 @@ class AppState:
     indexer_semaphore: asyncio.Semaphore
 
 
+async def _handle_download_client_status_error(_request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, (DownloadClientConfigError, DownloadClientUpstreamError))
+    return JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})
+
+
+async def _handle_download_item_validation_error(_request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, DownloadItemValidationError)
+    return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
 @asynccontextmanager
 async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
     """Manage shared resources (pooled httpx.AsyncClients and diskcache) across FastAPI app lifecycle."""
@@ -108,7 +130,6 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
     )
     http_client = init_http_client(settings=current_settings)
     init_download_http_client(settings=current_settings)
-    init_torznab_xml_pool(current_settings)
     fastapi_app.state.app_state = AppState(
         settings=current_settings,
         http_client=http_client,
@@ -116,12 +137,15 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
         indexer_semaphore=get_indexer_semaphore(settings=current_settings),
     )
     try:
+        init_torznab_xml_pool(current_settings)
         yield
     finally:
+        await close_auth_tasks()
         await asyncio.to_thread(close_torznab_xml_pool)
         await close_download_http_client()
         await close_http_client()
         await asyncio.to_thread(close_cache)
+        reset_indexer_test_locks()
 
 
 def create_app(
@@ -146,6 +170,9 @@ def create_app(
     fastapi_app.state.circuit_breaker = circuit_breaker_instance
     fastapi_app.add_middleware(CORSMiddleware, **cors_config)
     fastapi_app.add_middleware(SecurityHeadersMiddleware)
+    fastapi_app.add_exception_handler(DownloadClientConfigError, _handle_download_client_status_error)
+    fastapi_app.add_exception_handler(DownloadClientUpstreamError, _handle_download_client_status_error)
+    fastapi_app.add_exception_handler(DownloadItemValidationError, _handle_download_item_validation_error)
     fastapi_app.include_router(build_router())
     return fastapi_app
 

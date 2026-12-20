@@ -141,8 +141,3 @@ async def _list_transmission_torrents_with_telemetry(
         alt_speed_enabled, free_space_bytes = telemetry_vals[1]
         telemetry = build_download_telemetry(free_space_bytes, dl_speed, up_speed, alt_speed_enabled)
         return torrents, telemetry
-
-
-async def _list_transmission_torrents(cfg: _ConfiguredClient, timeout: float) -> list[dict[str, Any]]:
-    torrents, _ = await _list_transmission_torrents_with_telemetry(cfg, timeout)
-    return torrents

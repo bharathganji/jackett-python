@@ -68,24 +68,6 @@ async def _decode_sync_payload(response: httpx.Response) -> dict[str, Any] | Non
     return payload if isinstance(payload, dict) else None
 
 
-def _parse_qb_sync_maindata_snapshot(response: httpx.Response) -> tuple[list[dict[str, Any]], dict[str, Any]] | None:
-    if response.status_code != 200:
-        return None
-    try:
-        payload = json.loads(response.content)
-    except (json.JSONDecodeError, ValueError, TypeError):
-        return None
-    if not isinstance(payload, dict):
-        return None
-    raw_torrents = payload.get("torrents")
-    if not isinstance(raw_torrents, dict):
-        return None
-
-    _, normalized_map = _build_full_sync_maps(raw_torrents)
-    telemetry = _extract_telemetry_from_server_state(payload.get("server_state"))
-    return list(normalized_map.values()), telemetry
-
-
 def _valid_rid(raw_rid: Any) -> int | None:
     if isinstance(raw_rid, int) and not isinstance(raw_rid, bool) and raw_rid >= 0:
         return raw_rid

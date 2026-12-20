@@ -688,3 +688,104 @@ async def test_negative_torznab_cache_avoids_repeat_unsupported_calls_and_clears
         await load_detailed_indexers()
 
     assert not cache_module.is_torznab_query_unsupported_in_cache("neg_idx", "movie", ("imdbid",))
+
+
+@pytest.mark.asyncio
+async def test_force_structured_search_bypasses_negative_cache_evicts_on_success_and_forwards_force() -> None:
+    from app.config import Settings
+    from app.services.jackett_client.search import _fetch_structured_with_fallback
+    from app.services.torznab import IndexerSearchCapabilities
+
+    torznab_mode = "reject_201"
+    seen_calls: list[tuple[str, bool]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/results/torznab/api"):
+            seen_calls.append(("torznab", True))
+            if torznab_mode == "reject_201":
+                return httpx.Response(
+                    200,
+                    content=b'<?xml version="1.0"?><error code="201" description="Incorrect parameter"/>',
+                    headers={"Content-Type": "application/xml"},
+                )
+            if torznab_mode == "reject_501":
+                return httpx.Response(501, text="Not Implemented")
+            return httpx.Response(200, content=SAMPLE_TORZNAB_RSS, headers={"Content-Type": "application/rss+xml"})
+        seen_calls.append(("json", True))
+        return httpx.Response(
+            200,
+            content=json.dumps({"Results": [{"Title": "JSON Fallback"}]}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+
+    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    caps_snapshot: dict[str, IndexerSearchCapabilities] = {
+        "idx_force": {
+            "search": ["q"],
+            "movie_search": ["imdbid", "q", "tmdbid", "year"],
+            "tv_search": ["tvdbid", "q", "season", "ep"],
+        }
+    }
+    structured_movie = StructuredSearchParams(search_type="movie", imdb_id="tt0468569")
+    structured_tmdb_only = StructuredSearchParams(search_type="movie", tmdb_id="155")
+
+    # Seed negative cache for idx_force and an unrelated indexer.
+    cache_module.record_torznab_unsupported_in_cache("idx_force", "movie", ("imdbid",))
+    cache_module.record_torznab_unsupported_in_cache("idx_force", "movie", ("tmdbid",))
+    cache_module.record_torznab_unsupported_in_cache("other_idx", "movie", ("imdbid",))
+
+    # 1. force=True on repeated 501 rejection refreshes negative cache and forwards force=True to JSON fallback.
+    torznab_mode = "reject_501"
+    with patch(
+        "app.services.jackett_client.search._fetch_results_from_jackett",
+        new_callable=AsyncMock,
+        return_value=[{"Title": "Forced JSON"}],
+    ) as spy_json:
+        res_fallback = await _fetch_structured_with_fallback(
+            "idx_force",
+            "The Dark Knight",
+            "cookie",
+            structured_movie,
+            client=mock_http,
+            capabilities_snapshot=caps_snapshot,
+            force=True,
+        )
+    assert res_fallback == [{"Title": "Forced JSON"}]
+    assert seen_calls == [("torznab", True)]
+    assert spy_json.await_args is not None
+    assert spy_json.await_args.kwargs.get("force") is True
+    assert cache_module.is_torznab_query_unsupported_in_cache("idx_force", "movie", ("imdbid",))
+
+    # 2. force=True on tmdb_id-only query bypasses negative cache and evicts entry on Torznab success.
+    seen_calls.clear()
+    torznab_mode = "ok"
+    res_tmdb = await _fetch_structured_with_fallback(
+        "idx_force",
+        "",
+        "cookie",
+        structured_tmdb_only,
+        client=mock_http,
+        capabilities_snapshot=caps_snapshot,
+        force=True,
+    )
+    assert len(res_tmdb) == 1
+    assert seen_calls == [("torznab", True)]
+    assert not cache_module.is_torznab_query_unsupported_in_cache("idx_force", "movie", ("tmdbid",))
+    # Unrelated indexer's negative cache entry remains intact.
+    assert cache_module.is_torznab_query_unsupported_in_cache("other_idx", "movie", ("imdbid",))
+
+    # 3. settings is threaded through capability cache lookup when capabilities_snapshot is omitted.
+    custom_settings = Settings(JACKETT_API_URL="https://jackett.test", API_KEY="test-key", APP_AUTH_TOKEN="test-token")
+    with patch(
+        "app.services.jackett_client.search.get_indexer_search_capabilities_from_cache",
+        return_value=caps_snapshot["idx_force"],
+    ) as spy_caps:
+        await _fetch_structured_with_fallback(
+            "idx_force",
+            "",
+            "cookie",
+            structured_tmdb_only,
+            client=mock_http,
+            settings=custom_settings,
+        )
+    spy_caps.assert_called_once_with("idx_force", settings=custom_settings)
