@@ -77,9 +77,20 @@ def _collect_and_clear_qb_sync_flights() -> list[asyncio.Task[Any]]:
     return tasks
 
 
+def _collect_and_clear_transmission_sync_flights() -> list[asyncio.Task[Any]]:
+    tasks: list[asyncio.Task[Any]] = []
+    for state in _transmission_sessions.values():
+        flight = state.sync_flight
+        if flight is not None:
+            state.sync_flight = None
+            if not flight.task.done():
+                tasks.append(flight.task)
+    return tasks
+
+
 async def close_download_http_client() -> None:
     """Cancel active sync flights, then close all pooled download httpx.AsyncClient instances and cached sessions."""
-    sync_tasks = _collect_and_clear_qb_sync_flights()
+    sync_tasks = _collect_and_clear_qb_sync_flights() + _collect_and_clear_transmission_sync_flights()
     await _cancel_and_await_tasks(sync_tasks)
     clients_to_close = list(_download_http_clients.values())
     _download_http_clients.clear()
@@ -158,6 +169,8 @@ def _get_transmission_session_state(cfg: _ConfiguredClient) -> _TransmissionSess
     state = _transmission_sessions.get(key)
     if state is None:
         if _transmission_sessions:
+            for task in _collect_and_clear_transmission_sync_flights():
+                task.cancel()
             _transmission_sessions.clear()
         state = _TransmissionSessionState()
         _transmission_sessions[key] = state

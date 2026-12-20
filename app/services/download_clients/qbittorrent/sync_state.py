@@ -94,6 +94,8 @@ async def _apply_full_sync_snapshot(
     state.sync_normalized_torrents = normalized_map
     state.sync_server_state = dict(server_state) if isinstance(server_state, dict) else {}
     state.sync_telemetry = _extract_telemetry_from_server_state(state.sync_server_state)
+    if isinstance(state.sync_telemetry.get("free_space_bytes"), int):
+        state.last_free_space_bytes = state.sync_telemetry["free_space_bytes"]
     state.sync_initialized = True
     next_rid = _valid_rid(payload.get("rid"))
     if next_rid is not None:
@@ -151,6 +153,8 @@ def _apply_incremental_sync_delta(state: _QbSessionState, payload: dict[str, Any
     if server_state:
         state.sync_server_state.update(server_state)
         new_telemetry = _extract_telemetry_from_server_state(state.sync_server_state)
+        if isinstance(new_telemetry.get("free_space_bytes"), int):
+            state.last_free_space_bytes = new_telemetry["free_space_bytes"]
         if new_telemetry != state.sync_telemetry:
             state.sync_telemetry = new_telemetry
             changed = True

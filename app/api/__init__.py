@@ -20,6 +20,7 @@ from app.api.indexers import (
 from app.api.middleware import (
     SECURITY_HEADERS,
     SecurityHeadersMiddleware,
+    SelectiveGZipMiddleware,
     build_cors_config,
 )
 from app.api.routes import build_router
@@ -81,6 +82,7 @@ __all__ = [
     "STREAM_MEDIA_TYPE",
     "SearchCompletePayload",
     "SecurityHeadersMiddleware",
+    "SelectiveGZipMiddleware",
     "app",
     "build_cors_config",
     "create_app",
@@ -169,6 +171,12 @@ def create_app(
     fastapi_app.state.settings = settings
     fastapi_app.state.circuit_breaker = circuit_breaker_instance
     fastapi_app.add_middleware(CORSMiddleware, **cors_config)
+    fastapi_app.add_middleware(
+        SelectiveGZipMiddleware,
+        enabled=current_settings.GZIP_ENABLED,
+        minimum_size=current_settings.GZIP_MIN_BYTES,
+        compresslevel=current_settings.GZIP_COMPRESS_LEVEL,
+    )
     fastapi_app.add_middleware(SecurityHeadersMiddleware)
     fastapi_app.add_exception_handler(DownloadClientConfigError, _handle_download_client_status_error)
     fastapi_app.add_exception_handler(DownloadClientUpstreamError, _handle_download_client_status_error)

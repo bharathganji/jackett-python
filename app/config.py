@@ -59,6 +59,11 @@ class Settings(BaseSettings):
     TORRENT_PROXY_TIMEOUT_SECONDS: float = Field(default=15.0, gt=0.0, allow_inf_nan=False)
     TORRENT_PROXY_MAX_BYTES: int = Field(default=10 * 1024 * 1024, ge=1)
 
+    # HTTP response compression settings
+    GZIP_ENABLED: bool = True
+    GZIP_MIN_BYTES: int = Field(default=500, ge=0)
+    GZIP_COMPRESS_LEVEL: int = Field(default=5, ge=1, le=9)
+
 
 @functools.lru_cache(maxsize=1)
 def get_settings() -> Settings:

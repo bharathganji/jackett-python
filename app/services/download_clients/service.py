@@ -32,6 +32,7 @@ from app.services.download_clients.schemas import (
     _ValidatedItem,
 )
 from app.services.download_clients.transmission import (
+    _list_transmission_torrents_json,
     _list_transmission_torrents_with_telemetry,
     _probe_transmission,
     _send_batch_transmission,
@@ -44,6 +45,7 @@ from app.services.utils import sanitize_magnet_uri, validate_infohash
 
 logger = logging.getLogger(__name__)
 _default_list_qb_torrents_with_telemetry = _list_qb_torrents_with_telemetry
+_default_list_transmission_torrents_with_telemetry = _list_transmission_torrents_with_telemetry
 _JSON_ENCODE_OFFLOAD_MIN_ITEMS = 100
 
 
@@ -90,6 +92,12 @@ def _validate_send_items(
     default_tags: list[str] | None = None,
     default_paused: bool | None = None,
     default_save_path: str | None = None,
+    default_sequential_download: bool | None = None,
+    default_first_last_piece_prio: bool | None = None,
+    default_ratio_limit: float | None = None,
+    default_seeding_time_limit: int | None = None,
+    default_download_limit: int | None = None,
+    default_upload_limit: int | None = None,
 ) -> list[_ValidatedItem]:
     """Validate every item upfront so invalid magnet URIs, SSRF URLs, or save_paths return HTTP 400."""
     validated: list[_ValidatedItem] = []
@@ -139,6 +147,20 @@ def _validate_send_items(
                 paused=resolved_paused,
                 save_path=resolved_save_path,
                 unwanted_file_indices=unwanted_indices,
+                sequential_download=(
+                    item.sequential_download if item.sequential_download is not None else default_sequential_download
+                ),
+                first_last_piece_prio=(
+                    item.first_last_piece_prio
+                    if item.first_last_piece_prio is not None
+                    else default_first_last_piece_prio
+                ),
+                ratio_limit=item.ratio_limit if item.ratio_limit is not None else default_ratio_limit,
+                seeding_time_limit=(
+                    item.seeding_time_limit if item.seeding_time_limit is not None else default_seeding_time_limit
+                ),
+                download_limit=item.download_limit if item.download_limit is not None else default_download_limit,
+                upload_limit=item.upload_limit if item.upload_limit is not None else default_upload_limit,
             )
         )
     return validated
@@ -184,6 +206,12 @@ async def send_to_download_client(
         default_tags=effective_tags,
         default_paused=effective_paused,
         default_save_path=validated_save_path,
+        default_sequential_download=request.sequential_download,
+        default_first_last_piece_prio=request.first_last_piece_prio,
+        default_ratio_limit=request.ratio_limit,
+        default_seeding_time_limit=request.seeding_time_limit,
+        default_download_limit=request.download_limit,
+        default_upload_limit=request.upload_limit,
     )
 
     if target.type == "qbittorrent":
@@ -256,6 +284,11 @@ async def list_download_torrents_json(
             and _list_qb_torrents_with_telemetry is _default_list_qb_torrents_with_telemetry
         ):
             return await _list_qb_torrents_json(target, timeout)
+        if (
+            target.type == "transmission"
+            and _list_transmission_torrents_with_telemetry is _default_list_transmission_torrents_with_telemetry
+        ):
+            return await _list_transmission_torrents_json(target, timeout)
         payload = await list_download_torrents(client_id=client_id, settings=current)
         torrents = payload.get("torrents")
         if isinstance(torrents, list) and len(torrents) >= _JSON_ENCODE_OFFLOAD_MIN_ITEMS:

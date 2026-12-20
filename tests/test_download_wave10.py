@@ -131,7 +131,7 @@ async def test_transmission_probe_projects_fields_caches_labels_and_invalidates_
         assert probe1.default_save_path == "/downloads"
         assert probe1.available_tags == ["4k", "movies"]
         session_calls = [c for c in rpc_calls if c["method"] == "session-get"]
-        assert session_calls[-1]["arguments"]["fields"] == ["rpc-version", "download-dir"]
+        assert session_calls[-1]["arguments"]["fields"] == ["rpc-version", "download-dir", "download-dir-free-space"]
         assert len([c for c in rpc_calls if c["method"] == "torrent-get"]) == 1
 
         # Second probe within 30s TTL: uses cached labels, 0 torrent-get calls!

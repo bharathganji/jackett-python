@@ -1,5 +1,7 @@
+import asyncio
 import time
-from typing import Literal
+from collections.abc import Coroutine
+from typing import Any, Literal
 
 import httpx
 
@@ -13,6 +15,7 @@ from app.services.download_clients.qbittorrent.auth import (
     _qb_get_authed,
     _qb_post_authed,
 )
+from app.services.download_clients.qbittorrent.payload import _build_qb_limit_coroutines
 from app.services.download_clients.schemas import (
     DownloadClientUpstreamError,
     TorrentAction,
@@ -95,6 +98,7 @@ _QB_SIMPLE_ACTION_PATHS: dict[str, str] = {
     "reannounce": "/api/v2/torrents/reannounce",
     "top_prio": "/api/v2/torrents/topPrio",
     "toggle_sequential": "/api/v2/torrents/toggleSequentialDownload",
+    "toggle_first_last_prio": "/api/v2/torrents/toggleFirstLastPiecePrio",
 }
 
 
@@ -162,6 +166,87 @@ async def _qb_post_metadata_step(
         )
 
 
+async def _run_chained_steps(steps: list[Coroutine[Any, Any, None]]) -> None:
+    for step in steps:
+        await step
+
+
+def _build_qb_metadata_coroutines(
+    client: httpx.AsyncClient,
+    cfg: _ConfiguredClient,
+    state: _QbSessionState,
+    hashes_param: str,
+    *,
+    category: str | None,
+    add_tags: list[str] | None,
+    remove_tags: list[str] | None,
+    save_path: str | None,
+    ratio_limit: float | None,
+    seeding_time_limit: int | None,
+    download_limit: int | None,
+    upload_limit: int | None,
+    timeout: float,
+    deadline: float,
+) -> list[Coroutine[Any, Any, None]]:
+    coros: list[Coroutine[Any, Any, None]] = []
+
+    def _step(path: str, data: dict[str, str], name: str) -> Coroutine[Any, Any, None]:
+        return _qb_post_metadata_step(client, cfg, state, path, data, name, timeout, deadline)
+
+    cat_loc_steps: list[Coroutine[Any, Any, None]] = []
+    if category is not None:
+        cat_loc_steps.append(
+            _step("/api/v2/torrents/setCategory", {"hashes": hashes_param, "category": category}, "category")
+        )
+    if save_path is not None:
+        cat_loc_steps.append(
+            _step("/api/v2/torrents/setLocation", {"hashes": hashes_param, "location": save_path}, "save_path")
+        )
+    if len(cat_loc_steps) == 1:
+        coros.append(cat_loc_steps[0])
+    elif len(cat_loc_steps) > 1:
+        coros.append(_run_chained_steps(cat_loc_steps))
+
+    if add_tags and remove_tags and (set(add_tags) & set(remove_tags)):
+        coros.append(
+            _run_chained_steps(
+                [
+                    _step("/api/v2/torrents/addTags", {"hashes": hashes_param, "tags": ",".join(add_tags)}, "add_tags"),
+                    _step(
+                        "/api/v2/torrents/removeTags",
+                        {"hashes": hashes_param, "tags": ",".join(remove_tags)},
+                        "remove_tags",
+                    ),
+                ]
+            )
+        )
+    else:
+        if add_tags:
+            coros.append(
+                _step("/api/v2/torrents/addTags", {"hashes": hashes_param, "tags": ",".join(add_tags)}, "add_tags")
+            )
+        if remove_tags:
+            coros.append(
+                _step(
+                    "/api/v2/torrents/removeTags",
+                    {"hashes": hashes_param, "tags": ",".join(remove_tags)},
+                    "remove_tags",
+                )
+            )
+
+    coros.extend(
+        _build_qb_limit_coroutines(
+            _step,
+            hashes_param,
+            ratio_limit=ratio_limit,
+            seeding_time_limit=seeding_time_limit,
+            download_limit=download_limit,
+            upload_limit=upload_limit,
+        )
+    )
+    return coros
+
+
 async def _qb_update_metadata(
     cfg: _ConfiguredClient,
     hashes: list[str],
@@ -170,6 +255,10 @@ async def _qb_update_metadata(
     add_tags: list[str] | None,
     remove_tags: list[str] | None,
     save_path: str | None,
+    ratio_limit: float | None = None,
+    seeding_time_limit: int | None = None,
+    download_limit: int | None = None,
+    upload_limit: int | None = None,
     timeout: float,
 ) -> None:
     deadline = time.monotonic() + timeout
@@ -179,47 +268,27 @@ async def _qb_update_metadata(
         if not await _qb_ensure_authenticated(client, cfg, state, timeout, deadline=deadline):
             raise DownloadClientUpstreamError("Failed to authenticate with qBittorrent", status_code=502)
 
-        if category is not None:
-            await _qb_post_metadata_step(
-                client,
-                cfg,
-                state,
-                "/api/v2/torrents/setCategory",
-                {"hashes": hashes_param, "category": category},
-                "category",
-                timeout,
-                deadline,
-            )
-        if add_tags:
-            await _qb_post_metadata_step(
-                client,
-                cfg,
-                state,
-                "/api/v2/torrents/addTags",
-                {"hashes": hashes_param, "tags": ",".join(add_tags)},
-                "add_tags",
-                timeout,
-                deadline,
-            )
-        if remove_tags:
-            await _qb_post_metadata_step(
-                client,
-                cfg,
-                state,
-                "/api/v2/torrents/removeTags",
-                {"hashes": hashes_param, "tags": ",".join(remove_tags)},
-                "remove_tags",
-                timeout,
-                deadline,
-            )
-        if save_path is not None:
-            await _qb_post_metadata_step(
-                client,
-                cfg,
-                state,
-                "/api/v2/torrents/setLocation",
-                {"hashes": hashes_param, "location": save_path},
-                "save_path",
-                timeout,
-                deadline,
-            )
+        coros = _build_qb_metadata_coroutines(
+            client,
+            cfg,
+            state,
+            hashes_param,
+            category=category,
+            add_tags=add_tags,
+            remove_tags=remove_tags,
+            save_path=save_path,
+            ratio_limit=ratio_limit,
+            seeding_time_limit=seeding_time_limit,
+            download_limit=download_limit,
+            upload_limit=upload_limit,
+            timeout=timeout,
+            deadline=deadline,
+        )
+        if len(coros) == 1:
+            await coros[0]
+            return
+        if len(coros) > 1:
+            results = await asyncio.gather(*coros, return_exceptions=True)
+            for res in results:
+                if isinstance(res, BaseException):
+                    raise res

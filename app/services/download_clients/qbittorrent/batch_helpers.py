@@ -216,20 +216,57 @@ async def _qb_resume_after_file_selection(
     client: httpx.AsyncClient,
     cfg: _ConfiguredClient,
     state: _QbSessionState,
-    info_hash: str,
+    hashes_param: str,
     settings: Settings,
     deadline: float,
+    *,
+    semaphore: asyncio.Semaphore | None = None,
 ) -> str | None:
-    resume_timeout = _remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
-    if resume_timeout is None:
-        return "Batch download deadline exceeded"
-    try:
-        resume_resp = await _qb_post_pause_or_resume(client, cfg, state, "resume", info_hash, resume_timeout, deadline)
-    except (TimeoutError, httpx.TimeoutException):
-        return "Batch download deadline exceeded"
-    if resume_resp.status_code != 200:
-        return f"qBittorrent failed to resume torrent after file selection (HTTP {resume_resp.status_code})"
-    return None
+    async def _do_resume() -> str | None:
+        resume_timeout = _remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
+        if resume_timeout is None:
+            return "Batch download deadline exceeded"
+        try:
+            resume_resp = await _qb_post_pause_or_resume(
+                client, cfg, state, "resume", hashes_param, resume_timeout, deadline
+            )
+        except (TimeoutError, httpx.TimeoutException):
+            return "Batch download deadline exceeded"
+        if resume_resp.status_code != 200:
+            return f"qBittorrent failed to resume torrent after file selection (HTTP {resume_resp.status_code})"
+        return None
+
+    if semaphore is not None:
+        async with semaphore:
+            return await _do_resume()
+    return await _do_resume()
+
+
+async def _qb_post_file_prio_once(
+    client: httpx.AsyncClient,
+    cfg: _ConfiguredClient,
+    state: _QbSessionState,
+    payload: dict[str, str],
+    settings: Settings,
+    deadline: float,
+    semaphore: asyncio.Semaphore | None,
+) -> tuple[int | None, str | None]:
+    async def _call() -> tuple[int | None, str | None]:
+        prio_timeout = _remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
+        if prio_timeout is None:
+            return None, "Batch download deadline exceeded"
+        try:
+            resp = await _qb_post_authed(
+                client, cfg, state, "/api/v2/torrents/filePrio", payload, prio_timeout, deadline=deadline
+            )
+        except (TimeoutError, httpx.TimeoutException):
+            return None, "Batch download deadline exceeded"
+        return resp.status_code, None
+
+    if semaphore is not None:
+        async with semaphore:
+            return await _call()
+    return await _call()
 
 
 async def _qb_apply_unwanted_files_after_add(
@@ -241,29 +278,31 @@ async def _qb_apply_unwanted_files_after_add(
     requested_paused: bool,
     settings: Settings,
     deadline: float,
+    *,
+    semaphore: asyncio.Semaphore | None = None,
+    defer_resume: bool = False,
 ) -> str | None:
     payload = {"hash": info_hash, "id": "|".join(str(idx) for idx in unwanted_indices), "priority": "0"}
     for attempt in range(len(_QB_FILE_PRIO_RETRY_DELAYS) + 1):
-        prio_timeout = _remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
-        if prio_timeout is None:
-            return "Batch download deadline exceeded"
-        try:
-            resp = await _qb_post_authed(
-                client, cfg, state, "/api/v2/torrents/filePrio", payload, prio_timeout, deadline=deadline
-            )
-        except (TimeoutError, httpx.TimeoutException):
-            return "Batch download deadline exceeded"
-        if resp.status_code == 200:
+        status_code, call_err = await _qb_post_file_prio_once(
+            client, cfg, state, payload, settings, deadline, semaphore
+        )
+        if call_err is not None:
+            return call_err
+        assert status_code is not None
+        if status_code == 200:
             break
-        if resp.status_code not in (404, 409) or attempt >= len(_QB_FILE_PRIO_RETRY_DELAYS):
-            return f"qBittorrent failed to apply file selection (HTTP {resp.status_code})"
+        if status_code not in (404, 409) or attempt >= len(_QB_FILE_PRIO_RETRY_DELAYS):
+            return f"qBittorrent failed to apply file selection (HTTP {status_code})"
         delay = _QB_FILE_PRIO_RETRY_DELAYS[attempt]
         if deadline - time.monotonic() <= delay:
             return "Batch download deadline exceeded"
         await asyncio.sleep(delay)
 
-    if not requested_paused:
-        return await _qb_resume_after_file_selection(client, cfg, state, info_hash, settings, deadline)
+    if not requested_paused and not defer_resume:
+        return await _qb_resume_after_file_selection(
+            client, cfg, state, info_hash, settings, deadline, semaphore=semaphore
+        )
     return None
 
 
@@ -276,11 +315,23 @@ async def _qb_handle_post_add_file_selection(
     requested_paused: bool,
     settings: Settings,
     deadline: float,
+    *,
+    semaphore: asyncio.Semaphore | None = None,
+    defer_resume: bool = False,
 ) -> tuple[str | None, bool]:
     """Apply file selection post-add and roll back on failure. Returns (error_message, remains_in_client)."""
     try:
         prio_err = await _qb_apply_unwanted_files_after_add(
-            client, cfg, state, info_hash, unwanted_indices, requested_paused, settings, deadline
+            client,
+            cfg,
+            state,
+            info_hash,
+            unwanted_indices,
+            requested_paused,
+            settings,
+            deadline,
+            semaphore=semaphore,
+            defer_resume=defer_resume,
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("qBittorrent post-add file selection failed (%s)", type(exc).__name__)

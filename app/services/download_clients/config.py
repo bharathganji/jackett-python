@@ -127,6 +127,7 @@ def _client_info(
     category_save_paths: dict[str, str] | None = None,
     available_tags: list[str] | None = None,
     default_save_path: str | None = None,
+    free_space_bytes: int | None = None,
     supports_tags: bool | None = None,
 ) -> DownloadClientInfo:
     return DownloadClientInfo(
@@ -139,6 +140,7 @@ def _client_info(
         category_save_paths=category_save_paths if category_save_paths is not None else {},
         available_tags=available_tags if available_tags is not None else [],
         default_save_path=default_save_path,
+        free_space_bytes=free_space_bytes,
         default_category=cfg.default_category,
         default_tags=list(cfg.default_tags),
         default_paused=cfg.default_paused,

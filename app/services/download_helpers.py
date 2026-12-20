@@ -211,6 +211,41 @@ def _safe_optional_str(value: Any) -> str | None:
     return cleaned or None
 
 
+def _safe_positive_int(value: Any) -> int | None:
+    parsed = _safe_non_negative_int(value)
+    return parsed if parsed is not None and parsed > 0 else None
+
+
+def _safe_positive_float(value: Any) -> float | None:
+    parsed = _safe_non_negative_float(value)
+    return parsed if parsed is not None and parsed > 0.0 else None
+
+
+def sanitize_tracker_url(raw_url: Any) -> str:
+    """Sanitize a tracker announce URL to scheme://host[:port], stripping passkeys, paths, and query strings."""
+    if not isinstance(raw_url, str):
+        return ""
+    cleaned = _CONTROL_RE.sub("", raw_url).strip()
+    if not cleaned:
+        return ""
+    if "://" not in cleaned:
+        return cleaned
+    try:
+        parsed = urlparse(cleaned)
+    except ValueError:
+        return ""
+    scheme = (parsed.scheme or "").lower()
+    hostname = parsed.hostname
+    if not scheme or not hostname:
+        return ""
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    return f"{scheme}://{host}:{port}" if port is not None else f"{scheme}://{host}"
+
+
 def normalize_qb_torrent(raw: dict[str, Any]) -> dict[str, Any] | None:
     """Normalize a qBittorrent /api/v2/torrents/info entry into the API response shape."""
     info_hash = str(raw.get("hash") or "").strip().lower()
@@ -237,6 +272,11 @@ def normalize_qb_torrent(raw: dict[str, Any]) -> dict[str, Any] | None:
     added_on = _safe_non_negative_int(raw.get("added_on"))
     error_message = _safe_optional_str(raw.get("error_message")) or _safe_optional_str(raw.get("tracker_msg"))
 
+    raw_seq = raw.get("seq_dl")
+    sequential_download = raw_seq if isinstance(raw_seq, bool) else None
+    raw_fl = raw.get("f_l_piece_prio")
+    first_last_piece_prio = raw_fl if isinstance(raw_fl, bool) else None
+
     return {
         "info_hash": info_hash,
         "name": str(raw.get("name") or ""),
@@ -256,7 +296,27 @@ def normalize_qb_torrent(raw: dict[str, Any]) -> dict[str, Any] | None:
         "num_leechs": _safe_non_negative_int(raw.get("num_leechs")),
         "added_on": added_on if added_on and added_on > 0 else None,
         "error_message": error_message,
+        "sequential_download": sequential_download,
+        "first_last_piece_prio": first_last_piece_prio,
+        "ratio_limit": _safe_positive_float(raw.get("ratio_limit")),
+        "seeding_time_limit": _safe_positive_int(raw.get("seeding_time_limit")),
+        "download_limit": _safe_positive_int(raw.get("dl_limit")),
+        "upload_limit": _safe_positive_int(raw.get("up_limit")),
     }
+
+
+def _extract_transmission_limits(raw: dict[str, Any]) -> tuple[float | None, int | None, int | None, int | None]:
+    ratio_limit = (
+        _safe_positive_float(raw.get("seedRatioLimit")) if _safe_int(raw.get("seedRatioMode"), 0) == 1 else None
+    )
+    seeding_time_limit = (
+        _safe_positive_int(raw.get("seedIdleLimit")) if _safe_int(raw.get("seedIdleMode"), 0) == 1 else None
+    )
+    raw_dl = _safe_positive_int(raw.get("downloadLimit")) if raw.get("downloadLimited") is True else None
+    raw_ul = _safe_positive_int(raw.get("uploadLimit")) if raw.get("uploadLimited") is True else None
+    download_limit = raw_dl * 1000 if raw_dl is not None else None
+    upload_limit = raw_ul * 1000 if raw_ul is not None else None
+    return ratio_limit, seeding_time_limit, download_limit, upload_limit
 
 
 def normalize_transmission_torrent(raw: dict[str, Any]) -> dict[str, Any] | None:
@@ -283,6 +343,7 @@ def normalize_transmission_torrent(raw: dict[str, Any]) -> dict[str, Any] | None
     raw_dir = raw.get("downloadDir")
     save_path = raw_dir.strip() if isinstance(raw_dir, str) and raw_dir.strip() else None
     added_on = _safe_non_negative_int(raw.get("addedDate"))
+    ratio_limit, seeding_time_limit, download_limit, upload_limit = _extract_transmission_limits(raw)
 
     return {
         "info_hash": info_hash,
@@ -303,4 +364,10 @@ def normalize_transmission_torrent(raw: dict[str, Any]) -> dict[str, Any] | None
         "num_leechs": _safe_non_negative_int(raw.get("peersGettingFromUs")),
         "added_on": added_on if added_on and added_on > 0 else None,
         "error_message": _safe_optional_str(raw.get("errorString")),
+        "sequential_download": None,
+        "first_last_piece_prio": None,
+        "ratio_limit": ratio_limit,
+        "seeding_time_limit": seeding_time_limit,
+        "download_limit": download_limit,
+        "upload_limit": upload_limit,
     }
