@@ -175,6 +175,12 @@ def test_get_download_torrents_qbittorrent_and_errors(
         "num_leechs": None,
         "added_on": None,
         "error_message": None,
+        "sequential_download": None,
+        "first_last_piece_prio": None,
+        "ratio_limit": None,
+        "seeding_time_limit": None,
+        "download_limit": None,
+        "upload_limit": None,
     }
     assert data["torrents"][1]["state"] == "paused"
     assert data["torrents"][1]["eta"] is None

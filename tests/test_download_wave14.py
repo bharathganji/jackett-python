@@ -502,12 +502,17 @@ def test_qbittorrent_update_metadata_and_save_path_validation(monkeypatch: pytes
         )
         assert ok.status_code == 200
         assert ok.json() == {"client_id": "qbittorrent", "hashes": [VALID_HASH], "success": True}
-        assert recorded == [
+        expected_calls = [
             ("/api/v2/torrents/setCategory", {"hashes": [VALID_HASH], "category": ["movies"]}),
             ("/api/v2/torrents/addTags", {"hashes": [VALID_HASH], "tags": ["hd,remux"]}),
             ("/api/v2/torrents/removeTags", {"hashes": [VALID_HASH], "tags": ["temp"]}),
             ("/api/v2/torrents/setLocation", {"hashes": [VALID_HASH], "location": ["/downloads/movies/4k"]}),
         ]
+        assert len(recorded) == len(expected_calls)
+        for call in expected_calls:
+            assert call in recorded
+        paths = [path for path, _ in recorded]
+        assert paths.index("/api/v2/torrents/setCategory") < paths.index("/api/v2/torrents/setLocation")
 
 
 def test_transmission_update_metadata_labels_location_and_capability_checks(monkeypatch: pytest.MonkeyPatch) -> None:

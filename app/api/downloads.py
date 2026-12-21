@@ -18,14 +18,17 @@ from app.services.download_clients import (
     DownloadSpeedLimitResponse,
     DownloadTorrentActionRequest,
     DownloadTorrentActionResponse,
+    DownloadTorrentDiagnosticsResponse,
     DownloadTorrentFilesResponse,
     DownloadTorrentFilesUpdateRequest,
     DownloadTorrentFilesUpdateResponse,
     DownloadTorrentMetadataRequest,
     DownloadTorrentMetadataResponse,
     DownloadTorrentsResponse,
+    get_download_torrent_diagnostics,
     list_download_clients,
     list_download_torrent_files,
+    list_download_torrent_files_json,
     list_download_torrents,
     list_download_torrents_json,
     perform_download_torrent_action,
@@ -167,13 +170,30 @@ async def _torrent_action_handler(
     return await perform_download_torrent_action(request, settings=settings)
 
 
+_default_list_download_torrent_files = list_download_torrent_files
+
+
 async def _get_torrent_files_handler(
     hash: str,
     client_id: str | None = None,
     settings: Settings = Depends(get_request_settings),
-) -> DownloadTorrentFilesResponse:
+) -> Response:
     """List normalized files and priorities for a queued torrent."""
-    return await list_download_torrent_files(hash, client_id=client_id, settings=settings)
+    if list_download_torrent_files is not _default_list_download_torrent_files:
+        payload = await list_download_torrent_files(hash, client_id=client_id, settings=settings)
+        encoded = json.dumps(payload.model_dump(), separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    else:
+        encoded = await list_download_torrent_files_json(hash, client_id=client_id, settings=settings)
+    return Response(content=encoded, media_type="application/json")
+
+
+async def _get_torrent_diagnostics_handler(
+    hash: str,
+    client_id: str | None = None,
+    settings: Settings = Depends(get_request_settings),
+) -> DownloadTorrentDiagnosticsResponse:
+    """Fetch on-demand tracker status and swarm diagnostics for a queued torrent."""
+    return await get_download_torrent_diagnostics(hash, client_id=client_id, settings=settings)
 
 
 async def _update_torrent_files_handler(
@@ -247,6 +267,12 @@ def build_downloads_router() -> APIRouter:
         _torrent_action_handler,
         methods=["POST"],
         response_model=DownloadTorrentActionResponse,
+    )
+    router.add_api_route(
+        "/torrents/diagnostics",
+        _get_torrent_diagnostics_handler,
+        methods=["GET"],
+        response_model=DownloadTorrentDiagnosticsResponse,
     )
     router.add_api_route(
         "/torrents/files",

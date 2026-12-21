@@ -56,6 +56,9 @@ async def _qb_fetch_transfer_info_best_effort(
         payload = json.loads(response.content)
         if not isinstance(payload, dict):
             return None, None
+        free_space = safe_non_negative_int(payload.get("free_space_on_disk"))
+        if free_space is not None:
+            state.last_free_space_bytes = free_space
         return (
             safe_non_negative_int(payload.get("dl_info_speed")),
             safe_non_negative_int(payload.get("up_info_speed")),
@@ -95,6 +98,11 @@ async def _list_qb_torrents_fallback(
     timeout: float,
     deadline: float,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    preserved_free_space = safe_non_negative_int(state.sync_server_state.get("free_space_on_disk"))
+    if preserved_free_space is None:
+        preserved_free_space = state.last_free_space_bytes
+    if preserved_free_space is not None:
+        state.last_free_space_bytes = preserved_free_space
     state.reset_sync_cache()
     response, telemetry_vals = await _run_primary_with_telemetry(
         _qb_get_authed(client, cfg, state, "/api/v2/torrents/info", timeout, deadline=deadline),
@@ -127,7 +135,8 @@ async def _list_qb_torrents_fallback(
 
     dl_speed, up_speed = telemetry_vals[0]
     alt_speed_enabled = telemetry_vals[1]
-    telemetry = build_download_telemetry(None, dl_speed, up_speed, alt_speed_enabled)
+    free_space_bytes = state.last_free_space_bytes if state.last_free_space_bytes is not None else preserved_free_space
+    telemetry = build_download_telemetry(free_space_bytes, dl_speed, up_speed, alt_speed_enabled)
     return torrents, telemetry
 
 

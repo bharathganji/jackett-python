@@ -20,6 +20,7 @@ from app.services.download_clients.schemas import (
     _ConfiguredClient,
     _QbSessionState,
 )
+from app.services.download_helpers import safe_non_negative_int
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +77,42 @@ async def _qb_fetch_default_save_path_best_effort(
         return None
 
 
+async def _qb_fetch_free_space_best_effort(
+    client: httpx.AsyncClient,
+    cfg: _ConfiguredClient,
+    state: _QbSessionState,
+    timeout: float,
+    *,
+    deadline: float | None = None,
+) -> int | None:
+    if state.last_free_space_bytes is not None:
+        return state.last_free_space_bytes
+    try:
+        response = await _qb_get_authed(
+            client,
+            cfg,
+            state,
+            "/api/v2/sync/maindata",
+            timeout,
+            params={"rid": "0"},
+            deadline=deadline,
+        )
+        if response.status_code != 200:
+            return None
+        payload = response.json()
+        if not isinstance(payload, dict):
+            return None
+        server_state = payload.get("server_state")
+        if not isinstance(server_state, dict):
+            return None
+        free_space = safe_non_negative_int(server_state.get("free_space_on_disk"))
+        if free_space is not None:
+            state.last_free_space_bytes = free_space
+        return free_space
+    except Exception:  # noqa: BLE001
+        return None
+
+
 async def _probe_qbittorrent(cfg: _ConfiguredClient, timeout: float) -> DownloadClientInfo:
     deadline = time.monotonic() + timeout
     try:
@@ -99,10 +136,14 @@ async def _probe_qbittorrent(cfg: _ConfiguredClient, timeout: float) -> Download
                         _qb_fetch_default_save_path_best_effort(client, cfg, state, meta_remaining, deadline=deadline),
                         None,
                     ),
+                    (
+                        _qb_fetch_free_space_best_effort(client, cfg, state, meta_remaining, deadline=deadline),
+                        None,
+                    ),
                 ],
                 deadline=deadline,
             )
-            available_tags, default_save_path = telemetry[0], telemetry[1]
+            available_tags, default_save_path, free_space_bytes = telemetry[0], telemetry[1], telemetry[2]
             if response.status_code != 200:
                 return _client_info(cfg, reachable=False, categories=[])
 
@@ -114,6 +155,7 @@ async def _probe_qbittorrent(cfg: _ConfiguredClient, timeout: float) -> Download
                 category_save_paths=category_save_paths,
                 available_tags=available_tags,
                 default_save_path=default_save_path,
+                free_space_bytes=free_space_bytes,
             )
     except Exception as exc:  # noqa: BLE001
         logger.warning("qBittorrent probe failed (%s)", type(exc).__name__)

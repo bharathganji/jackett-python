@@ -1,6 +1,8 @@
 import asyncio
 import logging
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
+from typing import Any
 
 import httpx
 
@@ -23,6 +25,70 @@ from app.services.torrent_proxy import (
 logger = logging.getLogger(__name__)
 
 
+def _format_qb_ratio_limit(ratio_limit: float | None) -> str:
+    if ratio_limit is None or ratio_limit == -2.0:
+        return "-2"
+    if ratio_limit <= 0.0:
+        return "-1"
+    return str(ratio_limit)
+
+
+def _format_qb_seeding_time_limit(seeding_time_limit: int | None) -> str:
+    if seeding_time_limit is None or seeding_time_limit == -2:
+        return "-2"
+    if seeding_time_limit <= 0:
+        return "-1"
+    return str(seeding_time_limit)
+
+
+def _format_qb_speed_limit(limit: int) -> str:
+    return "0" if limit <= 0 else str(limit)
+
+
+_QbMetadataStepFn = Callable[[str, dict[str, str], str], Coroutine[Any, Any, None]]
+
+
+def _build_qb_limit_coroutines(
+    step_fn: _QbMetadataStepFn,
+    hashes_param: str,
+    *,
+    ratio_limit: float | None,
+    seeding_time_limit: int | None,
+    download_limit: int | None,
+    upload_limit: int | None,
+) -> list[Coroutine[Any, Any, None]]:
+    coros: list[Coroutine[Any, Any, None]] = []
+    if ratio_limit is not None or seeding_time_limit is not None:
+        coros.append(
+            step_fn(
+                "/api/v2/torrents/setShareLimits",
+                {
+                    "hashes": hashes_param,
+                    "ratioLimit": _format_qb_ratio_limit(ratio_limit),
+                    "seedingTimeLimit": _format_qb_seeding_time_limit(seeding_time_limit),
+                },
+                "share_limits",
+            )
+        )
+    if download_limit is not None:
+        coros.append(
+            step_fn(
+                "/api/v2/torrents/setDownloadLimit",
+                {"hashes": hashes_param, "limit": _format_qb_speed_limit(download_limit)},
+                "download_limit",
+            )
+        )
+    if upload_limit is not None:
+        coros.append(
+            step_fn(
+                "/api/v2/torrents/setUploadLimit",
+                {"hashes": hashes_param, "limit": _format_qb_speed_limit(upload_limit)},
+                "upload_limit",
+            )
+        )
+    return coros
+
+
 @dataclass
 class _PreparedQbItem:
     item: _ValidatedItem
@@ -33,11 +99,46 @@ class _PreparedQbItem:
     early_result: DownloadItemResult | None = None
 
 
+def _apply_qb_optional_limits(
+    data: dict[str, str],
+    *,
+    ratio_limit: float | None = None,
+    seeding_time_limit: int | None = None,
+    download_limit: int | None = None,
+    upload_limit: int | None = None,
+) -> None:
+    if ratio_limit is not None:
+        if ratio_limit == -2.0:
+            data["ratioLimit"] = "-2"
+        elif ratio_limit <= 0.0:
+            data["ratioLimit"] = "-1"
+        else:
+            data["ratioLimit"] = str(ratio_limit)
+    if seeding_time_limit is not None:
+        if seeding_time_limit == -2:
+            data["seedingTimeLimit"] = "-2"
+        elif seeding_time_limit <= 0:
+            data["seedingTimeLimit"] = "-1"
+        else:
+            data["seedingTimeLimit"] = str(seeding_time_limit)
+    if download_limit is not None:
+        data["dlLimit"] = "0" if download_limit <= 0 else str(download_limit)
+    if upload_limit is not None:
+        data["upLimit"] = "0" if upload_limit <= 0 else str(upload_limit)
+
+
 def _build_qb_form_data(
     category: str | None,
     tags: list[str],
     paused: bool,
     save_path: str | None,
+    *,
+    sequential_download: bool | None = None,
+    first_last_piece_prio: bool | None = None,
+    ratio_limit: float | None = None,
+    seeding_time_limit: int | None = None,
+    download_limit: int | None = None,
+    upload_limit: int | None = None,
 ) -> dict[str, str]:
     data: dict[str, str] = {"paused": "true" if paused else "false"}
     if category:
@@ -48,6 +149,17 @@ def _build_qb_form_data(
             data["tags"] = ",".join(cleaned_tags)
     if save_path:
         data["savepath"] = save_path
+    if sequential_download is not None:
+        data["sequentialDownload"] = "true" if sequential_download else "false"
+    if first_last_piece_prio is not None:
+        data["firstLastPiecePrio"] = "true" if first_last_piece_prio else "false"
+    _apply_qb_optional_limits(
+        data,
+        ratio_limit=ratio_limit,
+        seeding_time_limit=seeding_time_limit,
+        download_limit=download_limit,
+        upload_limit=upload_limit,
+    )
     return data
 
 
@@ -64,7 +176,18 @@ def _prepare_ready_magnet_item(
     item_paused = item.paused if item.paused is not None else paused
     effective_paused = True if item.unwanted_file_indices else item_paused
     item_save_path = item.save_path if item.save_path is not None else save_path
-    data = _build_qb_form_data(item_category, item_tags, effective_paused, item_save_path)
+    data = _build_qb_form_data(
+        item_category,
+        item_tags,
+        effective_paused,
+        item_save_path,
+        sequential_download=item.sequential_download,
+        first_last_piece_prio=item.first_last_piece_prio,
+        ratio_limit=item.ratio_limit,
+        seeding_time_limit=item.seeding_time_limit,
+        download_limit=item.download_limit,
+        upload_limit=item.upload_limit,
+    )
     data["urls"] = item.magnet_uri
     return _PreparedQbItem(
         item=item,
@@ -84,7 +207,18 @@ async def _prepare_qb_payload(
     settings: Settings,
     fetch_timeout: float,
 ) -> tuple[dict[str, str], dict[str, tuple[str, bytes, str]] | None, str | None]:
-    data = _build_qb_form_data(category, tags, paused, save_path)
+    data = _build_qb_form_data(
+        category,
+        tags,
+        paused,
+        save_path,
+        sequential_download=item.sequential_download,
+        first_last_piece_prio=item.first_last_piece_prio,
+        ratio_limit=item.ratio_limit,
+        seeding_time_limit=item.seeding_time_limit,
+        download_limit=item.download_limit,
+        upload_limit=item.upload_limit,
+    )
 
     if item.magnet_uri is not None:
         data["urls"] = item.magnet_uri

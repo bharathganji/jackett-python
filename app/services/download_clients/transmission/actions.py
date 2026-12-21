@@ -1,3 +1,4 @@
+import asyncio
 import time
 from typing import Any
 
@@ -6,6 +7,7 @@ import httpx
 from app.services.download_clients.http import (
     _acquire_download_http_client,
     _acquire_lock_with_deadline,
+    _cancel_and_await_tasks,
     _decode_json_response,
     _get_transmission_session_state,
 )
@@ -16,8 +18,16 @@ from app.services.download_clients.schemas import (
     _ConfiguredClient,
     _TransmissionSessionState,
 )
+from app.services.download_clients.transmission.limits import _build_transmission_limit_arguments
 from app.services.download_clients.transmission.probe import _transmission_supports_labels
 from app.services.download_clients.transmission.rpc import _transmission_rpc_call_shared
+
+__all__ = [
+    "_build_transmission_limit_arguments",
+    "_transmission_perform_action",
+    "_transmission_set_speed_limit",
+    "_transmission_update_metadata",
+]
 
 
 async def _transmission_set_speed_limit(
@@ -70,6 +80,7 @@ async def _transmission_set_speed_limit(
             set_body = _decode_json_response(set_resp, "Invalid speed limit update response from Transmission")
             if not isinstance(set_body, dict) or set_body.get("result") != "success":
                 raise DownloadClientUpstreamError("Transmission rejected session-set request", status_code=502)
+            state.invalidate_session_telemetry()
             return target_enabled
 
 
@@ -112,6 +123,8 @@ async def _transmission_perform_action(
 ) -> None:
     if action == "toggle_sequential":
         raise DownloadItemValidationError("Sequential download toggle is not supported by Transmission")
+    if action == "toggle_first_last_prio":
+        raise DownloadItemValidationError("First/last piece priority toggle is not supported by Transmission")
 
     deadline = time.monotonic() + timeout
     if action in _TRANSMISSION_SIMPLE_ACTION_METHODS:
@@ -150,7 +163,25 @@ def _merge_transmission_labels(
     return merged
 
 
-async def _transmission_update_labels(
+def _group_hashes_by_merged_labels(
+    hashes: list[str],
+    existing_by_hash: dict[str, object],
+    add_tags: list[str] | None,
+    remove_tags: list[str] | None,
+) -> list[tuple[list[str], list[str]]]:
+    groups: dict[tuple[str, ...], list[str]] = {}
+    for torrent_hash in hashes:
+        updated_labels = _merge_transmission_labels(existing_by_hash.get(torrent_hash), add_tags, remove_tags)
+        key = tuple(updated_labels)
+        bucket = groups.get(key)
+        if bucket is None:
+            bucket = []
+            groups[key] = bucket
+        bucket.append(torrent_hash)
+    return [(group_hashes, list(label_tuple)) for label_tuple, group_hashes in groups.items()]
+
+
+async def _prepare_transmission_label_groups(
     client: httpx.AsyncClient,
     cfg: _ConfiguredClient,
     state: _TransmissionSessionState,
@@ -159,7 +190,7 @@ async def _transmission_update_labels(
     remove_tags: list[str] | None,
     timeout: float,
     deadline: float,
-) -> None:
+) -> list[tuple[list[str], list[str]]]:
     supports_labels = await _transmission_supports_labels(client, cfg, state, timeout, deadline=deadline)
     if not supports_labels:
         raise DownloadItemValidationError("Transmission RPC version does not support labels (requires RPC >= 16)")
@@ -185,18 +216,72 @@ async def _transmission_update_labels(
         if isinstance(raw_hash, str) and raw_hash.strip():
             existing_by_hash[raw_hash.strip().lower()] = torrent.get("labels")
 
-    for torrent_hash in hashes:
-        updated_labels = _merge_transmission_labels(existing_by_hash.get(torrent_hash), add_tags, remove_tags)
-        await _transmission_rpc_expect_success(
-            client,
-            cfg,
-            {"method": "torrent-set", "arguments": {"ids": [torrent_hash], "labels": updated_labels}},
-            state,
+    return _group_hashes_by_merged_labels(hashes, existing_by_hash, add_tags, remove_tags)
+
+
+async def _dispatch_transmission_write_rpcs(
+    client: httpx.AsyncClient,
+    cfg: _ConfiguredClient,
+    state: _TransmissionSessionState,
+    write_specs: list[tuple[dict[str, Any], str]],
+    timeout: float,
+    deadline: float,
+    concurrency: int,
+) -> None:
+    if not write_specs:
+        return
+    if len(write_specs) == 1:
+        payload, label = write_specs[0]
+        await _transmission_rpc_expect_success(client, cfg, payload, state, label, timeout, deadline)
+        return
+
+    semaphore = asyncio.Semaphore(max(1, concurrency))
+
+    async def _run_one(payload: dict[str, Any], label: str) -> None:
+        async with semaphore:
+            await _transmission_rpc_expect_success(client, cfg, payload, state, label, timeout, deadline)
+
+    tasks = [asyncio.create_task(_run_one(payload, label)) for payload, label in write_specs]
+    try:
+        pending: set[asyncio.Task[None]] = set(tasks)
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_EXCEPTION)
+            for finished in done:
+                exc = finished.exception()
+                if exc is not None:
+                    await _cancel_and_await_tasks(tasks)
+                    raise exc
+    except BaseException:
+        await _cancel_and_await_tasks(tasks)
+        raise
+
+
+async def _transmission_update_labels(
+    client: httpx.AsyncClient,
+    cfg: _ConfiguredClient,
+    state: _TransmissionSessionState,
+    hashes: list[str],
+    add_tags: list[str] | None,
+    remove_tags: list[str] | None,
+    timeout: float,
+    deadline: float,
+    *,
+    concurrency: int = 5,
+) -> None:
+    label_groups = await _prepare_transmission_label_groups(
+        client, cfg, state, hashes, add_tags, remove_tags, timeout, deadline
+    )
+    write_specs: list[tuple[dict[str, Any], str]] = [
+        (
+            {"method": "torrent-set", "arguments": {"ids": group_hashes, "labels": updated_labels}},
             "torrent-set labels",
-            timeout,
-            deadline,
         )
-    state.labels_cached_until = 0.0
+        for group_hashes, updated_labels in label_groups
+    ]
+    try:
+        await _dispatch_transmission_write_rpcs(client, cfg, state, write_specs, timeout, deadline, concurrency)
+    finally:
+        state.labels_cached_until = 0.0
 
 
 async def _transmission_update_metadata(
@@ -206,20 +291,52 @@ async def _transmission_update_metadata(
     add_tags: list[str] | None,
     remove_tags: list[str] | None,
     save_path: str | None,
+    ratio_limit: float | None = None,
+    seeding_time_limit: int | None = None,
+    download_limit: int | None = None,
+    upload_limit: int | None = None,
     timeout: float,
+    concurrency: int = 5,
 ) -> None:
     deadline = time.monotonic() + timeout
+    limit_args = _build_transmission_limit_arguments(
+        ratio_limit=ratio_limit,
+        seeding_time_limit=seeding_time_limit,
+        download_limit=download_limit,
+        upload_limit=upload_limit,
+    )
     async with _acquire_download_http_client(timeout, client_type="transmission") as client:
         state = _get_transmission_session_state(cfg)
+        write_specs: list[tuple[dict[str, Any], str]] = []
+        attempted_labels = False
+
         if add_tags or remove_tags:
-            await _transmission_update_labels(client, cfg, state, hashes, add_tags, remove_tags, timeout, deadline)
-        if save_path is not None:
-            await _transmission_rpc_expect_success(
-                client,
-                cfg,
-                {"method": "torrent-set-location", "arguments": {"ids": hashes, "location": save_path, "move": True}},
-                state,
-                "torrent-set-location",
-                timeout,
-                deadline,
+            label_groups = await _prepare_transmission_label_groups(
+                client, cfg, state, hashes, add_tags, remove_tags, timeout, deadline
             )
+            attempted_labels = True
+            for group_hashes, updated_labels in label_groups:
+                arguments: dict[str, Any] = {"ids": group_hashes, "labels": updated_labels, **limit_args}
+                write_specs.append(({"method": "torrent-set", "arguments": arguments}, "torrent-set labels"))
+        elif limit_args:
+            write_specs.append(
+                ({"method": "torrent-set", "arguments": {"ids": hashes, **limit_args}}, "torrent-set limits")
+            )
+
+        if save_path is not None:
+            write_specs.append(
+                (
+                    {
+                        "method": "torrent-set-location",
+                        "arguments": {"ids": hashes, "location": save_path, "move": True},
+                    },
+                    "torrent-set-location",
+                )
+            )
+
+        try:
+            await _dispatch_transmission_write_rpcs(client, cfg, state, write_specs, timeout, deadline, concurrency)
+        finally:
+            if attempted_labels:
+                state.labels_cached_until = 0.0
+            state.sync_cached_json = None
