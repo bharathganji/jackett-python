@@ -14,7 +14,7 @@ class Settings(BaseSettings):
     CORS_ALLOWED_ORIGINS: str = ""
     CORS_ALLOW_CREDENTIALS: bool = False
     CACHE_DIR: str = ""
-    MAX_CONCURRENT_INDEXERS: int = Field(default=10, ge=1)
+    MAX_CONCURRENT_INDEXERS: int = Field(default=25, ge=1)
     MAX_INDEXER_IDS: int = Field(default=100, ge=1)
     MAX_QUERY_LENGTH: int = Field(default=500, ge=1)
     SEARCH_DEADLINE_SECONDS: float = Field(default=120.0, gt=0.0, allow_inf_nan=False)
@@ -26,7 +26,7 @@ class Settings(BaseSettings):
     CIRCUIT_BREAKER_FAILURE_THRESHOLD: int = Field(default=5, ge=1)
     CIRCUIT_BREAKER_COOLDOWN_SECONDS: float = Field(default=60.0, ge=0.0, allow_inf_nan=False)
     HTTP_MAX_CONNECTIONS: int = Field(default=100, ge=1)
-    HTTP_MAX_KEEPALIVE_CONNECTIONS: int = Field(default=20, ge=0)
+    HTTP_MAX_KEEPALIVE_CONNECTIONS: int = Field(default=30, ge=0)
     RETRY_MAX_ATTEMPTS: int = Field(default=2, ge=0)
     RETRY_BASE_DELAY_SECONDS: float = Field(default=0.25, ge=0.0, allow_inf_nan=False)
     AUTH_FAILURE_COOLDOWN_SECONDS: float = Field(default=5.0, ge=0.0, allow_inf_nan=False)

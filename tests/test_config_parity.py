@@ -111,7 +111,7 @@ def test_numeric_settings_enforce_bounds_and_accept_valid_boundaries(
 def test_numeric_settings_preserve_defaults() -> None:
     defaults = Settings()
     assert defaults.PORT == 9889
-    assert defaults.MAX_CONCURRENT_INDEXERS == 10
+    assert defaults.MAX_CONCURRENT_INDEXERS == 25
     assert defaults.MAX_INDEXER_IDS == 100
     assert defaults.MAX_QUERY_LENGTH == 500
     assert defaults.SEARCH_DEADLINE_SECONDS == 120.0
@@ -121,7 +121,7 @@ def test_numeric_settings_preserve_defaults() -> None:
     assert defaults.CIRCUIT_BREAKER_FAILURE_THRESHOLD == 5
     assert defaults.CIRCUIT_BREAKER_COOLDOWN_SECONDS == 60.0
     assert defaults.HTTP_MAX_CONNECTIONS == 100
-    assert defaults.HTTP_MAX_KEEPALIVE_CONNECTIONS == 20
+    assert defaults.HTTP_MAX_KEEPALIVE_CONNECTIONS == 30
     assert defaults.RETRY_MAX_ATTEMPTS == 2
     assert defaults.RETRY_BASE_DELAY_SECONDS == 0.0
     assert defaults.AUTH_FAILURE_COOLDOWN_SECONDS == 5.0
