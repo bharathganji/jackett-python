@@ -14,7 +14,7 @@ class Settings(BaseSettings):
     CORS_ALLOWED_ORIGINS: str = ""
     CORS_ALLOW_CREDENTIALS: bool = False
     CACHE_DIR: str = ""
-    MAX_CONCURRENT_INDEXERS: int = Field(default=10, ge=1)
+    MAX_CONCURRENT_INDEXERS: int = Field(default=25, ge=1)
     MAX_INDEXER_IDS: int = Field(default=100, ge=1)
     MAX_QUERY_LENGTH: int = Field(default=500, ge=1)
     SEARCH_DEADLINE_SECONDS: float = Field(default=120.0, gt=0.0, allow_inf_nan=False)

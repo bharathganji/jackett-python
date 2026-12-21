@@ -48,7 +48,7 @@ Optional tuning environment variables (with defaults):
 | Variable | Default | Description |
 | --- | --- | --- |
 | `CACHE_DIR` | `./cache_dir` | Directory path for `diskcache` SQLite storage |
-| `MAX_CONCURRENT_INDEXERS` | `10` | Maximum concurrent in-flight HTTP requests to Jackett indexers |
+| `MAX_CONCURRENT_INDEXERS` | `25` | Maximum concurrent in-flight HTTP requests to Jackett indexers |
 | `MAX_INDEXER_IDS` | `100` | Maximum indexer IDs accepted by `POST /search/multiple` |
 | `MAX_QUERY_LENGTH` | `500` | Maximum allowed length of the `query` parameter |
 | `SEARCH_DEADLINE_SECONDS` | `120.0` | Total wall-clock deadline for a streaming search request |

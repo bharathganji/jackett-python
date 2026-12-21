@@ -81,6 +81,11 @@ def format_sse_result_bytes(result_data: dict[str, Any]) -> bytes:
     return b"data: " + encoded + b"\n\n"
 
 
+def _format_search_start(total_indexers: int) -> str:
+    encoded = json.dumps({"total_indexers": total_indexers}, separators=(",", ":"), ensure_ascii=False)
+    return format_sse_event(encoded, event="search_start")
+
+
 def _format_search_complete(payload: SearchCompletePayload) -> str:
     encoded = json.dumps(payload.model_dump(exclude_none=True), separators=(",", ":"), ensure_ascii=False)
     return format_sse_event(encoded, event="search_complete")
@@ -451,6 +456,8 @@ async def event_generator(
         deduplicator = None if include_mirrors else ResultDeduplicator()
         stats: dict[str, Any] = {}
 
+        yield _format_search_start(len(configured_indexers))
+
         async with managed_indexer_tasks(
             configured_indexers,
             query,
@@ -530,6 +537,8 @@ async def multiple_indexers_event_generator(
         deduplicator = None if include_mirrors else ResultDeduplicator()
         stats: dict[str, Any] = {}
 
+        yield _format_search_start(len(valid_indexers))
+
         async with managed_indexer_tasks(
             valid_indexers,
             query,
@@ -592,6 +601,8 @@ async def single_indexer_event_generator(
         current_settings = settings or get_settings()
         search_deadline = time.monotonic() + current_settings.SEARCH_DEADLINE_SECONDS
         stats: dict[str, Any] = {}
+
+        yield _format_search_start(1)
 
         async with managed_indexer_tasks(
             [indexer_id],
