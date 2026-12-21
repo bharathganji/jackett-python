@@ -473,13 +473,17 @@ async def test_unified_search_complete_payload_and_multiple_deduplication() -> N
         assert set(complete_all.keys()) == {"completed", "failed", "results_count"}
         assert complete_all["results_count"] == 1  # deduplicated
 
-        # 2. Multi-indexer /search/multiple (also deduplicates case-insensitively!)
+        # 2. Multi-indexer /search/multiple (also deduplicates IDs and results case-insensitively!)
         ev_multi = _parse_sse_events(
-            [e async for e in multiple_indexers_event_generator(["idx1", "idx2", "missing"], "ubuntu")]
+            [
+                e
+                async for e in multiple_indexers_event_generator(
+                    ["idx1", "idx1", "idx2", "missing", "missing"], "ubuntu"
+                )
+            ]
         )
-        start_multi = [d for name, d in ev_multi if name == "search_start"]
-        assert len(start_multi) == 1
-        assert json.loads(start_multi[0]) == {"total_indexers": 2}
+        assert ev_multi[0][0] == "search_start"
+        assert json.loads(ev_multi[0][1]) == {"total_indexers": 2}
         complete_multi = json.loads([d for name, d in ev_multi if name == "search_complete"][0])
         assert set(complete_multi.keys()) == {"completed", "failed", "results_count"}
         assert complete_multi["results_count"] == 1

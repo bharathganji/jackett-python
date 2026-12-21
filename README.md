@@ -60,7 +60,7 @@ Optional tuning environment variables (with defaults):
 | `CIRCUIT_BREAKER_FAILURE_THRESHOLD` | `5` | Consecutive failures before opening an indexer's circuit breaker |
 | `CIRCUIT_BREAKER_COOLDOWN_SECONDS` | `60.0` | Open-circuit cooldown duration before admitting a half-open probe |
 | `HTTP_MAX_CONNECTIONS` | `100` | Maximum pooled connections in `httpx.AsyncClient` |
-| `HTTP_MAX_KEEPALIVE_CONNECTIONS` | `20` | Maximum keep-alive connections in `httpx.AsyncClient` |
+| `HTTP_MAX_KEEPALIVE_CONNECTIONS` | `30` | Maximum keep-alive connections in `httpx.AsyncClient` |
 | `RETRY_MAX_ATTEMPTS` | `2` | Maximum retries on transient HTTP 502/503/504 or transport/timeout errors |
 | `RETRY_BASE_DELAY_SECONDS` | `0.25` | Base delay (seconds) for exponential retry backoff with jitter |
 | `AUTH_FAILURE_COOLDOWN_SECONDS` | `5.0` | Cooldown window after failed Jackett login attempts |

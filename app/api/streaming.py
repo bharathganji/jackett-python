@@ -509,8 +509,11 @@ async def multiple_indexers_event_generator(
             yield format_sse_event(_format_single_line_text(str(e), settings=settings), event="error")
             return
 
-        invalid_indexers = [idx for idx in indexer_ids if idx not in configured_indexers]
-        valid_indexers = [idx for idx in indexer_ids if idx in configured_indexers]
+        unique_indexer_ids = list(dict.fromkeys(indexer_ids))
+        invalid_indexers = [idx for idx in unique_indexer_ids if idx not in configured_indexers]
+        valid_indexers = [idx for idx in unique_indexer_ids if idx in configured_indexers]
+
+        yield _format_search_start(len(valid_indexers))
 
         if invalid_indexers:
             for invalid_id in invalid_indexers:
@@ -536,8 +539,6 @@ async def multiple_indexers_event_generator(
         search_deadline = time.monotonic() + current_settings.SEARCH_DEADLINE_SECONDS
         deduplicator = None if include_mirrors else ResultDeduplicator()
         stats: dict[str, Any] = {}
-
-        yield _format_search_start(len(valid_indexers))
 
         async with managed_indexer_tasks(
             valid_indexers,

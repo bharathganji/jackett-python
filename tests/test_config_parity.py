@@ -121,7 +121,7 @@ def test_numeric_settings_preserve_defaults() -> None:
     assert defaults.CIRCUIT_BREAKER_FAILURE_THRESHOLD == 5
     assert defaults.CIRCUIT_BREAKER_COOLDOWN_SECONDS == 60.0
     assert defaults.HTTP_MAX_CONNECTIONS == 100
-    assert defaults.HTTP_MAX_KEEPALIVE_CONNECTIONS == 20
+    assert defaults.HTTP_MAX_KEEPALIVE_CONNECTIONS == 30
     assert defaults.RETRY_MAX_ATTEMPTS == 2
     assert defaults.RETRY_BASE_DELAY_SECONDS == 0.0
     assert defaults.AUTH_FAILURE_COOLDOWN_SECONDS == 5.0
