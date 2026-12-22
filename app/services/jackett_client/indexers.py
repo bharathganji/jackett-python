@@ -9,6 +9,8 @@ from fastapi import HTTPException
 
 from app.config import Settings, get_settings
 from app.services.auth import (
+    IndexerExecutionBudget,
+    IndexerQueueTimeoutError,
     JackettAuthError,
     _get_with_auth_retry,
     get_jackett_cookie_cached,
@@ -50,6 +52,7 @@ async def _fetch_indexers_with_retries(
         total_timeout if total_timeout is not None else current_settings.INDEXER_TOTAL_TIMEOUT_SECONDS
     )
     deadline = time.monotonic() + max(0.0, effective_total_timeout)
+    budget = IndexerExecutionBudget(total_timeout=max(0.0, effective_total_timeout), search_deadline=deadline)
     attempt = 0
     while True:
         remaining = deadline - time.monotonic()
@@ -58,6 +61,8 @@ async def _fetch_indexers_with_retries(
         attempt_timeout = min(timeout, remaining)
         try:
             retry_kwargs: dict[str, Any] = {"timeout": attempt_timeout, "semaphore": None}
+            if _accepts_kwarg(_get_with_auth_retry, "budget"):
+                retry_kwargs["budget"] = budget
             if settings is not None and _accepts_kwarg(_get_with_auth_retry, "settings"):
                 retry_kwargs["settings"] = settings
             resp = await _get_with_auth_retry(active_client, url, params, headers, cookie, **retry_kwargs)
@@ -130,7 +135,7 @@ def _raise_indexers_http_error(exc: Exception) -> HTTPException:
         error_message = f"Jackett API HTTP error: {exc.response.status_code}"
         logger.error(error_message)
         return HTTPException(status_code=exc.response.status_code, detail=error_message)
-    if isinstance(exc, httpx.TimeoutException):
+    if isinstance(exc, (httpx.TimeoutException, IndexerQueueTimeoutError, TimeoutError)):
         error_message = "Timeout connecting to Jackett API"
         logger.error(error_message)
         return HTTPException(status_code=504, detail=error_message)
@@ -162,12 +167,15 @@ async def fetch_indexers_data(
 
     resolved_cookie: str | None = jackett_cookie.strip() if jackett_cookie else None
     if not resolved_cookie:
-        cookie_kwargs: dict[str, Any] = (
-            {"settings": current_settings}
-            if settings is not None and _accepts_kwarg(get_jackett_cookie_cached, "settings")
-            else {}
-        )
-        resolved_cookie = await get_jackett_cookie_cached(**cookie_kwargs)
+        cookie_kwargs: dict[str, Any] = {}
+        if settings is not None and _accepts_kwarg(get_jackett_cookie_cached, "settings"):
+            cookie_kwargs["settings"] = current_settings
+        if _accepts_kwarg(get_jackett_cookie_cached, "timeout"):
+            cookie_kwargs["timeout"] = current_settings.INDEXER_TOTAL_TIMEOUT_SECONDS
+        try:
+            resolved_cookie = await get_jackett_cookie_cached(**cookie_kwargs)
+        except Exception as exc:  # noqa: BLE001
+            raise _raise_indexers_http_error(exc) from exc
     if not resolved_cookie:
         raise HTTPException(status_code=400, detail="Jackett cookie is required")
 

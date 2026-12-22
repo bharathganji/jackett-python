@@ -182,11 +182,15 @@ async def _transmission_supports_labels(
         if response.status_code != 200:
             return False
         body = response.json()
-        raw_args = body.get("arguments") if isinstance(body, dict) else None
-        args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
-        raw_rpc = args.get("rpc-version")
-        rpc_version = raw_rpc if isinstance(raw_rpc, int) and not isinstance(raw_rpc, bool) else 0
-        state.rpc_version = rpc_version
-        return rpc_version >= _TRANSMISSION_LABELS_MIN_RPC
+        if not isinstance(body, dict) or body.get("result") != "success":
+            return False
+        raw_args = body.get("arguments")
+        if not isinstance(raw_args, dict):
+            return False
+        raw_rpc = raw_args.get("rpc-version")
+        if not isinstance(raw_rpc, int) or isinstance(raw_rpc, bool) or raw_rpc <= 0:
+            return False
+        state.rpc_version = raw_rpc
+        return raw_rpc >= _TRANSMISSION_LABELS_MIN_RPC
     except Exception:  # noqa: BLE001
         return False

@@ -7,6 +7,7 @@ import httpx
 from app.config import Settings, get_settings
 from app.services.auth import IndexerExecutionBudget
 from app.services.cache import (
+    clear_browse_backend_unsupported_in_cache,
     clear_torznab_unsupported_in_cache,
     get_indexer_search_capabilities_from_cache,
     is_browse_backend_unsupported_in_cache,
@@ -49,10 +50,11 @@ async def _fetch_browse_torznab_fallback(
     client: httpx.AsyncClient | None = None,
     categories: list[str] | None = None,
     search_deadline: float | None = None,
+    force: bool = False,
     settings: Settings | None = None,
 ) -> list[dict[str, Any]]:
     try:
-        return await _fetch_torznab_results_from_jackett(
+        results = await _fetch_torznab_results_from_jackett(
             indexer_id,
             "",
             jackett_cookie,
@@ -62,6 +64,9 @@ async def _fetch_browse_torznab_fallback(
             search_deadline=search_deadline,
             settings=settings,
         )
+        if force:
+            clear_browse_backend_unsupported_in_cache(indexer_id, "torznab", category_scope)
+        return results
     except TorznabUnsupportedError as exc:
         cache_scope = () if exc.is_function_level else category_scope
         record_browse_backend_unsupported_in_cache(indexer_id, "torznab", cache_scope, settings=settings)
@@ -114,8 +119,22 @@ async def _handle_browse_json_status_error(
         client=client,
         categories=categories,
         search_deadline=search_deadline,
+        force=force,
         settings=settings,
     )
+
+
+def _build_jackett_search_params(
+    api_key: str,
+    cleaned_query: str,
+    categories: list[str] | None,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {"apikey": api_key}
+    if cleaned_query:
+        params["Query"] = cleaned_query
+    if categories:
+        params["Category[]"] = list(categories)
+    return params
 
 
 async def _fetch_results_from_jackett(
@@ -161,11 +180,7 @@ async def _fetch_results_from_jackett(
     base_url = current_settings.JACKETT_API_URL.rstrip("/")
     cookie = jackett_cookie.strip()
     url = f"{base_url}/api/v2.0/indexers/{indexer_id.strip()}/results"
-    params: dict[str, Any] = {"apikey": current_settings.API_KEY}
-    if cleaned_query:
-        params["Query"] = cleaned_query
-    if categories:
-        params["Category[]"] = list(categories)
+    params = _build_jackett_search_params(current_settings.API_KEY, cleaned_query, categories)
     headers = _build_jackett_headers(cookie)
     semaphore = get_indexer_semaphore(settings=current_settings)
 
@@ -187,7 +202,7 @@ async def _fetch_results_from_jackett(
         )
 
     try:
-        return await _execute_indexer_fetch(
+        results = await _execute_indexer_fetch(
             indexer_id,
             _attempt,
             mode_label="",
@@ -195,6 +210,9 @@ async def _fetch_results_from_jackett(
             settings=current_settings,
             search_deadline=search_deadline,
         )
+        if force and not cleaned_query:
+            clear_browse_backend_unsupported_in_cache(indexer_id, "json", category_scope)
+        return results
     except httpx.HTTPStatusError as exc:
         if not cleaned_query and exc.response.status_code in (400, 501):
             return await _handle_browse_json_status_error(

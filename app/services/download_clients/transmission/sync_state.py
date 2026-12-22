@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 from typing import Any
 
 import httpx
@@ -11,6 +12,22 @@ _TR_SYNC_JSON_OFFLOAD_MIN_BYTES = 65536
 _TR_SYNC_NORMALIZE_OFFLOAD_MIN_ITEMS = 200
 _TR_JSON_ENCODE_OFFLOAD_MIN_ITEMS = 100
 _TRANSMISSION_SESSION_TELEMETRY_TTL_SECONDS = 20.0
+_TRANSMISSION_DELTA_MAX_AGE_SECONDS = 45.0
+_TRANSMISSION_FULL_RESYNC_INTERVAL_SECONDS = 300.0
+
+
+def _should_force_tr_full_sync(state: _TransmissionSessionState, poll_started_at: float) -> bool:
+    if not state.sync_initialized:
+        return True
+    if state.sync_session_id is not None and state.session_id != state.sync_session_id:
+        return True
+    if state.sync_last_updated_at <= 0.0 or (poll_started_at - state.sync_last_updated_at) >= (
+        _TRANSMISSION_DELTA_MAX_AGE_SECONDS
+    ):
+        return True
+    return state.sync_last_full_at <= 0.0 or (poll_started_at - state.sync_last_full_at) >= (
+        _TRANSMISSION_FULL_RESYNC_INTERVAL_SECONDS
+    )
 
 
 def _valid_torrent_id(raw_id: Any) -> int | None:
@@ -69,17 +86,21 @@ async def _apply_tr_full_snapshot(
     telemetry: dict[str, Any],
     *,
     offload: bool,
+    synced_at: float | None = None,
 ) -> None:
     if offload or len(raw_torrents) >= _TR_SYNC_NORMALIZE_OFFLOAD_MIN_ITEMS:
         id_to_hash, normalized_map = await asyncio.to_thread(_build_full_tr_sync_maps, raw_torrents)
     else:
         id_to_hash, normalized_map = _build_full_tr_sync_maps(raw_torrents)
 
+    ts = synced_at if synced_at is not None else time.monotonic()
     state.sync_id_to_hash = id_to_hash
     state.sync_normalized_torrents = normalized_map
     state.sync_telemetry = dict(telemetry)
     state.sync_initialized = True
     state.sync_session_id = state.session_id
+    state.sync_last_updated_at = ts
+    state.sync_last_full_at = ts
     state.sync_cached_json = None
 
 
@@ -120,6 +141,8 @@ def _apply_tr_delta(
     raw_torrents: list[Any],
     removed_ids: list[Any] | None,
     telemetry: dict[str, Any],
+    *,
+    synced_at: float | None = None,
 ) -> None:
     changed = _merge_tr_delta_entries(state, raw_torrents) if raw_torrents else False
     if removed_ids and _remove_tr_delta_ids(state, removed_ids):
@@ -127,6 +150,7 @@ def _apply_tr_delta(
     if telemetry != state.sync_telemetry:
         state.sync_telemetry = dict(telemetry)
         changed = True
+    state.sync_last_updated_at = synced_at if synced_at is not None else time.monotonic()
     if changed:
         state.sync_cached_json = None
 

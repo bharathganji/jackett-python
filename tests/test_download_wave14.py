@@ -795,3 +795,48 @@ def test_send_qbittorrent_failed_rollback_reports_paused_and_deduplicates_batch(
     assert body["results"][0]["status"] == "failed"
     assert "rollback failed, torrent remains paused in qBittorrent" in body["results"][0]["error"]
     assert body["results"][1]["status"] == "duplicate"
+
+
+@pytest.mark.asyncio
+async def test_transmission_supports_labels_does_not_cache_transient_or_malformed_session_get() -> None:
+    from app.services.download_clients.schemas import _ConfiguredClient, _TransmissionSessionState
+    from app.services.download_clients.transmission.probe import _transmission_supports_labels
+
+    cfg = _ConfiguredClient(
+        id="transmission",
+        type="transmission",
+        name="Transmission",
+        url="https://tr-labels-guard.test/transmission/rpc",
+        username="",
+        password="",
+        default_category=None,
+        default_tags=(),
+        default_paused=False,
+        supports_categories=False,
+        supports_tags=True,
+        supports_paused=True,
+    )
+    responses = iter(
+        [
+            httpx.Response(200, json={"result": "busy"}),
+            httpx.Response(200, json={"result": "success", "arguments": "not-a-dict"}),
+            httpx.Response(200, json={"result": "success", "arguments": {"rpc-version": True}}),
+            httpx.Response(200, json={"result": "success", "arguments": {"rpc-version": 0}}),
+            httpx.Response(200, json={"result": "success", "arguments": {"rpc-version": 17}}),
+        ]
+    )
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return next(responses)
+
+    state = _TransmissionSessionState(session_id="sid-1")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        for _ in range(4):
+            assert await _transmission_supports_labels(client, cfg, state, timeout=2.0) is False
+            assert state.rpc_version is None
+
+        # Subsequent valid session-get recovers and caches rpc_version = 17.
+        assert await _transmission_supports_labels(client, cfg, state, timeout=2.0) is True
+        assert state.rpc_version == 17
+        # Cached value is reused without hitting upstream again.
+        assert await _transmission_supports_labels(client, cfg, state, timeout=2.0) is True

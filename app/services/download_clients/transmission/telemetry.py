@@ -27,6 +27,7 @@ from app.services.download_clients.transmission.sync_state import (
     _decode_tr_sync_body,
     _encode_tr_torrents_response_json,
     _ensure_cached_tr_sync_json,
+    _should_force_tr_full_sync,
 )
 from app.services.download_helpers import (
     build_download_telemetry,
@@ -156,6 +157,8 @@ async def _fetch_tr_full_snapshot(
     timeout: float,
     deadline: float,
     telemetry: dict[str, Any],
+    *,
+    synced_at: float,
 ) -> None:
     response = await _transmission_rpc_call_shared(
         client,
@@ -174,6 +177,7 @@ async def _fetch_tr_full_snapshot(
         raw_torrents,
         telemetry,
         offload=len(response.content) >= _TR_SYNC_JSON_OFFLOAD_MIN_BYTES,
+        synced_at=synced_at,
     )
 
 
@@ -182,6 +186,8 @@ async def _try_apply_tr_delta_response(
     state: _TransmissionSessionState,
     session_id_before: str | None,
     telemetry: dict[str, Any],
+    *,
+    synced_at: float,
 ) -> bool:
     if state.session_id != session_id_before:
         return False
@@ -197,7 +203,7 @@ async def _try_apply_tr_delta_response(
         return False
     if removed_ids is not None and not isinstance(removed_ids, list):
         return False
-    _apply_tr_delta(state, raw_torrents, removed_ids, telemetry)
+    _apply_tr_delta(state, raw_torrents, removed_ids, telemetry, synced_at=synced_at)
     return True
 
 
@@ -208,14 +214,15 @@ async def _execute_transmission_sync_flight(
     *,
     encode_json: bool,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], bytes | None]:
-    deadline = time.monotonic() + timeout
+    poll_started_at = time.monotonic()
+    deadline = poll_started_at + timeout
     async with _acquire_download_http_client(timeout, client_type="transmission") as client:
-        if state.sync_initialized and state.sync_session_id is not None and state.session_id != state.sync_session_id:
+        if state.sync_initialized and _should_force_tr_full_sync(state, poll_started_at):
             state.reset_sync_cache()
 
         use_delta = state.sync_initialized
         session_id_before = state.session_id
-        session_cache_valid = time.monotonic() < state.session_telemetry_cached_until
+        session_cache_valid = poll_started_at < state.session_telemetry_cached_until
 
         telemetry_specs: list[tuple[Any, Any]] = [
             (_transmission_fetch_stats_best_effort(client, cfg, state, timeout, deadline=deadline), (None, None)),
@@ -250,10 +257,14 @@ async def _execute_transmission_sync_flight(
         telemetry = build_download_telemetry(free_space_bytes, dl_speed, up_speed, alt_speed_enabled)
 
         if use_delta:
-            applied_delta = await _try_apply_tr_delta_response(response, state, session_id_before, telemetry)
+            applied_delta = await _try_apply_tr_delta_response(
+                response, state, session_id_before, telemetry, synced_at=poll_started_at
+            )
             if not applied_delta:
                 state.reset_sync_cache()
-                await _fetch_tr_full_snapshot(client, cfg, state, timeout, deadline, telemetry)
+                await _fetch_tr_full_snapshot(
+                    client, cfg, state, timeout, deadline, telemetry, synced_at=poll_started_at
+                )
         else:
             body = _raise_for_bad_tr_response(response, await _decode_tr_sync_body(response))
             raw_torrents = body.get("arguments", {}).get("torrents", [])
@@ -264,6 +275,7 @@ async def _execute_transmission_sync_flight(
                 raw_torrents,
                 telemetry,
                 offload=len(response.content) >= _TR_SYNC_JSON_OFFLOAD_MIN_BYTES,
+                synced_at=poll_started_at,
             )
 
         torrents = list(state.sync_normalized_torrents.values())

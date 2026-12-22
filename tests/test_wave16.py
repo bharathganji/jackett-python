@@ -1016,3 +1016,235 @@ async def test_free_space_discovery_and_qb_fallback_preservation(monkeypatch: py
         qb_info = next(c for c in resp2.json()["clients"] if c["id"] == "qbittorrent")
         assert qb_info["reachable"] is True
         assert qb_info["free_space_bytes"] is None
+
+
+@pytest.mark.asyncio
+async def test_transmission_delta_ttl_periodic_resync_and_request_start_clock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reset_download_client_state()
+    cfg = _tr_cfg()
+    now = 1000.0
+    rpc_sleep_advance = 0.0
+    torrent_get_requests: list[dict[str, Any]] = []
+    live_torrents: list[dict[str, Any]] = [
+        {"id": 1, "hashString": HASH_A, "name": "Alpha", "status": 4, "percentDone": 0.2},
+        {"id": 2, "hashString": HASH_B, "name": "Beta", "status": 4, "percentDone": 0.5},
+    ]
+
+    def fake_monotonic() -> float:
+        return now
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal now
+        body = json.loads(request.content)
+        if not request.headers.get("X-Transmission-Session-Id"):
+            return httpx.Response(409, headers={"X-Transmission-Session-Id": "sid-ttl"})
+        if body["method"] == "torrent-get":
+            torrent_get_requests.append(body["arguments"])
+            if rpc_sleep_advance > 0.0:
+                now += rpc_sleep_advance
+            if body["arguments"].get("ids") == "recently-active":
+                return httpx.Response(200, json={"result": "success", "arguments": {"torrents": [], "removed": []}})
+            return httpx.Response(200, json={"result": "success", "arguments": {"torrents": list(live_torrents)}})
+        return httpx.Response(200, json={"result": "success", "arguments": {}})
+
+    mock_http = _mock_async_client(handler)
+    monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: mock_http)
+    monkeypatch.setattr("app.services.download_clients.transmission.telemetry.time.monotonic", fake_monotonic)
+
+    # 1. Initial poll -> full snapshot at t=1000.0
+    raw1 = await _list_transmission_torrents_json(cfg, timeout=5.0)
+    assert len(json.loads(raw1)["torrents"]) == 2
+    assert "ids" not in torrent_get_requests[-1]
+
+    # 2. Active poll within 45s (t=1030.0) -> uses recently-active delta and reuses cached JSON
+    now = 1030.0
+    raw2 = await _list_transmission_torrents_json(cfg, timeout=5.0)
+    assert torrent_get_requests[-1].get("ids") == "recently-active"
+    assert raw2 is raw1
+
+    # 3. Idle gap >= 45s (t=1075.0) while HASH_B was deleted -> forces full snapshot and removes ghost
+    live_torrents = [{"id": 1, "hashString": HASH_A, "name": "Alpha", "status": 6, "percentDone": 1.0}]
+    now = 1075.0
+    raw3 = await _list_transmission_torrents_json(cfg, timeout=5.0)
+    assert "ids" not in torrent_get_requests[-1]
+    torrents3 = json.loads(raw3)["torrents"]
+    assert [t["info_hash"] for t in torrents3] == [HASH_A]
+
+    # 4. Periodic full reconciliation after 300s of consecutive active (<45s) delta polls
+    state = _get_transmission_session_state(cfg)
+    assert state.sync_last_full_at == 1075.0
+    for step in range(1, 8):  # 7 * 40s = 280s (t=1355.0) -> still delta
+        now = 1075.0 + step * 40.0
+        await _list_transmission_torrents_json(cfg, timeout=5.0)
+        assert torrent_get_requests[-1].get("ids") == "recently-active"
+    # t=1375.0 -> 300s since last full snapshot -> triggers one full snapshot and updates sync_last_full_at
+    now = 1375.0
+    await _list_transmission_torrents_json(cfg, timeout=5.0)
+    assert "ids" not in torrent_get_requests[-1]
+    assert state.sync_last_full_at == 1375.0
+
+    # 5. Request-start monotonic accounting: slow RPC (30s) at t=1400.0 records 1400.0, not 1430.0
+    rpc_sleep_advance = 30.0
+    now = 1400.0
+    await _list_transmission_torrents_json(cfg, timeout=60.0)
+    assert torrent_get_requests[-1].get("ids") == "recently-active"
+    assert state.sync_last_updated_at == 1400.0
+    # Next poll at t=1445.0 is 45s after 1400.0 (even though only 15s after completion 1430.0) -> full snapshot!
+    rpc_sleep_advance = 0.0
+    now = 1445.0
+    await _list_transmission_torrents_json(cfg, timeout=5.0)
+    assert "ids" not in torrent_get_requests[-1]
+
+
+@pytest.mark.asyncio
+async def test_transmission_mutations_reset_sync_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.services.download_clients.schemas import _ValidatedItem
+    from app.services.download_clients.transmission.actions import (
+        _transmission_perform_action,
+        _transmission_update_metadata,
+    )
+    from app.services.download_clients.transmission.batch import _send_batch_transmission
+
+    reset_download_client_state()
+    cfg = _tr_cfg()
+    torrent_get_requests: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if not request.headers.get("X-Transmission-Session-Id"):
+            return httpx.Response(409, headers={"X-Transmission-Session-Id": "sid-mut"})
+        if body["method"] == "torrent-get":
+            torrent_get_requests.append(body["arguments"])
+            return httpx.Response(
+                200,
+                json={
+                    "result": "success",
+                    "arguments": {"torrents": [{"id": 1, "hashString": HASH_A, "name": "Alpha", "status": 4}]},
+                },
+            )
+        if body["method"] == "torrent-add":
+            return httpx.Response(200, json={"result": "success", "arguments": {"torrent-added": {"id": 2}}})
+        return httpx.Response(200, json={"result": "success", "arguments": {}})
+
+    mock_http = _mock_async_client(handler)
+    monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: mock_http)
+    state = _get_transmission_session_state(cfg)
+
+    # Seed initialized sync state, then verify each mutation resets it so next poll is full snapshot.
+    await _list_transmission_torrents_json(cfg, timeout=5.0)
+    assert state.sync_initialized is True
+
+    await _transmission_perform_action(cfg, "pause", [HASH_A], delete_files=False, timeout=5.0)
+    assert state.sync_initialized is False
+    await _list_transmission_torrents_json(cfg, timeout=5.0)
+    assert "ids" not in torrent_get_requests[-1]
+
+    await _transmission_update_metadata(
+        cfg, [HASH_A], add_tags=None, remove_tags=None, save_path="/downloads", timeout=5.0
+    )
+    assert state.sync_initialized is False
+    await _list_transmission_torrents_json(cfg, timeout=5.0)
+    assert "ids" not in torrent_get_requests[-1]
+
+    item = _ValidatedItem(
+        index=0, id="i0", title="T0", info_hash=None, magnet_uri=f"magnet:?xt=urn:btih:{HASH_B}", download_url=None
+    )
+    await _send_batch_transmission(cfg, [item], tags=[], paused=False, save_path=None, settings=_make_settings())
+    assert state.sync_initialized is False
+    await _list_transmission_torrents_json(cfg, timeout=5.0)
+    assert "ids" not in torrent_get_requests[-1]
+
+
+@pytest.mark.asyncio
+async def test_qb_partial_share_limit_updates_preserve_live_sibling_and_group_batches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.download_clients.schemas import DownloadClientUpstreamError
+
+    reset_download_client_state()
+    cfg = _qb_cfg()
+    set_share_calls: list[dict[str, list[str]]] = []
+    info_calls: list[str] = []
+    info_response: httpx.Response = httpx.Response(
+        200,
+        json=[
+            {"hash": HASH_A.upper(), "ratio_limit": 1.5, "seeding_time_limit": 240},
+            {"hash": HASH_B, "ratio_limit": -1.0, "seeding_time_limit": 600},
+        ],
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v2/torrents/info":
+            info_calls.append(request.url.params.get("hashes", ""))
+            return info_response
+        if request.url.path == "/api/v2/torrents/setShareLimits":
+            set_share_calls.append(parse_qs(request.content.decode("utf-8")))
+            return httpx.Response(200, text="")
+        return httpx.Response(200, text="")
+
+    mock_http = _mock_async_client(handler)
+    monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: mock_http)
+
+    # 1. Ratio-only update preserves live seeding_time_limit (240)
+    await _qb_update_metadata(
+        cfg, [HASH_A], category=None, add_tags=None, remove_tags=None, save_path=None, ratio_limit=2.5, timeout=5.0
+    )
+    assert info_calls == [HASH_A]
+    assert set_share_calls == [{"hashes": [HASH_A], "ratioLimit": ["2.5"], "seedingTimeLimit": ["240"]}]
+
+    # 2. Seeding-time-only explicit -2 reset preserves live ratio_limit (1.5)
+    info_calls.clear()
+    set_share_calls.clear()
+    await _qb_update_metadata(
+        cfg,
+        [HASH_A],
+        category=None,
+        add_tags=None,
+        remove_tags=None,
+        save_path=None,
+        seeding_time_limit=-2,
+        timeout=5.0,
+    )
+    assert set_share_calls == [{"hashes": [HASH_A], "ratioLimit": ["1.5"], "seedingTimeLimit": ["-2"]}]
+
+    # 3. Multi-torrent batch with different sibling limits + concurrently removed hash -> 2 grouped calls
+    info_calls.clear()
+    set_share_calls.clear()
+    missing_hash = "c" * 40
+    await _qb_update_metadata(
+        cfg,
+        [HASH_A, HASH_B, missing_hash],
+        category=None,
+        add_tags=None,
+        remove_tags=None,
+        save_path=None,
+        ratio_limit=3.0,
+        timeout=5.0,
+    )
+    assert len(set_share_calls) == 2
+    assert {"hashes": [HASH_A], "ratioLimit": ["3.0"], "seedingTimeLimit": ["240"]} in set_share_calls
+    assert {"hashes": [HASH_B], "ratioLimit": ["3.0"], "seedingTimeLimit": ["600"]} in set_share_calls
+
+    # 4. Upstream torrents/info errors raise DownloadClientUpstreamError without posting setShareLimits
+    for bad_resp in (
+        httpx.Response(500, text="Server error"),
+        httpx.Response(200, content=b"not-json"),
+        httpx.Response(200, json=[{"hash": HASH_A, "ratio_limit": 1.5, "seeding_time_limit": "bad"}]),
+    ):
+        set_share_calls.clear()
+        info_response = bad_resp
+        with pytest.raises(DownloadClientUpstreamError) as exc_info:
+            await _qb_update_metadata(
+                cfg,
+                [HASH_A],
+                category=None,
+                add_tags=None,
+                remove_tags=None,
+                save_path=None,
+                ratio_limit=2.0,
+                timeout=5.0,
+            )
+        assert exc_info.value.status_code == 502
+        assert set_share_calls == []

@@ -8,6 +8,7 @@ import httpx
 from app.services.download_clients.http import (
     _acquire_download_http_client,
     _acquire_lock_with_deadline,
+    _decode_json_response,
     _get_qb_session_state,
 )
 from app.services.download_clients.qbittorrent.auth import (
@@ -15,7 +16,10 @@ from app.services.download_clients.qbittorrent.auth import (
     _qb_get_authed,
     _qb_post_authed,
 )
-from app.services.download_clients.qbittorrent.payload import _build_qb_limit_coroutines
+from app.services.download_clients.qbittorrent.payload import (
+    _build_qb_limit_coroutines,
+    _group_qb_partial_share_limits,
+)
 from app.services.download_clients.schemas import (
     DownloadClientUpstreamError,
     TorrentAction,
@@ -171,6 +175,38 @@ async def _run_chained_steps(steps: list[Coroutine[Any, Any, None]]) -> None:
         await step
 
 
+async def _resolve_qb_partial_share_limit_groups(
+    client: httpx.AsyncClient,
+    cfg: _ConfiguredClient,
+    state: _QbSessionState,
+    hashes: list[str],
+    hashes_param: str,
+    *,
+    ratio_limit: float | None,
+    seeding_time_limit: int | None,
+    timeout: float,
+    deadline: float,
+) -> list[tuple[str, float, int]]:
+    response = await _qb_get_authed(
+        client,
+        cfg,
+        state,
+        "/api/v2/torrents/info",
+        timeout,
+        params={"hashes": hashes_param},
+        deadline=deadline,
+    )
+    if response.status_code != 200:
+        raise DownloadClientUpstreamError(
+            f"qBittorrent returned HTTP {response.status_code} while reading share limits",
+            status_code=502,
+        )
+    raw_torrents = _decode_json_response(response, "Invalid torrent info response from qBittorrent")
+    return _group_qb_partial_share_limits(
+        hashes, raw_torrents, ratio_limit=ratio_limit, seeding_time_limit=seeding_time_limit
+    )
+
+
 def _build_qb_metadata_coroutines(
     client: httpx.AsyncClient,
     cfg: _ConfiguredClient,
@@ -187,6 +223,7 @@ def _build_qb_metadata_coroutines(
     upload_limit: int | None,
     timeout: float,
     deadline: float,
+    share_limit_groups: list[tuple[str, float, int]] | None = None,
 ) -> list[Coroutine[Any, Any, None]]:
     coros: list[Coroutine[Any, Any, None]] = []
 
@@ -242,6 +279,7 @@ def _build_qb_metadata_coroutines(
             seeding_time_limit=seeding_time_limit,
             download_limit=download_limit,
             upload_limit=upload_limit,
+            share_limit_groups=share_limit_groups,
         )
     )
     return coros
@@ -268,6 +306,20 @@ async def _qb_update_metadata(
         if not await _qb_ensure_authenticated(client, cfg, state, timeout, deadline=deadline):
             raise DownloadClientUpstreamError("Failed to authenticate with qBittorrent", status_code=502)
 
+        share_limit_groups: list[tuple[str, float, int]] | None = None
+        if (ratio_limit is None) != (seeding_time_limit is None):
+            share_limit_groups = await _resolve_qb_partial_share_limit_groups(
+                client,
+                cfg,
+                state,
+                hashes,
+                hashes_param,
+                ratio_limit=ratio_limit,
+                seeding_time_limit=seeding_time_limit,
+                timeout=timeout,
+                deadline=deadline,
+            )
+
         coros = _build_qb_metadata_coroutines(
             client,
             cfg,
@@ -283,6 +335,7 @@ async def _qb_update_metadata(
             upload_limit=upload_limit,
             timeout=timeout,
             deadline=deadline,
+            share_limit_groups=share_limit_groups,
         )
         if len(coros) == 1:
             await coros[0]

@@ -579,6 +579,18 @@ def record_browse_backend_unsupported_in_cache(
     )
 
 
+def clear_browse_backend_unsupported_in_cache(
+    indexer_id: str,
+    backend: str,
+    category_scope: tuple[str, ...],
+) -> None:
+    """Evict backend-level and category-scope browse negative-cache entries for an indexer."""
+    with _cache_lock:
+        _browse_negative_cache.pop((indexer_id, backend, ()), None)
+        if category_scope:
+            _browse_negative_cache.pop((indexer_id, backend, category_scope), None)
+
+
 def clear_browse_negative_cache() -> None:
     """Clear all negative queryless browse entries from memory."""
     with _cache_lock:

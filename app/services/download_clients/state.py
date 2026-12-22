@@ -225,6 +225,8 @@ class _TransmissionSessionState:
     labels_cached_until: float = 0.0
     sync_initialized: bool = False
     sync_session_id: str | None = None
+    sync_last_updated_at: float = 0.0
+    sync_last_full_at: float = 0.0
     sync_id_to_hash: dict[int, str] = field(default_factory=dict)
     sync_normalized_torrents: dict[str, dict[str, Any]] = field(default_factory=dict)
     sync_telemetry: dict[str, Any] = field(default_factory=dict)
@@ -238,6 +240,8 @@ class _TransmissionSessionState:
     def reset_sync_cache(self) -> None:
         self.sync_initialized = False
         self.sync_session_id = None
+        self.sync_last_updated_at = 0.0
+        self.sync_last_full_at = 0.0
         self.sync_id_to_hash.clear()
         self.sync_normalized_torrents.clear()
         self.sync_telemetry.clear()
