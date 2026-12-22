@@ -2,7 +2,7 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import AsyncIterator, Coroutine
+from collections.abc import AsyncIterator, Coroutine, Mapping
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -35,9 +35,6 @@ def _create_download_http_client(timeout: float) -> httpx.AsyncClient:
     return httpx.AsyncClient(verify=True, follow_redirects=False, timeout=timeout)
 
 
-_default_create_download_http_client = _create_download_http_client
-
-
 def _build_pooled_client(settings: Settings | None = None) -> httpx.AsyncClient:
     current = settings or get_settings()
     limits = httpx.Limits(
@@ -66,20 +63,9 @@ def init_download_http_client(
     return _download_http_clients[client_type or "qbittorrent"]
 
 
-def _collect_and_clear_qb_sync_flights() -> list[asyncio.Task[Any]]:
+def _collect_and_clear_sync_flights(sessions: Mapping[Any, Any]) -> list[asyncio.Task[Any]]:
     tasks: list[asyncio.Task[Any]] = []
-    for state in _qb_sessions.values():
-        flight = state.sync_flight
-        if flight is not None:
-            state.sync_flight = None
-            if not flight.task.done():
-                tasks.append(flight.task)
-    return tasks
-
-
-def _collect_and_clear_transmission_sync_flights() -> list[asyncio.Task[Any]]:
-    tasks: list[asyncio.Task[Any]] = []
-    for state in _transmission_sessions.values():
+    for state in sessions.values():
         flight = state.sync_flight
         if flight is not None:
             state.sync_flight = None
@@ -90,7 +76,7 @@ def _collect_and_clear_transmission_sync_flights() -> list[asyncio.Task[Any]]:
 
 async def close_download_http_client() -> None:
     """Cancel active sync flights, then close all pooled download httpx.AsyncClient instances and cached sessions."""
-    sync_tasks = _collect_and_clear_qb_sync_flights() + _collect_and_clear_transmission_sync_flights()
+    sync_tasks = _collect_and_clear_sync_flights(_qb_sessions) + _collect_and_clear_sync_flights(_transmission_sessions)
     await _cancel_and_await_tasks(sync_tasks)
     clients_to_close = list(_download_http_clients.values())
     _download_http_clients.clear()
@@ -120,15 +106,9 @@ async def _acquire_download_http_client(
     client_type: ClientType = "qbittorrent",
 ) -> AsyncIterator[httpx.AsyncClient]:
     """
-    Yield the lifespan-managed isolated pooled download client for client_type when available.
-    Honors test patches on app.services.download_clients.http._create_download_http_client,
-    falling back lazily outside lifespan.
+    Yield the lifespan-managed isolated pooled download client for client_type when available,
+    falling back lazily to an isolated client outside lifespan.
     """
-    if _create_download_http_client is not _default_create_download_http_client:
-        async with _create_download_http_client(timeout) as mocked_client:
-            yield mocked_client
-        return
-
     pooled = get_download_http_client(client_type)
     if pooled is not None:
         yield pooled
@@ -148,7 +128,7 @@ def _get_or_create_qb_session_state(cfg: _ConfiguredClient) -> tuple[_QbSessionS
     if state is None:
         switched = bool(_qb_sessions)
         if switched:
-            for task in _collect_and_clear_qb_sync_flights():
+            for task in _collect_and_clear_sync_flights(_qb_sessions):
                 task.cancel()
             _qb_sessions.clear()
         state = _QbSessionState()
@@ -169,7 +149,7 @@ def _get_transmission_session_state(cfg: _ConfiguredClient) -> _TransmissionSess
     state = _transmission_sessions.get(key)
     if state is None:
         if _transmission_sessions:
-            for task in _collect_and_clear_transmission_sync_flights():
+            for task in _collect_and_clear_sync_flights(_transmission_sessions):
                 task.cancel()
             _transmission_sessions.clear()
         state = _TransmissionSessionState()

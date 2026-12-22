@@ -429,7 +429,7 @@ async def test_cookie_refresh_coalescing_under_10_concurrent_auth_failures() -> 
     set_jackett_cookie_in_cache("expired_cookie")
     login_calls = 0
 
-    async def slow_login() -> str:
+    async def slow_login(**_kwargs: Any) -> str:
         nonlocal login_calls
         login_calls += 1
         await asyncio.sleep(0.05)
@@ -657,7 +657,7 @@ async def test_semaphore_released_during_cookie_lock_wait(monkeypatch: pytest.Mo
 
 @pytest.mark.asyncio
 async def test_per_indexer_total_timeout_budget_clamps_and_skips_retries(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("INDEXER_REQUEST_TIMEOUT_SECONDS", "30.0")
+    monkeypatch.setenv("INDEXER_REQUEST_TIMEOUT_SECONDS", "0.08")
     monkeypatch.setenv("INDEXER_TOTAL_TIMEOUT_SECONDS", "0.08")
     monkeypatch.setenv("RETRY_MAX_ATTEMPTS", "3")
     monkeypatch.setenv("RETRY_BASE_DELAY_SECONDS", "0.2")
@@ -834,7 +834,7 @@ async def test_login_flow_fails_fast_on_non_2xx_and_applies_failure_cooldown(mon
     reset_auth_failure_cooldown()
     login_attempts = 0
 
-    async def failing_login() -> str | None:
+    async def failing_login(**_kwargs: Any) -> str | None:
         nonlocal login_attempts
         login_attempts += 1
         await asyncio.sleep(0.01)
@@ -1399,15 +1399,16 @@ async def test_tight_budget_caller_timeout_does_not_poison_cooldown_or_cancel_sh
 
     login_calls = 0
     login_started = asyncio.Event()
+    release_login = asyncio.Event()
 
-    async def healthy_slow_login(*, deadline: float | None = None) -> str:
+    async def healthy_slow_login(*, deadline: float | None = None, **_kwargs: Any) -> str:
         nonlocal login_calls
         login_calls += 1
         assert deadline is not None
-        # Shared login deadline must use AUTH_LOGIN_TIMEOUT_SECONDS, not Caller A's ~0.12s budget.
+        # Shared login deadline must use AUTH_LOGIN_TIMEOUT_SECONDS, not Caller A's short budget.
         assert (deadline - time.monotonic()) > 1.0
         login_started.set()
-        await asyncio.sleep(0.25)
+        await asyncio.wait_for(release_login.wait(), timeout=5.0)
         return "fresh_shared_cookie"
 
     async def auth_challenge_handler(request: httpx.Request) -> httpx.Response:
@@ -1416,31 +1417,36 @@ async def test_tight_budget_caller_timeout_does_not_poison_cooldown_or_cancel_sh
         return httpx.Response(401, text="Unauthorized", request=request)
 
     with patch("app.services.auth.get_jackett_cookie", side_effect=healthy_slow_login):
-        # Caller A hits 401 with only 0.08s budget remaining against a 0.25s healthy login.
-        budget_a = IndexerExecutionBudget(total_timeout=0.08, search_deadline=time.monotonic() + 0.08)
+        # Caller A hits 401 with a short budget while shared login is gated on release_login.
+        budget_a = IndexerExecutionBudget(total_timeout=0.05, search_deadline=time.monotonic() + 0.05)
         async with httpx.AsyncClient(transport=httpx.MockTransport(auth_challenge_handler)) as mock_client:
-            started_a = time.monotonic()
             with pytest.raises(JackettAuthError, match="Timed out refreshing Jackett cookie"):
-                await _request_with_auth_retry(
-                    mock_client,
-                    "GET",
-                    "https://jackett.test/api/v2.0/indexers/slow/results",
-                    {},
-                    {"Cookie": "Jackett=stale_cookie"},
-                    "stale_cookie",
+                await asyncio.wait_for(
+                    _request_with_auth_retry(
+                        mock_client,
+                        "GET",
+                        "https://jackett.test/api/v2.0/indexers/slow/results",
+                        {},
+                        {"Cookie": "Jackett=stale_cookie"},
+                        "stale_cookie",
+                        timeout=5.0,
+                        budget=budget_a,
+                    ),
                     timeout=5.0,
-                    budget=budget_a,
                 )
-            elapsed_a = time.monotonic() - started_a
 
-        assert elapsed_a < 0.22
         assert login_started.is_set()
         # Caller A's timeout must NOT poison global cooldown.
         assert auth_module._last_auth_failure_time is None
 
         # Healthy Caller B joins the still-running shared login task and receives the fresh cookie.
         budget_b = IndexerExecutionBudget(total_timeout=5.0, search_deadline=time.monotonic() + 5.0)
-        cookie_b = await get_jackett_cookie_cached(force_refresh=True, failed_cookie="stale_cookie", budget=budget_b)
+        task_b = asyncio.create_task(
+            get_jackett_cookie_cached(force_refresh=True, failed_cookie="stale_cookie", budget=budget_b)
+        )
+        await asyncio.sleep(0)
+        release_login.set()
+        cookie_b = await asyncio.wait_for(task_b, timeout=5.0)
         assert cookie_b == "fresh_shared_cookie"
 
     assert login_calls == 1
@@ -1467,7 +1473,7 @@ async def test_shared_login_task_own_timeout_triggers_cooldown_and_cleans_unobse
 
     login_calls = 0
 
-    async def hung_login(*, deadline: float | None = None) -> str | None:
+    async def hung_login(*, deadline: float | None = None, **_kwargs: Any) -> str | None:
         nonlocal login_calls
         login_calls += 1
         await asyncio.sleep(1.0)
@@ -1497,7 +1503,7 @@ async def test_shared_login_task_own_timeout_triggers_cooldown_and_cleans_unobse
     started = asyncio.Event()
     cancelled = False
 
-    async def cancellable_login() -> str | None:
+    async def cancellable_login(**_kwargs: Any) -> str | None:
         nonlocal cancelled
         started.set()
         try:

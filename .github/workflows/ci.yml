@@ -36,7 +36,7 @@ jobs:
         run: uv run ruff check app tests
 
       - name: Check complexity with ruff
-        run: uv run ruff check --select C90 app
+        run: uv run ruff check --select C90 app tests
 
       - name: Typecheck with mypy
         run: uv run mypy app tests

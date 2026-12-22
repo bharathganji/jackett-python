@@ -22,16 +22,9 @@ VALID_HASH_2 = "fedcba9876543210fedcba9876543210fedcba98"
 
 
 def _bencode(value: object) -> bytes:
-    if isinstance(value, int):
-        return f"i{value}e".encode("ascii")
-    if isinstance(value, bytes):
-        return f"{len(value)}:".encode("ascii") + value
-    if isinstance(value, list):
-        return b"l" + b"".join(_bencode(item) for item in value) + b"e"
-    if isinstance(value, dict):
-        items = sorted(value.items(), key=lambda kv: kv[0])
-        return b"d" + b"".join(_bencode(k) + _bencode(v) for k, v in items) + b"e"
-    raise TypeError(f"Unsupported bencode type: {type(value)}")
+    from tests.conftest import bencode
+
+    return bencode(value)
 
 
 def _bencode_torrent(
@@ -110,7 +103,6 @@ def test_unwanted_file_indices_accepts_omitted_and_empty_list() -> None:
 
 
 def test_send_transmission_forwards_files_unwanted(monkeypatch: pytest.MonkeyPatch) -> None:
-    reset_download_client_state()
     settings = Settings(
         JACKETT_API_URL="https://jackett.test",
         API_KEY="test-key",
@@ -153,7 +145,6 @@ def test_send_transmission_forwards_files_unwanted(monkeypatch: pytest.MonkeyPat
 def test_send_qbittorrent_applies_file_prio_and_respects_paused(
     monkeypatch: pytest.MonkeyPatch, requested_paused: bool
 ) -> None:
-    reset_download_client_state()
     settings = Settings(
         JACKETT_API_URL="https://jackett.test",
         API_KEY="test-key",
@@ -225,7 +216,6 @@ def test_send_qbittorrent_applies_file_prio_and_respects_paused(
 
 
 def test_qbittorrent_list_and_update_torrent_files(monkeypatch: pytest.MonkeyPatch) -> None:
-    reset_download_client_state()
     settings = Settings(
         JACKETT_API_URL="https://jackett.test",
         API_KEY="test-key",
@@ -280,7 +270,6 @@ def test_qbittorrent_list_and_update_torrent_files(monkeypatch: pytest.MonkeyPat
 
 
 def test_transmission_list_and_update_torrent_files(monkeypatch: pytest.MonkeyPatch) -> None:
-    reset_download_client_state()
     settings = Settings(
         JACKETT_API_URL="https://jackett.test",
         API_KEY="test-key",
@@ -370,7 +359,6 @@ def test_transmission_list_and_update_torrent_files(monkeypatch: pytest.MonkeyPa
     ],
 )
 def test_qbittorrent_new_torrent_actions(monkeypatch: pytest.MonkeyPatch, action: str, expected_path: str) -> None:
-    reset_download_client_state()
     settings = Settings(
         JACKETT_API_URL="https://jackett.test",
         API_KEY="test-key",
@@ -397,7 +385,6 @@ def test_qbittorrent_new_torrent_actions(monkeypatch: pytest.MonkeyPatch, action
 
 
 def test_transmission_new_actions_and_toggle_sequential_400(monkeypatch: pytest.MonkeyPatch) -> None:
-    reset_download_client_state()
     settings = Settings(
         JACKETT_API_URL="https://jackett.test",
         API_KEY="test-key",
@@ -442,7 +429,6 @@ def test_transmission_new_actions_and_toggle_sequential_400(monkeypatch: pytest.
 
 
 def test_qbittorrent_update_metadata_and_save_path_validation(monkeypatch: pytest.MonkeyPatch) -> None:
-    reset_download_client_state()
     settings = Settings(
         JACKETT_API_URL="https://jackett.test",
         API_KEY="test-key",
@@ -516,7 +502,6 @@ def test_qbittorrent_update_metadata_and_save_path_validation(monkeypatch: pytes
 
 
 def test_transmission_update_metadata_labels_location_and_capability_checks(monkeypatch: pytest.MonkeyPatch) -> None:
-    reset_download_client_state()
     settings = Settings(
         JACKETT_API_URL="https://jackett.test",
         API_KEY="test-key",
@@ -596,7 +581,6 @@ def test_transmission_update_metadata_labels_location_and_capability_checks(monk
 def test_send_qbittorrent_rejects_missing_hash_before_add_when_unwanted_files_set(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    reset_download_client_state()
     settings = Settings(
         JACKETT_API_URL="https://jackett.test",
         API_KEY="test-key",
@@ -652,7 +636,6 @@ def test_send_qbittorrent_rejects_missing_hash_before_add_when_unwanted_files_se
 def test_send_qbittorrent_rolls_back_with_delete_files_false_on_file_prio_exhaustion(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    reset_download_client_state()
     settings = Settings(
         JACKETT_API_URL="https://jackett.test",
         API_KEY="test-key",
@@ -703,7 +686,6 @@ def test_send_qbittorrent_rolls_back_with_delete_files_false_on_file_prio_exhaus
 
 
 def test_send_qbittorrent_rolls_back_on_resume_failure_after_file_prio(monkeypatch: pytest.MonkeyPatch) -> None:
-    reset_download_client_state()
     settings = Settings(
         JACKETT_API_URL="https://jackett.test",
         API_KEY="test-key",
@@ -749,7 +731,6 @@ def test_send_qbittorrent_rolls_back_on_resume_failure_after_file_prio(monkeypat
 def test_send_qbittorrent_failed_rollback_reports_paused_and_deduplicates_batch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    reset_download_client_state()
     settings = Settings(
         JACKETT_API_URL="https://jackett.test",
         API_KEY="test-key",

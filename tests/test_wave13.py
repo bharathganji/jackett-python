@@ -61,7 +61,9 @@ SAMPLE_TORRENT_BYTES = (
 
 
 def _mock_async_client(handler: Any) -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    from tests.conftest import mock_async_client
+
+    return mock_async_client(handler)
 
 
 def _qb_cfg(
@@ -69,21 +71,9 @@ def _qb_cfg(
     username: str = "admin",
     password: str = "secret",
 ) -> _ConfiguredClient:
-    return _ConfiguredClient(
-        id="qbittorrent",
-        type="qbittorrent",
-        name="qBittorrent",
-        url=url,
-        username=username,
-        password=password,
-        default_category=None,
-        default_tags=(),
-        default_paused=False,
-        supports_categories=True,
-        supports_tags=True,
-        supports_paused=True,
-        supports_save_path=True,
-    )
+    from tests.conftest import make_qb_cfg
+
+    return make_qb_cfg(url=url, username=username, password=password)
 
 
 @pytest.fixture(autouse=True)
@@ -320,6 +310,7 @@ def test_send_batch_pipelines_ready_magnets_before_slow_torrent_fetch(
 
     with (
         TestClient(app) as test_client,
+        patch("app.services.download_clients.http.get_download_http_client", return_value=None),
         patch(
             "app.services.download_clients.http._create_download_http_client",
             side_effect=lambda timeout: _mock_async_client(qb_handler),
@@ -506,6 +497,8 @@ async def test_qb_sync_singleflight_coalescing_and_per_caller_timeout() -> None:
 async def test_qb_sync_singleflight_last_waiter_timeout_does_not_poison_new_caller() -> None:
     cfg = _qb_cfg()
     first_started = asyncio.Event()
+    first_cancelling = asyncio.Event()
+    second_started = asyncio.Event()
     release_first_cancel = asyncio.Event()
     sync_calls = 0
 
@@ -521,7 +514,9 @@ async def test_qb_sync_singleflight_last_waiter_timeout_does_not_poison_new_call
                     await asyncio.sleep(5.0)
                 finally:
                     # Simulate non-instant teardown on cancellation while a new caller arrives.
-                    await release_first_cancel.wait()
+                    first_cancelling.set()
+                    await asyncio.wait_for(release_first_cancel.wait(), timeout=5.0)
+            second_started.set()
             return httpx.Response(
                 200,
                 json={
@@ -538,15 +533,16 @@ async def test_qb_sync_singleflight_last_waiter_timeout_does_not_poison_new_call
         side_effect=lambda timeout: _mock_async_client(handler),
     ):
         t1 = asyncio.create_task(_list_qb_torrents_with_telemetry(cfg, timeout=0.04))
-        await first_started.wait()
-        await asyncio.sleep(0.06)  # t1 times out and begins cancelling orphaned flight
+        await asyncio.wait_for(first_started.wait(), timeout=5.0)
+        # Wait deterministically until t1 times out and begins cancelling the orphaned flight.
+        await asyncio.wait_for(first_cancelling.wait(), timeout=5.0)
 
         # New healthy caller arrives while first flight is still tearing down.
         t2 = asyncio.create_task(_list_qb_torrents_with_telemetry(cfg, timeout=5.0))
-        await asyncio.sleep(0.02)
+        await asyncio.wait_for(second_started.wait(), timeout=5.0)
         release_first_cancel.set()
 
-        res1, res2 = await asyncio.gather(t1, t2, return_exceptions=True)
+        res1, res2 = await asyncio.wait_for(asyncio.gather(t1, t2, return_exceptions=True), timeout=5.0)
 
     assert isinstance(res1, TimeoutError)
     assert isinstance(res2, tuple) and len(res2[0]) == 1
@@ -558,6 +554,8 @@ async def test_qb_sync_singleflight_last_waiter_timeout_does_not_poison_new_call
 async def test_qb_sync_singleflight_last_waiter_cancel_does_not_poison_new_caller() -> None:
     cfg = _qb_cfg()
     first_started = asyncio.Event()
+    first_cancelling = asyncio.Event()
+    second_started = asyncio.Event()
     release_first_cancel = asyncio.Event()
     sync_calls = 0
 
@@ -572,7 +570,9 @@ async def test_qb_sync_singleflight_last_waiter_cancel_does_not_poison_new_calle
                 try:
                     await asyncio.sleep(5.0)
                 finally:
-                    await release_first_cancel.wait()
+                    first_cancelling.set()
+                    await asyncio.wait_for(release_first_cancel.wait(), timeout=5.0)
+            second_started.set()
             return httpx.Response(
                 200,
                 json={
@@ -591,17 +591,18 @@ async def test_qb_sync_singleflight_last_waiter_cancel_does_not_poison_new_calle
         side_effect=lambda timeout: _mock_async_client(handler),
     ):
         t1 = asyncio.create_task(_list_qb_torrents_with_telemetry(cfg, timeout=5.0))
-        await first_started.wait()
+        await asyncio.wait_for(first_started.wait(), timeout=5.0)
         t1.cancel()
-        await asyncio.sleep(0.02)  # t1 enters teardown and clears slot before cancelling flight
+        # Wait deterministically until t1 enters teardown and starts cancelling the orphaned flight.
+        await asyncio.wait_for(first_cancelling.wait(), timeout=5.0)
 
         t2 = asyncio.create_task(_list_qb_torrents_with_telemetry(cfg, timeout=5.0))
-        await asyncio.sleep(0.02)
+        await asyncio.wait_for(second_started.wait(), timeout=5.0)
         release_first_cancel.set()
 
         with pytest.raises(asyncio.CancelledError):
-            await t1
-        res2 = await t2
+            await asyncio.wait_for(t1, timeout=5.0)
+        res2 = await asyncio.wait_for(t2, timeout=5.0)
 
     assert len(res2[0]) == 1
     assert res2[0][0]["name"] == "AfterDisconnect"

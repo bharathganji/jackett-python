@@ -1,3 +1,4 @@
+import asyncio
 import json
 import time
 from collections.abc import AsyncIterator, Iterator
@@ -134,18 +135,18 @@ async def test_transmission_409_lock_respects_monotonic_deadline() -> None:
 
     async with state.lock:
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_client:
-            started = time.monotonic()
             with pytest.raises(TimeoutError):
-                await _transmission_rpc_call_shared(
-                    mock_client,
-                    cfg,
-                    {"method": "session-get"},
-                    state,
+                await asyncio.wait_for(
+                    _transmission_rpc_call_shared(
+                        mock_client,
+                        cfg,
+                        {"method": "session-get"},
+                        state,
+                        timeout=5.0,
+                        deadline=time.monotonic() + 0.05,
+                    ),
                     timeout=5.0,
-                    deadline=started + 0.05,
                 )
-            elapsed = time.monotonic() - started
-            assert elapsed < 0.5
 
 
 # ---------------------------------------------------------------------------
@@ -220,20 +221,20 @@ async def test_auth_refresh_bounds_cookie_lock_and_preserves_fresh_cookie() -> N
             return httpx.Response(401, text="Unauthorized")
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_client:
-            started = time.monotonic()
             with pytest.raises(JackettAuthError, match="Timed out refreshing Jackett cookie"):
-                await _request_with_auth_retry(
-                    mock_client,
-                    "GET",
-                    f"{TEST_JACKETT_URL}/api/v2.0/indexers/idx1/results",
-                    {},
-                    {"Cookie": "Jackett=stale_cookie"},
-                    "stale_cookie",
+                await asyncio.wait_for(
+                    _request_with_auth_retry(
+                        mock_client,
+                        "GET",
+                        f"{TEST_JACKETT_URL}/api/v2.0/indexers/idx1/results",
+                        {},
+                        {"Cookie": "Jackett=stale_cookie"},
+                        "stale_cookie",
+                        timeout=5.0,
+                        budget=budget,
+                    ),
                     timeout=5.0,
-                    budget=budget,
                 )
-            elapsed = time.monotonic() - started
-            assert elapsed < 0.5
         # While lock was held, another caller populated a fresh cookie; the timed-out caller must NOT clear it.
         set_jackett_cookie_in_cache("fresh_cookie")
 
@@ -555,6 +556,9 @@ async def test_indexers_error_and_fallback_paths() -> None:
             await ensure_jackett_auth_and_indexers()
 
     # ensure_jackett_auth_and_indexers: HTTPException with non-str detail sanitized into AuthError
+    from app.services import cache as cache_module
+
+    cache_module.reset_cache_state(reset_disk_cache=False)
     with (
         patch("app.api.indexers.get_jackett_cookie_cached", new=AsyncMock(return_value="cookie=1")),
         patch("app.api.indexers.get_indexer_ids_from_cache", return_value=None),

@@ -16,7 +16,6 @@ from app.services.auth import (
     get_jackett_cookie_cached,
 )
 from app.services.cache import DetailedIndexer, IndexerSubcategory
-from app.services.compat import _accepts_kwarg
 from app.services.cpu_pool import run_in_cpu_pool_with_fallback
 from app.services.http_client import get_http_client, is_secure_url, sanitize_error_text
 from app.services.jackett_client.pool import (
@@ -60,12 +59,17 @@ async def _fetch_indexers_with_retries(
             raise httpx.TimeoutException("Timed out fetching indexers")
         attempt_timeout = min(timeout, remaining)
         try:
-            retry_kwargs: dict[str, Any] = {"timeout": attempt_timeout, "semaphore": None}
-            if _accepts_kwarg(_get_with_auth_retry, "budget"):
-                retry_kwargs["budget"] = budget
-            if settings is not None and _accepts_kwarg(_get_with_auth_retry, "settings"):
-                retry_kwargs["settings"] = settings
-            resp = await _get_with_auth_retry(active_client, url, params, headers, cookie, **retry_kwargs)
+            resp = await _get_with_auth_retry(
+                active_client,
+                url,
+                params,
+                headers,
+                cookie,
+                timeout=attempt_timeout,
+                semaphore=None,
+                budget=budget,
+                settings=settings,
+            )
             resp.raise_for_status()
             return resp
         except (httpx.HTTPStatusError, httpx.TimeoutException, httpx.TransportError) as e:
@@ -167,13 +171,11 @@ async def fetch_indexers_data(
 
     resolved_cookie: str | None = jackett_cookie.strip() if jackett_cookie else None
     if not resolved_cookie:
-        cookie_kwargs: dict[str, Any] = {}
-        if settings is not None and _accepts_kwarg(get_jackett_cookie_cached, "settings"):
-            cookie_kwargs["settings"] = current_settings
-        if _accepts_kwarg(get_jackett_cookie_cached, "timeout"):
-            cookie_kwargs["timeout"] = current_settings.INDEXER_TOTAL_TIMEOUT_SECONDS
         try:
-            resolved_cookie = await get_jackett_cookie_cached(**cookie_kwargs)
+            resolved_cookie = await get_jackett_cookie_cached(
+                timeout=current_settings.INDEXER_TOTAL_TIMEOUT_SECONDS,
+                settings=settings,
+            )
         except Exception as exc:  # noqa: BLE001
             raise _raise_indexers_http_error(exc) from exc
     if not resolved_cookie:
@@ -298,10 +300,7 @@ async def get_detailed_configured_indexers(
     base_url = current_settings.JACKETT_API_URL.rstrip("/")
     api_key = current_settings.API_KEY
 
-    fetch_kwargs: dict[str, Any] = {"client": client}
-    if settings is not None and _accepts_kwarg(fetch_indexers_data, "settings"):
-        fetch_kwargs["settings"] = settings
-    indexers_data = await fetch_indexers_data(jackett_cookie, **fetch_kwargs)
+    indexers_data = await fetch_indexers_data(jackett_cookie, client=client, settings=settings)
     detailed_indexers: list[DetailedIndexer] = []
     for indexer in indexers_data:
         if isinstance(indexer, dict) and indexer.get("configured", False) and indexer.get("id"):

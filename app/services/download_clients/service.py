@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 from typing import Any
 
@@ -31,6 +30,7 @@ from app.services.download_clients.schemas import (
     DownloadTorrentActionResponse,
     _ValidatedItem,
 )
+from app.services.download_clients.state import _validate_non_negative_unique_indices
 from app.services.download_clients.transmission import (
     _list_transmission_torrents_json,
     _list_transmission_torrents_with_telemetry,
@@ -44,9 +44,6 @@ from app.services.torrent_proxy import TorrentUrlValidationError, validate_jacke
 from app.services.utils import sanitize_magnet_uri, validate_infohash
 
 logger = logging.getLogger(__name__)
-_default_list_qb_torrents_with_telemetry = _list_qb_torrents_with_telemetry
-_default_list_transmission_torrents_with_telemetry = _list_transmission_torrents_with_telemetry
-_JSON_ENCODE_OFFLOAD_MIN_ITEMS = 100
 
 
 async def list_download_clients(settings: Settings | None = None) -> DownloadClientsResponse:
@@ -169,16 +166,11 @@ def _validate_send_items(
 def _validate_item_unwanted_indices(raw_indices: list[int] | None, item_index: int) -> tuple[int, ...] | None:
     if not raw_indices:
         return None
-    seen: set[int] = set()
-    normalized: list[int] = []
-    for entry in raw_indices:
-        if isinstance(entry, bool) or not isinstance(entry, int) or entry < 0:
-            raise DownloadItemValidationError(f"Item {item_index}: unwanted_file_indices must be non-negative integers")
-        if entry in seen:
-            raise DownloadItemValidationError(f"Item {item_index}: duplicate index {entry} in unwanted_file_indices")
-        seen.add(entry)
-        normalized.append(entry)
-    return tuple(normalized)
+    try:
+        validated = _validate_non_negative_unique_indices(raw_indices)
+    except ValueError as exc:
+        raise DownloadItemValidationError(f"Item {item_index}: {exc}") from exc
+    return tuple(validated) if isinstance(validated, list) else None
 
 
 async def send_to_download_client(
@@ -264,10 +256,6 @@ async def list_download_torrents(
         return {"client_id": target.id, "torrents": torrents, **telemetry}
 
 
-def _encode_json_payload(payload: dict[str, Any]) -> bytes:
-    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-
-
 async def list_download_torrents_json(
     client_id: str | None = None,
     *,
@@ -279,21 +267,9 @@ async def list_download_torrents_json(
     timeout = current.DOWNLOAD_CLIENT_TIMEOUT_SECONDS
 
     async with _translate_download_client_errors(target.name, "Failed to list torrents from", log=logger):
-        if (
-            target.type == "qbittorrent"
-            and _list_qb_torrents_with_telemetry is _default_list_qb_torrents_with_telemetry
-        ):
+        if target.type == "qbittorrent":
             return await _list_qb_torrents_json(target, timeout)
-        if (
-            target.type == "transmission"
-            and _list_transmission_torrents_with_telemetry is _default_list_transmission_torrents_with_telemetry
-        ):
-            return await _list_transmission_torrents_json(target, timeout)
-        payload = await list_download_torrents(client_id=client_id, settings=current)
-        torrents = payload.get("torrents")
-        if isinstance(torrents, list) and len(torrents) >= _JSON_ENCODE_OFFLOAD_MIN_ITEMS:
-            return await asyncio.to_thread(_encode_json_payload, payload)
-        return _encode_json_payload(payload)
+        return await _list_transmission_torrents_json(target, timeout)
 
 
 async def set_download_speed_limit(

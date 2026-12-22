@@ -3,7 +3,7 @@ import gc
 import json
 import time
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -13,7 +13,6 @@ from app.api import create_app
 from app.config import Settings, reset_settings_cache
 from app.services import auth as auth_module
 from app.services import cache as cache_module
-from app.services.compat import _accepts_kwarg
 from app.services.download_clients import (
     DownloadClientConfigError,
     DownloadClientUpstreamError,
@@ -74,32 +73,13 @@ from app.services.jackett_client.indexers import _fetch_indexers_with_retries, f
 from app.services.jackett_client.search import _fetch_results_from_jackett
 from app.services.jackett_client.torznab_search import _fetch_torznab_results_from_jackett
 from app.services.torznab import StructuredSearchParams
+from tests.conftest import make_qb_cfg as _qb_cfg
+from tests.conftest import make_tr_cfg as _base_tr_cfg
+from tests.conftest import mock_async_client as _mock_async_client
 
 AUTH_HEADERS = {"Authorization": "Bearer test-token"}
 TEST_JACKETT_URL = "https://jackett.test"
 VALID_HASH = "0123456789abcdef0123456789abcdef01234567"
-
-
-def _qb_cfg(
-    url: str = "http://qbittorrent:8080",
-    username: str = "admin",
-    password: str = "secret",
-) -> _ConfiguredClient:
-    return _ConfiguredClient(
-        id="qbittorrent",
-        type="qbittorrent",
-        name="qBittorrent",
-        url=url,
-        username=username,
-        password=password,
-        default_category=None,
-        default_tags=(),
-        default_paused=False,
-        supports_categories=True,
-        supports_tags=True,
-        supports_paused=True,
-        supports_save_path=True,
-    )
 
 
 def _tr_cfg(
@@ -107,25 +87,7 @@ def _tr_cfg(
     username: str = "admin",
     password: str = "secret",
 ) -> _ConfiguredClient:
-    return _ConfiguredClient(
-        id="transmission",
-        type="transmission",
-        name="Transmission",
-        url=url,
-        username=username,
-        password=password,
-        default_category=None,
-        default_tags=(),
-        default_paused=False,
-        supports_categories=False,
-        supports_tags=True,
-        supports_paused=True,
-        supports_save_path=True,
-    )
-
-
-def _mock_async_client(handler: Any) -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return _base_tr_cfg(url=url, username=username, password=password)
 
 
 @pytest.fixture(autouse=True)
@@ -254,41 +216,42 @@ async def test_fetch_indexers_with_retries_bounds_auth_refresh_to_total_timeout(
     from app.services.auth import JackettAuthError, _request_with_auth_retry
 
     async def slow_login(*_args: Any, **_kwargs: Any) -> str | None:
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(10.0)
         return "fresh-cookie"
 
     client = _mock_async_client(lambda _req: httpx.Response(status_code, text="Unauthorized"))
     with patch("app.services.auth.get_jackett_cookie", new=AsyncMock(side_effect=slow_login)):
-        started = time.monotonic()
         with pytest.raises(JackettAuthError, match="Timed out refreshing Jackett cookie"):
-            await _fetch_indexers_with_retries(
-                client,
-                f"{TEST_JACKETT_URL}/api/v2.0/indexers",
-                {"apikey": "k"},
-                {"Cookie": "Jackett=stale"},
-                "stale",
-                max_retries=1,
-                base_delay=0.05,
+            await asyncio.wait_for(
+                _fetch_indexers_with_retries(
+                    client,
+                    f"{TEST_JACKETT_URL}/api/v2.0/indexers",
+                    {"apikey": "k"},
+                    {"Cookie": "Jackett=stale"},
+                    "stale",
+                    max_retries=1,
+                    base_delay=0.05,
+                    timeout=5.0,
+                    total_timeout=0.08,
+                ),
                 timeout=5.0,
-                total_timeout=0.08,
             )
-        elapsed = time.monotonic() - started
-        assert elapsed < 0.35
 
         # Calling _request_with_auth_retry with budget=None still bounds refresh to timeout.
-        started_fallback = time.monotonic()
         with pytest.raises(JackettAuthError, match="Timed out refreshing Jackett cookie"):
-            await _request_with_auth_retry(
-                client,
-                "GET",
-                f"{TEST_JACKETT_URL}/api/v2.0/indexers",
-                {"apikey": "k"},
-                {"Cookie": "Jackett=stale"},
-                "stale",
-                timeout=0.08,
-                budget=None,
+            await asyncio.wait_for(
+                _request_with_auth_retry(
+                    client,
+                    "GET",
+                    f"{TEST_JACKETT_URL}/api/v2.0/indexers",
+                    {"apikey": "k"},
+                    {"Cookie": "Jackett=stale"},
+                    "stale",
+                    timeout=0.08,
+                    budget=None,
+                ),
+                timeout=5.0,
             )
-        assert (time.monotonic() - started_fallback) < 0.35
 
 
 @pytest.mark.asyncio
@@ -307,15 +270,16 @@ async def test_probe_bounds_auth_refresh_and_releases_lock(status_code: int) -> 
     )
 
     async def slow_login(*_args: Any, **_kwargs: Any) -> str | None:
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(10.0)
         return "fresh-cookie"
 
     client = _mock_async_client(lambda _req: httpx.Response(status_code, text="Unauthorized"))
     with patch("app.services.auth.get_jackett_cookie", new=AsyncMock(side_effect=slow_login)):
-        started = time.monotonic()
         with pytest.raises(JackettAuthError, match="Timed out refreshing Jackett cookie"):
-            await test_jackett_indexer("idx_probe_budget", "stale", client=client, settings=settings)
-        assert (time.monotonic() - started) < 0.35
+            await asyncio.wait_for(
+                test_jackett_indexer("idx_probe_budget", "stale", client=client, settings=settings),
+                timeout=5.0,
+            )
 
     # Lock must be released after timeout failure.
     assert not _get_indexer_test_lock("idx_probe_budget").locked()
@@ -456,36 +420,8 @@ async def test_malformed_http_200_json_raises_upstream_error_across_all_non_prob
 
 
 # ---------------------------------------------------------------------------
-# 3. Cached _accepts_kwarg + FastAPI download exception handlers
+# 3. FastAPI download exception handlers
 # ---------------------------------------------------------------------------
-
-
-def test_accepts_kwarg_caches_handles_mocks_and_weakrefs() -> None:
-    def sample_fn(a: int, *, settings: Any = None) -> None:
-        return None
-
-    def var_kw_fn(**kwargs: Any) -> None:
-        return None
-
-    assert _accepts_kwarg(sample_fn, "settings") is True
-    assert _accepts_kwarg(sample_fn, "missing") is False
-    assert _accepts_kwarg(var_kw_fn, "anything") is True
-
-    mock_with_side_effect = MagicMock(side_effect=sample_fn)
-    assert _accepts_kwarg(mock_with_side_effect, "settings") is True
-    assert _accepts_kwarg(mock_with_side_effect, "other") is False
-
-    # Verify weakref eviction does not leak temporary callables
-    def _make_temp() -> Any:
-        def _tmp(x: int) -> int:
-            return x
-
-        return _tmp
-
-    temp_fn = _make_temp()
-    assert _accepts_kwarg(temp_fn, "x") is True
-    del temp_fn
-    gc.collect()
 
 
 def test_fastapi_download_exception_handlers_map_status_codes() -> None:
@@ -750,8 +686,7 @@ async def test_transmission_files_all_edge_branches() -> None:
 
 
 @pytest.mark.asyncio
-async def test_qb_sync_state_and_telemetry_fallback_branches() -> None:
-    # sync_state edge branches
+async def test_qb_sync_state_edge_branches_and_large_offload() -> None:
     tel_empty = _extract_telemetry_from_server_state("not-a-dict")
     assert tel_empty == {}
     raw_map, norm_map = _build_full_sync_maps({"h1": "not-a-dict", "h2": {"name": "ok", "state": "downloading"}})
@@ -771,20 +706,20 @@ async def test_qb_sync_state_and_telemetry_fallback_branches() -> None:
     assert _apply_incremental_sync_delta(state, {"torrents": "bad"}) is False
     assert _apply_incremental_sync_delta(state, {"torrents_removed": "bad"}) is False
     assert _apply_incremental_sync_delta(state, {"server_state": "bad"}) is False
-    # Non-dict torrent patch & invalid normalized torrent pops existing
     state.sync_normalized_torrents["h_drop"] = {"info_hash": "h_drop"}
     assert _apply_incremental_sync_delta(state, {"torrents": {"skip": "bad", "h_drop": {"hash": ""}}}) is True
-    # Large list offload in _ensure_cached_sync_json
+
     many = [{"info_hash": f"{i:040x}"} for i in range(105)]
     encoded_many = await _ensure_cached_sync_json(state, "qbittorrent", many, tel_empty)
     assert len(encoded_many) > 100
 
-    # qbittorrent/telemetry.py best-effort helpers + fallback + auth/retry branches
+
+@pytest.mark.asyncio
+async def test_qb_telemetry_best_effort_and_fallback_list_branches() -> None:
     cfg = _qb_cfg()
     state_t = _QbSessionState(authenticated=True, generation=1)
     deadline = time.monotonic() + 5.0
 
-    # Transfer info & speed limit mode edge cases
     c_ok = _mock_async_client(
         lambda r: (
             httpx.Response(200, json={"dl_info_speed": 100, "up_info_speed": 50})
@@ -819,7 +754,6 @@ async def test_qb_sync_state_and_telemetry_fallback_branches() -> None:
     assert await _qb_fetch_transfer_info_best_effort(c_err, cfg, state_t, 5.0, deadline=deadline) == (None, None)
     assert await _qb_fetch_speed_limit_mode_best_effort(c_err, cfg, state_t, 5.0, deadline=deadline) is None
 
-    # Fallback path: 200 list (small and large), 500, malformed JSON, non-list JSON
     def fb_ok(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/v2/torrents/info":
             return httpx.Response(200, json=[{"hash": VALID_HASH, "name": "FB", "state": "downloading"}])
@@ -854,8 +788,10 @@ async def test_qb_sync_state_and_telemetry_fallback_branches() -> None:
             _mock_async_client(lambda _r: httpx.Response(200, json={"bad": 1})), cfg, state_t, 5.0, deadline
         )
 
-    # Sync fails -> falls back to /api/v2/torrents/info & _list_qb_torrents_json encodes fallback result
-    reset_download_client_state()
+
+@pytest.mark.asyncio
+async def test_qb_sync_fallback_delta_recovery_and_auth_failure() -> None:
+    cfg = _qb_cfg()
 
     def sync_fallback_handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/v2/auth/login":

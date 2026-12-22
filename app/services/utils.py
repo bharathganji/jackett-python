@@ -37,11 +37,6 @@ def sanitize_magnet_uri(value: Any) -> str | None:
     return candidate
 
 
-def sanitize_download_url(value: Any) -> str | None:
-    """Validate that value is an allowed http, https, or magnet download URL."""
-    return sanitize_http_url(value) or sanitize_magnet_uri(value)
-
-
 def validate_infohash(value: Any) -> str | None:
     """
     Validate BitTorrent InfoHash syntax (40-char hex SHA-1, 32-char base32 SHA-1, or 64-char hex SHA-256).

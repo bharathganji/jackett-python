@@ -1,4 +1,3 @@
-import json
 import logging
 
 from app.config import Settings, get_settings
@@ -31,8 +30,6 @@ from app.services.download_helpers import validate_save_path
 from app.services.utils import validate_infohash
 
 logger = logging.getLogger(__name__)
-_default_qb_list_torrent_files = _qb_list_torrent_files
-_default_transmission_list_torrent_files = _transmission_list_torrent_files
 
 
 def _validate_single_torrent_hash(raw_hash: str) -> str:
@@ -91,15 +88,8 @@ async def list_download_torrent_files_json(
 
     async with _translate_download_client_errors(target.name, "Failed to list torrent files from", log=logger):
         if target.type == "qbittorrent":
-            if _qb_list_torrent_files is _default_qb_list_torrent_files:
-                return await _qb_list_torrent_files_json(target, validated_hash, timeout)
-            files = await _qb_list_torrent_files(target, validated_hash, timeout)
-        else:
-            if _transmission_list_torrent_files is _default_transmission_list_torrent_files:
-                return await _transmission_list_torrent_files_json(target, validated_hash, timeout)
-            files = await _transmission_list_torrent_files(target, validated_hash, timeout)
-        payload = DownloadTorrentFilesResponse(client_id=target.id, info_hash=validated_hash, files=files).model_dump()
-        return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            return await _qb_list_torrent_files_json(target, validated_hash, timeout)
+        return await _transmission_list_torrent_files_json(target, validated_hash, timeout)
 
 
 async def get_download_torrent_diagnostics(

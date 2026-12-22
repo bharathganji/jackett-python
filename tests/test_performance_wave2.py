@@ -48,7 +48,6 @@ def _make_bencoded_torrent(name: str) -> tuple[bytes, str]:
 async def test_transmission_uniform_limits_batches_single_multi_id_torrent_set(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    reset_download_client_state()
     settings = _make_settings(TRANSMISSION_URL="http://transmission:9091")
     add_calls: list[dict[str, Any]] = []
     set_calls: list[dict[str, Any]] = []
@@ -102,7 +101,6 @@ async def test_transmission_uniform_limits_batches_single_multi_id_torrent_set(
 async def test_transmission_mixed_limits_groups_by_identical_limit_args(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    reset_download_client_state()
     settings = _make_settings(TRANSMISSION_URL="http://transmission:9091")
     set_calls: list[dict[str, Any]] = []
     id_by_magnet: dict[str, int] = {}
@@ -152,7 +150,6 @@ async def test_transmission_mixed_limits_groups_by_identical_limit_args(
 async def test_transmission_multi_id_torrent_set_partial_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    reset_download_client_state()
     settings = _make_settings(TRANSMISSION_URL="http://transmission:9091")
     set_calls: list[list[int]] = []
     bad_id = 2
@@ -195,10 +192,9 @@ async def test_transmission_multi_id_torrent_set_partial_fallback(
 
 
 @pytest.mark.asyncio
-async def test_transmission_post_add_limit_edge_cases(
+async def test_transmission_post_add_limit_missing_id_and_duplicate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    reset_download_client_state()
     settings = _make_settings(TRANSMISSION_URL="http://transmission:9091")
     set_calls: list[dict[str, Any]] = []
 
@@ -240,8 +236,11 @@ async def test_transmission_post_add_limit_edge_cases(
     assert len(set_calls) == 1
     assert set_calls[0]["ids"] == [3]
 
-    # Transport error during add phase sets abort_event -> flush attaches warning without sending torrent-set
-    reset_download_client_state()
+
+@pytest.mark.asyncio
+async def test_transmission_post_add_limit_skips_flush_on_transport_abort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     abort_set_calls: list[dict[str, Any]] = []
     add_seen = 0
 
@@ -281,8 +280,11 @@ async def test_transmission_post_add_limit_edge_cases(
     assert resp_abort.results[0].error == "Torrent queued, but applying per-torrent limits failed"
     assert resp_abort.results[1].status == "failed"
 
-    # Expired batch deadline before flush -> attaches timeout warning without per-item fallback
-    reset_download_client_state()
+
+@pytest.mark.asyncio
+async def test_transmission_post_add_limit_warns_on_expired_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     deadline_set_calls: list[dict[str, Any]] = []
     now = 1000.0
 
@@ -331,28 +333,15 @@ async def test_transmission_post_add_limit_edge_cases(
 
 
 def _qb_cfg() -> _ConfiguredClient:
-    return _ConfiguredClient(
-        id="qbittorrent",
-        type="qbittorrent",
-        name="qBittorrent",
-        url="http://qbittorrent:8080",
-        username="admin",
-        password="secret",
-        default_category=None,
-        default_tags=(),
-        default_paused=False,
-        supports_categories=True,
-        supports_tags=True,
-        supports_paused=True,
-        supports_save_path=True,
-    )
+    from tests.conftest import make_qb_cfg
+
+    return make_qb_cfg()
 
 
 @pytest.mark.asyncio
 async def test_qb_warm_sync_fast_path_skips_torrents_info_and_marks_duplicates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    reset_download_client_state()
     settings = _make_settings(
         QBITTORRENT_URL="http://qbittorrent:8080",
         QBITTORRENT_USERNAME="admin",
@@ -475,7 +464,6 @@ async def test_qb_cold_coalescing_batches_pipelined_hash_checks(
     count: int,
     max_info_calls: int,
 ) -> None:
-    reset_download_client_state()
     settings = _make_settings(
         QBITTORRENT_URL="http://qbittorrent:8080",
         QBITTORRENT_USERNAME="admin",
@@ -525,7 +513,6 @@ async def test_qb_cold_coalescing_batches_pipelined_hash_checks(
 async def test_qb_single_item_flushes_immediately_and_slow_fetch_does_not_block_fast_item(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    reset_download_client_state()
     settings = _make_settings(
         QBITTORRENT_URL="http://qbittorrent:8080",
         QBITTORRENT_USERNAME="admin",
@@ -534,9 +521,9 @@ async def test_qb_single_item_flushes_immediately_and_slow_fetch_does_not_block_
     raw_0, _ = _make_bencoded_torrent("single-0")
     raw_1, _ = _make_bencoded_torrent("slow-1")
 
-    # 1. Single-item batch flushes immediately without waiting for the 15ms coalescing timer
+    # 1. Single-item batch flushes immediately without waiting for the 10s coalescing timer
     monkeypatch.setattr(
-        "app.services.download_clients.qbittorrent.hash_coalescer._QB_HASH_COALESCE_WINDOW_SECONDS", 2.0
+        "app.services.download_clients.qbittorrent.hash_coalescer._QB_HASH_COALESCE_WINDOW_SECONDS", 10.0
     )
 
     async def fast_fetch(_url: str, **_kwargs: Any) -> TorrentFetchResult:
@@ -552,18 +539,18 @@ async def test_qb_single_item_flushes_immediately_and_slow_fetch_does_not_block_
     mock_http = httpx.AsyncClient(transport=httpx.MockTransport(ok_handler))
     monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: mock_http)
 
-    started = time.monotonic()
-    resp_single = await send_to_download_client(
-        DownloadSendRequest(
-            client_id="qbittorrent", items=[DownloadItemRequest(download_url="http://jackett:9117/dl/0.torrent")]
+    resp_single = await asyncio.wait_for(
+        send_to_download_client(
+            DownloadSendRequest(
+                client_id="qbittorrent", items=[DownloadItemRequest(download_url="http://jackett:9117/dl/0.torrent")]
+            ),
+            settings=settings,
         ),
-        settings=settings,
+        timeout=5.0,
     )
-    elapsed = time.monotonic() - started
     await mock_http.aclose()
 
     assert resp_single.queued == 1
-    assert elapsed < 0.5  # Proves the 2.0s coalescing window was bypassed immediately
 
     # 2. Fast item submits without waiting for a stalled fetch worker
     reset_download_client_state()
@@ -605,9 +592,9 @@ async def test_qb_single_item_flushes_immediately_and_slow_fetch_does_not_block_
         )
     )
     # Fast item should submit promptly while slow item is still blocked
-    await asyncio.wait_for(fast_submitted.wait(), timeout=0.5)
+    await asyncio.wait_for(fast_submitted.wait(), timeout=5.0)
     release_slow.set()
-    resp_mixed = await batch_task
+    resp_mixed = await asyncio.wait_for(batch_task, timeout=5.0)
     await mixed_http.aclose()
 
     assert resp_mixed.queued == 2
@@ -617,14 +604,13 @@ async def test_qb_single_item_flushes_immediately_and_slow_fetch_does_not_block_
 async def test_qb_coalescer_handles_fetch_error_without_hanging_siblings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    reset_download_client_state()
     settings = _make_settings(
         QBITTORRENT_URL="http://qbittorrent:8080",
         QBITTORRENT_USERNAME="admin",
         QBITTORRENT_PASSWORD="secret",
     )
     monkeypatch.setattr(
-        "app.services.download_clients.qbittorrent.hash_coalescer._QB_HASH_COALESCE_WINDOW_SECONDS", 2.0
+        "app.services.download_clients.qbittorrent.hash_coalescer._QB_HASH_COALESCE_WINDOW_SECONDS", 10.0
     )
     raw_ok, _ = _make_bencoded_torrent("ok-item")
 
@@ -643,20 +629,20 @@ async def test_qb_coalescer_handles_fetch_error_without_hanging_siblings(
     mock_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: mock_http)
 
-    started = time.monotonic()
-    resp = await send_to_download_client(
-        DownloadSendRequest(
-            client_id="qbittorrent",
-            items=[
-                DownloadItemRequest(download_url="http://jackett:9117/dl/ok.torrent"),
-                DownloadItemRequest(download_url="http://jackett:9117/dl/fail.torrent"),
-            ],
+    resp = await asyncio.wait_for(
+        send_to_download_client(
+            DownloadSendRequest(
+                client_id="qbittorrent",
+                items=[
+                    DownloadItemRequest(download_url="http://jackett:9117/dl/ok.torrent"),
+                    DownloadItemRequest(download_url="http://jackett:9117/dl/fail.torrent"),
+                ],
+            ),
+            settings=settings,
         ),
-        settings=settings,
+        timeout=5.0,
     )
-    elapsed = time.monotonic() - started
     await mock_http.aclose()
 
     assert resp.queued == 1
     assert resp.failed == 1
-    assert elapsed < 0.5  # Failing worker decremented active_fetchers cleanly so sibling flushed immediately

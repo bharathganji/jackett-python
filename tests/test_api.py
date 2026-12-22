@@ -3,7 +3,7 @@ import json
 import time
 from collections.abc import Iterator, Sequence
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -114,8 +114,8 @@ def test_get_indexers_fetch_when_cache_empty(client: TestClient) -> None:
         data = response.json()
         assert data["total"] == 1
         assert data["indexers"] == [{**fetched_indexers[0], **DEFAULT_CIRCUIT_STATUS}]
-        mock_set_detailed.assert_called_once_with(fetched_indexers)
-        mock_set_simple.assert_called_once_with(["fresh_indexer"])
+        mock_set_detailed.assert_called_once_with(fetched_indexers, settings=ANY)
+        mock_set_simple.assert_called_once_with(["fresh_indexer"], settings=ANY)
 
 
 def test_search_requires_query(client: TestClient) -> None:
@@ -184,8 +184,8 @@ def test_get_indexers_refresh_bypasses_cache(client: TestClient) -> None:
     assert response.status_code == 200
     assert response.json() == {"indexers": [{**fresh[0], **DEFAULT_CIRCUIT_STATUS}], "total": 1}
     mock_get_cache.assert_not_called()
-    mock_set_cache.assert_called_once_with(fresh)
-    mock_set_simple.assert_called_once_with(["yts"])
+    mock_set_cache.assert_called_once_with(fresh, settings=ANY)
+    mock_set_simple.assert_called_once_with(["yts"], settings=ANY)
 
 
 def test_root_documents_categories(client: TestClient) -> None:
@@ -317,7 +317,13 @@ async def test_sse_generators_cancel_all_tasks_on_aclose() -> None:
     started = 0
     cancelled = 0
 
-    async def hanging_stream(indexer_id: str, query: str, queue: asyncio.Queue[dict[str, Any]], cookie: str) -> None:
+    async def hanging_stream(
+        indexer_id: str,
+        query: str,
+        queue: asyncio.Queue[dict[str, Any]],
+        cookie: str,
+        **_kwargs: Any,
+    ) -> None:
         nonlocal started, cancelled
         started += 1
         await queue.put({"type": "result", "indexer_id": indexer_id, "data": {"Title": f"T-{indexer_id}"}})
@@ -443,7 +449,13 @@ async def test_process_results_queue_uses_get_nowait_fast_path_for_buffered_item
 
 @pytest.mark.asyncio
 async def test_unified_search_complete_payload_and_multiple_deduplication() -> None:
-    async def fake_stream(indexer_id: str, query: str, queue: asyncio.Queue[dict[str, Any]], cookie: str) -> None:
+    async def fake_stream(
+        indexer_id: str,
+        query: str,
+        queue: asyncio.Queue[dict[str, Any]],
+        cookie: str,
+        **_kwargs: Any,
+    ) -> None:
         await queue.put(
             {
                 "type": "result",
@@ -508,6 +520,7 @@ def test_http_sse_streaming_all_three_search_endpoints(client: TestClient) -> No
         query: str,
         queue: asyncio.Queue[dict[str, Any]],
         cookie: str,
+        **_kwargs: Any,
     ) -> None:
         seen_indexers.append(indexer_id)
         await queue.put(
@@ -573,7 +586,7 @@ async def test_unified_indexer_cache_singleflight_and_stale_fallback() -> None:
     fetch_calls = 0
     sample = [{"id": "idx1", "site_link": "https://idx1.test", "categories": ["Movies"]}]
 
-    async def slow_fetch(cookie: str) -> list[dict[str, Any]]:
+    async def slow_fetch(cookie: str, **_kwargs: Any) -> list[dict[str, Any]]:
         nonlocal fetch_calls
         fetch_calls += 1
         await asyncio.sleep(0.05)
@@ -615,7 +628,7 @@ async def test_cold_load_does_not_suppress_immediate_explicit_refresh(monkeypatc
 
     fetch_calls = 0
 
-    async def fake_fetch(cookie: str) -> list[dict[str, Any]]:
+    async def fake_fetch(cookie: str, **_kwargs: Any) -> list[dict[str, Any]]:
         nonlocal fetch_calls
         fetch_calls += 1
         return [{"id": f"idx{fetch_calls}", "site_link": "https://idx.test", "categories": ["Movies"]}]
@@ -776,6 +789,7 @@ def test_search_endpoints_validate_and_forward_categories_and_force(client: Test
         cookie: str,
         categories: list[str] | None = None,
         force: bool = False,
+        **_kwargs: Any,
     ) -> None:
         recorded_calls.append({"indexer_id": indexer_id, "categories": categories, "force": force})
         await queue.put({"type": "indexer_complete", "indexer_id": indexer_id, "data": None})
@@ -822,6 +836,7 @@ def test_api_sanitizes_unsafe_urls_and_infohash_injection_end_to_end(client: Tes
         query: str,
         queue: asyncio.Queue[dict[str, Any]],
         cookie: str,
+        **_kwargs: Any,
     ) -> None:
         await queue.put(
             {

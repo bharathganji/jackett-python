@@ -1,5 +1,4 @@
 import inspect
-import json
 from collections.abc import AsyncIterator
 from typing import Literal
 
@@ -27,9 +26,7 @@ from app.services.download_clients import (
     DownloadTorrentsResponse,
     get_download_torrent_diagnostics,
     list_download_clients,
-    list_download_torrent_files,
     list_download_torrent_files_json,
-    list_download_torrents,
     list_download_torrents_json,
     perform_download_torrent_action,
     send_to_download_client,
@@ -146,19 +143,12 @@ async def _proxy_torrent_handler(
         raise
 
 
-_default_list_download_torrents = list_download_torrents
-
-
 async def _get_download_torrents_handler(
     client_id: str | None = None,
     settings: Settings = Depends(get_request_settings),
 ) -> Response:
     """List normalized active torrents from a configured download client."""
-    if list_download_torrents is not _default_list_download_torrents:
-        payload = await list_download_torrents(client_id=client_id, settings=settings)
-        encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    else:
-        encoded = await list_download_torrents_json(client_id=client_id, settings=settings)
+    encoded = await list_download_torrents_json(client_id=client_id, settings=settings)
     return Response(content=encoded, media_type="application/json")
 
 
@@ -170,20 +160,13 @@ async def _torrent_action_handler(
     return await perform_download_torrent_action(request, settings=settings)
 
 
-_default_list_download_torrent_files = list_download_torrent_files
-
-
 async def _get_torrent_files_handler(
     hash: str,
     client_id: str | None = None,
     settings: Settings = Depends(get_request_settings),
 ) -> Response:
     """List normalized files and priorities for a queued torrent."""
-    if list_download_torrent_files is not _default_list_download_torrent_files:
-        payload = await list_download_torrent_files(hash, client_id=client_id, settings=settings)
-        encoded = json.dumps(payload.model_dump(), separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    else:
-        encoded = await list_download_torrent_files_json(hash, client_id=client_id, settings=settings)
+    encoded = await list_download_torrent_files_json(hash, client_id=client_id, settings=settings)
     return Response(content=encoded, media_type="application/json")
 
 

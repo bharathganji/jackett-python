@@ -1,4 +1,3 @@
-import asyncio
 import json
 import time
 from typing import Any
@@ -16,7 +15,6 @@ from app.services.download_clients.qbittorrent.auth import (
     _qb_get_authed,
 )
 from app.services.download_clients.qbittorrent.sync_state import (
-    _QB_JSON_ENCODE_OFFLOAD_MIN_ITEMS,
     _QB_SYNC_JSON_OFFLOAD_MIN_BYTES,
     _apply_full_sync_snapshot,
     _apply_incremental_sync_delta,
@@ -28,7 +26,11 @@ from app.services.download_clients.schemas import (
     DownloadClientUpstreamError,
     _ConfiguredClient,
     _QbSessionState,
-    _QbSyncFlight,
+)
+from app.services.download_clients.sync_common import (
+    decode_json_bytes,
+    encode_torrents_json_fallback,
+    run_sync_singleflight,
 )
 from app.services.download_helpers import (
     build_download_telemetry,
@@ -124,10 +126,7 @@ async def _list_qb_torrents_fallback(
             status_code=502,
         )
     try:
-        if len(response.content) >= _QB_SYNC_JSON_OFFLOAD_MIN_BYTES:
-            payload = await asyncio.to_thread(json.loads, response.content)
-        else:
-            payload = json.loads(response.content)
+        payload = await decode_json_bytes(response.content, min_bytes=_QB_SYNC_JSON_OFFLOAD_MIN_BYTES)
     except (json.JSONDecodeError, ValueError, TypeError) as exc:
         raise DownloadClientUpstreamError("Invalid torrent list response from qBittorrent", status_code=502) from exc
     if not isinstance(payload, list):
@@ -260,10 +259,10 @@ async def _run_qb_sync_singleflight(
         raise TimeoutError("Download client request timed out")
 
     state, switched = _get_or_create_qb_session_state(cfg)
-    flight = state.sync_flight
-    if flight is None or flight.task.done() or flight.task.cancelling() > 0:
-        task = asyncio.create_task(
-            _execute_qb_sync_flight(
+    try:
+        return await run_sync_singleflight(
+            state,
+            lambda: _execute_qb_sync_flight(
                 cfg,
                 state,
                 wait_timeout,
@@ -271,15 +270,9 @@ async def _run_qb_sync_singleflight(
                 encode_json=encode_json,
                 allow_fallback=allow_fallback,
                 deadline=effective_deadline,
-            )
+            ),
+            wait_timeout,
         )
-        flight = _QbSyncFlight(task=task, waiters=0)
-        state.sync_flight = flight
-
-    flight.waiters += 1
-    try:
-        async with asyncio.timeout(wait_timeout):
-            return await asyncio.shield(flight.task)
     except _QbSyncUnavailableError:
         if not allow_fallback:
             raise
@@ -289,14 +282,6 @@ async def _run_qb_sync_singleflight(
         return await _run_qb_fallback_only(
             cfg, state, fallback_timeout, clear_cookies=switched, deadline=effective_deadline
         )
-    finally:
-        flight.waiters -= 1
-        should_cancel = flight.waiters <= 0 and not flight.task.done()
-        if state.sync_flight is flight and (flight.task.done() or flight.waiters <= 0):
-            state.sync_flight = None
-        if should_cancel:
-            flight.task.cancel()
-            await asyncio.gather(flight.task, return_exceptions=True)
 
 
 async def _qb_seed_sync_for_free_space_best_effort(
@@ -337,6 +322,9 @@ async def _list_qb_torrents_json(
     torrents, telemetry, encoded = await _run_qb_sync_singleflight(cfg, timeout, encode_json=True)
     if encoded is not None:
         return encoded
-    if len(torrents) >= _QB_JSON_ENCODE_OFFLOAD_MIN_ITEMS:
-        return await asyncio.to_thread(_encode_torrents_response_json, cfg.id, torrents, telemetry)
-    return _encode_torrents_response_json(cfg.id, torrents, telemetry)
+    return await encode_torrents_json_fallback(
+        cfg.id,
+        torrents,
+        telemetry,
+        encoder=_encode_torrents_response_json,
+    )

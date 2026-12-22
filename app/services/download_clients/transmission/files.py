@@ -1,4 +1,3 @@
-import asyncio
 import json
 import time
 from typing import Any
@@ -14,9 +13,14 @@ from app.services.download_clients.schemas import (
     TorrentFilePriority,
     _ConfiguredClient,
 )
+from app.services.download_clients.sync_common import (
+    FILES_JSON_OFFLOAD_MIN_BYTES,
+    encode_torrent_files_response_json,
+    run_bytes_offload,
+)
 from app.services.download_clients.transmission.rpc import _transmission_rpc_call_shared
 
-_TR_FILES_JSON_OFFLOAD_MIN_BYTES = 65536
+_TR_FILES_JSON_OFFLOAD_MIN_BYTES = FILES_JSON_OFFLOAD_MIN_BYTES
 
 
 def _coerce_non_neg_int(value: object) -> int:
@@ -85,8 +89,7 @@ def _decode_and_normalize_tr_files_dicts(raw_bytes: bytes) -> list[dict[str, Any
 
 def _decode_normalize_encode_tr_files(raw_bytes: bytes, client_id: str, info_hash: str) -> bytes:
     files = _decode_and_normalize_tr_files_dicts(raw_bytes)
-    payload = {"client_id": client_id, "info_hash": info_hash, "files": files}
-    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return encode_torrent_files_response_json(client_id, info_hash, files)
 
 
 async def _transmission_fetch_torrent_files_bytes(
@@ -116,10 +119,11 @@ async def _transmission_list_torrent_files(
     timeout: float,
 ) -> list[DownloadTorrentFileItem]:
     raw_bytes = await _transmission_fetch_torrent_files_bytes(cfg, info_hash, timeout)
-    if len(raw_bytes) >= _TR_FILES_JSON_OFFLOAD_MIN_BYTES:
-        dicts = await asyncio.to_thread(_decode_and_normalize_tr_files_dicts, raw_bytes)
-    else:
-        dicts = _decode_and_normalize_tr_files_dicts(raw_bytes)
+    dicts = await run_bytes_offload(
+        raw_bytes,
+        _decode_and_normalize_tr_files_dicts,
+        min_bytes=_TR_FILES_JSON_OFFLOAD_MIN_BYTES,
+    )
     return [DownloadTorrentFileItem(**entry) for entry in dicts]
 
 
@@ -129,9 +133,13 @@ async def _transmission_list_torrent_files_json(
     timeout: float,
 ) -> bytes:
     raw_bytes = await _transmission_fetch_torrent_files_bytes(cfg, info_hash, timeout)
-    if len(raw_bytes) >= _TR_FILES_JSON_OFFLOAD_MIN_BYTES:
-        return await asyncio.to_thread(_decode_normalize_encode_tr_files, raw_bytes, cfg.id, info_hash)
-    return _decode_normalize_encode_tr_files(raw_bytes, cfg.id, info_hash)
+    return await run_bytes_offload(
+        raw_bytes,
+        _decode_normalize_encode_tr_files,
+        cfg.id,
+        info_hash,
+        min_bytes=_TR_FILES_JSON_OFFLOAD_MIN_BYTES,
+    )
 
 
 async def _transmission_set_torrent_file_priorities(

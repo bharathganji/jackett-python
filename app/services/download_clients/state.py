@@ -172,9 +172,13 @@ class _ValidatedItem:
 
 
 @dataclass
-class _QbSyncFlight:
+class _SyncFlight:
     task: asyncio.Task[tuple[list[dict[str, Any]], dict[str, Any], bytes | None]]
     waiters: int = 0
+
+
+_QbSyncFlight = _SyncFlight
+_TransmissionSyncFlight = _SyncFlight
 
 
 @dataclass
@@ -194,7 +198,7 @@ class _QbSessionState:
     sync_telemetry: dict[str, Any] = field(default_factory=dict)
     sync_cached_client_id: str | None = None
     sync_cached_json: bytes | None = None
-    sync_flight: _QbSyncFlight | None = None
+    sync_flight: _SyncFlight | None = None
     last_free_space_bytes: int | None = None
 
     def reset_sync_cache(self) -> None:
@@ -207,12 +211,6 @@ class _QbSessionState:
         self.sync_telemetry.clear()
         self.sync_cached_client_id = None
         self.sync_cached_json = None
-
-
-@dataclass
-class _TransmissionSyncFlight:
-    task: asyncio.Task[tuple[list[dict[str, Any]], dict[str, Any], bytes | None]]
-    waiters: int = 0
 
 
 @dataclass
@@ -234,7 +232,7 @@ class _TransmissionSessionState:
     sync_telemetry: dict[str, Any] = field(default_factory=dict)
     sync_cached_client_id: str | None = None
     sync_cached_json: bytes | None = None
-    sync_flight: _TransmissionSyncFlight | None = None
+    sync_flight: _SyncFlight | None = None
     session_telemetry_alt_speed: bool | None = None
     session_telemetry_free_space: int | None = None
     session_telemetry_cached_until: float = 0.0

@@ -257,34 +257,6 @@ async def _dispatch_transmission_write_rpcs(
         raise
 
 
-async def _transmission_update_labels(
-    client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _TransmissionSessionState,
-    hashes: list[str],
-    add_tags: list[str] | None,
-    remove_tags: list[str] | None,
-    timeout: float,
-    deadline: float,
-    *,
-    concurrency: int = 5,
-) -> None:
-    label_groups = await _prepare_transmission_label_groups(
-        client, cfg, state, hashes, add_tags, remove_tags, timeout, deadline
-    )
-    write_specs: list[tuple[dict[str, Any], str]] = [
-        (
-            {"method": "torrent-set", "arguments": {"ids": group_hashes, "labels": updated_labels}},
-            "torrent-set labels",
-        )
-        for group_hashes, updated_labels in label_groups
-    ]
-    try:
-        await _dispatch_transmission_write_rpcs(client, cfg, state, write_specs, timeout, deadline, concurrency)
-    finally:
-        state.labels_cached_until = 0.0
-
-
 async def _transmission_update_metadata(
     cfg: _ConfiguredClient,
     hashes: list[str],
