@@ -21,6 +21,7 @@ from app.services.download_clients.qbittorrent.sync_state import (
     _decode_sync_payload,
     _encode_torrents_response_json,
     _ensure_cached_sync_json,
+    _parse_qb_fallback_torrents,
 )
 from app.services.download_clients.schemas import (
     DownloadClientUpstreamError,
@@ -28,18 +29,19 @@ from app.services.download_clients.schemas import (
     _QbSessionState,
 )
 from app.services.download_clients.sync_common import (
-    decode_json_bytes,
+    CachedTorrentsPayload,
     encode_torrents_json_fallback,
+    finalize_torrents_http_payload,
     run_sync_singleflight,
 )
 from app.services.download_helpers import (
     build_download_telemetry,
-    normalize_qb_torrent,
     safe_non_negative_int,
 )
 
 __all__ = [
     "_list_qb_torrents_json",
+    "_list_qb_torrents_payload",
     "_list_qb_torrents_with_telemetry",
     "_qb_seed_sync_for_free_space_best_effort",
 ]
@@ -125,18 +127,7 @@ async def _list_qb_torrents_fallback(
             f"qBittorrent returned HTTP {response.status_code} while listing torrents",
             status_code=502,
         )
-    try:
-        payload = await decode_json_bytes(response.content, min_bytes=_QB_SYNC_JSON_OFFLOAD_MIN_BYTES)
-    except (json.JSONDecodeError, ValueError, TypeError) as exc:
-        raise DownloadClientUpstreamError("Invalid torrent list response from qBittorrent", status_code=502) from exc
-    if not isinstance(payload, list):
-        raise DownloadClientUpstreamError("Invalid torrent list response from qBittorrent", status_code=502)
-    torrents: list[dict[str, Any]] = []
-    for entry in payload:
-        if isinstance(entry, dict):
-            normalized = normalize_qb_torrent(entry)
-            if normalized is not None:
-                torrents.append(normalized)
+    torrents = await _parse_qb_fallback_torrents(response.content)
 
     dl_speed, up_speed = telemetry_vals[0]
     alt_speed_enabled = telemetry_vals[1]
@@ -179,7 +170,11 @@ async def _fetch_sync_once(
         )
         return applied, False
 
-    if _apply_incremental_sync_delta(state, payload):
+    if await _apply_incremental_sync_delta(
+        state,
+        payload,
+        offload=len(sync_response.content) >= _QB_SYNC_JSON_OFFLOAD_MIN_BYTES,
+    ):
         return True, False
 
     state.reset_sync_cache()
@@ -327,4 +322,16 @@ async def _list_qb_torrents_json(
         torrents,
         telemetry,
         encoder=_encode_torrents_response_json,
+    )
+
+
+async def _list_qb_torrents_payload(
+    cfg: _ConfiguredClient,
+    timeout: float,
+    **http_kwargs: Any,
+) -> CachedTorrentsPayload:
+    flight_result = await _run_qb_sync_singleflight(cfg, timeout, encode_json=True)
+    state, _ = _get_or_create_qb_session_state(cfg)
+    return await finalize_torrents_http_payload(
+        state, cfg.id, flight_result, encoder=_encode_torrents_response_json, **http_kwargs
     )

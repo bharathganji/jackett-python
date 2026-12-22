@@ -12,6 +12,7 @@ from app.services.download_clients.http import _translate_download_client_errors
 from app.services.download_clients.mutations import _validate_action_hashes as _validate_action_hashes
 from app.services.download_clients.qbittorrent import (
     _list_qb_torrents_json,
+    _list_qb_torrents_payload,
     _list_qb_torrents_with_telemetry,
     _probe_qbittorrent,
     _qb_perform_action,
@@ -31,8 +32,10 @@ from app.services.download_clients.schemas import (
     _ValidatedItem,
 )
 from app.services.download_clients.state import _validate_non_negative_unique_indices
+from app.services.download_clients.sync_common import CachedTorrentsPayload
 from app.services.download_clients.transmission import (
     _list_transmission_torrents_json,
+    _list_transmission_torrents_payload,
     _list_transmission_torrents_with_telemetry,
     _probe_transmission,
     _send_batch_transmission,
@@ -270,6 +273,31 @@ async def list_download_torrents_json(
         if target.type == "qbittorrent":
             return await _list_qb_torrents_json(target, timeout)
         return await _list_transmission_torrents_json(target, timeout)
+
+
+async def list_download_torrents_payload(
+    client_id: str | None = None,
+    *,
+    if_none_match: str | None = None,
+    accept_gzip: bool = False,
+    settings: Settings | None = None,
+) -> CachedTorrentsPayload:
+    """List normalized active torrents with strong ETag and optional cached gzip bytes."""
+    current = settings or get_settings()
+    target = _resolve_target_client(client_id, current)
+    timeout = current.DOWNLOAD_CLIENT_TIMEOUT_SECONDS
+    payload_kwargs: dict[str, Any] = {
+        "if_none_match": if_none_match,
+        "accept_gzip": accept_gzip,
+        "gzip_enabled": current.GZIP_ENABLED,
+        "gzip_min_bytes": current.GZIP_MIN_BYTES,
+        "gzip_compress_level": current.GZIP_COMPRESS_LEVEL,
+    }
+
+    async with _translate_download_client_errors(target.name, "Failed to list torrents from", log=logger):
+        if target.type == "qbittorrent":
+            return await _list_qb_torrents_payload(target, timeout, **payload_kwargs)
+        return await _list_transmission_torrents_payload(target, timeout, **payload_kwargs)
 
 
 async def set_download_speed_limit(

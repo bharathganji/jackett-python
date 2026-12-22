@@ -28,6 +28,9 @@ class _DummySyncState:
     sync_flight: _SyncFlight | None = None
     sync_cached_client_id: str | None = None
     sync_cached_json: bytes | None = None
+    sync_cached_etag: str | None = None
+    sync_cached_gzip: bytes | None = None
+    sync_cached_gzip_level: int | None = None
 
 
 def test_sync_flight_aliases_and_shared_constants() -> None:

@@ -16,7 +16,9 @@ from app.services.download_clients.schemas import (
     _TransmissionSessionState,
 )
 from app.services.download_clients.sync_common import (
+    CachedTorrentsPayload,
     encode_torrents_json_fallback,
+    finalize_torrents_http_payload,
     run_sync_singleflight,
 )
 from app.services.download_clients.transmission.rpc import _transmission_rpc_call_shared
@@ -37,6 +39,7 @@ from app.services.download_helpers import (
 
 __all__ = [
     "_list_transmission_torrents_json",
+    "_list_transmission_torrents_payload",
     "_list_transmission_torrents_with_telemetry",
 ]
 
@@ -204,7 +207,14 @@ async def _try_apply_tr_delta_response(
         return False
     if removed_ids is not None and not isinstance(removed_ids, list):
         return False
-    _apply_tr_delta(state, raw_torrents, removed_ids, telemetry, synced_at=synced_at)
+    await _apply_tr_delta(
+        state,
+        raw_torrents,
+        removed_ids,
+        telemetry,
+        offload=len(response.content) >= _TR_SYNC_JSON_OFFLOAD_MIN_BYTES,
+        synced_at=synced_at,
+    )
     return True
 
 
@@ -323,4 +333,16 @@ async def _list_transmission_torrents_json(
         torrents,
         telemetry,
         encoder=_encode_tr_torrents_response_json,
+    )
+
+
+async def _list_transmission_torrents_payload(
+    cfg: _ConfiguredClient,
+    timeout: float,
+    **http_kwargs: Any,
+) -> CachedTorrentsPayload:
+    flight_result = await _run_transmission_sync_singleflight(cfg, timeout, encode_json=True)
+    state = _get_transmission_session_state(cfg)
+    return await finalize_torrents_http_payload(
+        state, cfg.id, flight_result, encoder=_encode_tr_torrents_response_json, **http_kwargs
     )

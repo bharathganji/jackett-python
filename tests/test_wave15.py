@@ -703,11 +703,11 @@ async def test_qb_sync_state_edge_branches_and_large_offload() -> None:
     state = _QbSessionState()
     assert await _apply_full_sync_snapshot(state, {"torrents": "bad"}, offload=False) is False
     assert await _apply_full_sync_snapshot(state, {"torrents": {}, "rid": 1}, offload=True) is True
-    assert _apply_incremental_sync_delta(state, {"torrents": "bad"}) is False
-    assert _apply_incremental_sync_delta(state, {"torrents_removed": "bad"}) is False
-    assert _apply_incremental_sync_delta(state, {"server_state": "bad"}) is False
+    assert await _apply_incremental_sync_delta(state, {"torrents": "bad"}) is False
+    assert await _apply_incremental_sync_delta(state, {"torrents_removed": "bad"}) is False
+    assert await _apply_incremental_sync_delta(state, {"server_state": "bad"}) is False
     state.sync_normalized_torrents["h_drop"] = {"info_hash": "h_drop"}
-    assert _apply_incremental_sync_delta(state, {"torrents": {"skip": "bad", "h_drop": {"hash": ""}}}) is True
+    assert await _apply_incremental_sync_delta(state, {"torrents": {"skip": "bad", "h_drop": {"hash": ""}}}) is True
 
     many = [{"info_hash": f"{i:040x}"} for i in range(105)]
     encoded_many = await _ensure_cached_sync_json(state, "qbittorrent", many, tel_empty)

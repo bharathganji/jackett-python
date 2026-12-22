@@ -2,11 +2,12 @@ import inspect
 from collections.abc import AsyncIterator
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
+from app.api.middleware import _accepts_gzip
 from app.api.security import get_request_settings, require_api_auth
 from app.config import Settings
 from app.services.download_clients import (
@@ -25,9 +26,10 @@ from app.services.download_clients import (
     DownloadTorrentMetadataResponse,
     DownloadTorrentsResponse,
     get_download_torrent_diagnostics,
+    if_none_match_matches,
     list_download_clients,
     list_download_torrent_files_json,
-    list_download_torrents_json,
+    list_download_torrents_payload,
     perform_download_torrent_action,
     send_to_download_client,
     set_download_speed_limit,
@@ -144,12 +146,29 @@ async def _proxy_torrent_handler(
 
 
 async def _get_download_torrents_handler(
+    request: Request,
     client_id: str | None = None,
     settings: Settings = Depends(get_request_settings),
 ) -> Response:
-    """List normalized active torrents from a configured download client."""
-    encoded = await list_download_torrents_json(client_id=client_id, settings=settings)
-    return Response(content=encoded, media_type="application/json")
+    """List normalized active torrents from a configured download client with ETag/304 and cached gzip support."""
+    if_none_match = request.headers.get("if-none-match")
+    accept_gzip = _accepts_gzip(list(request.scope.get("headers", [])))
+    payload = await list_download_torrents_payload(
+        client_id=client_id,
+        if_none_match=if_none_match,
+        accept_gzip=accept_gzip,
+        settings=settings,
+    )
+    base_headers = {"ETag": payload.etag, "Vary": "Accept-Encoding"}
+    if if_none_match_matches(if_none_match, payload.etag):
+        return Response(status_code=304, headers=base_headers)
+    if payload.gzip_bytes is not None:
+        return Response(
+            content=payload.gzip_bytes,
+            media_type="application/json",
+            headers={**base_headers, "Content-Encoding": "gzip"},
+        )
+    return Response(content=payload.json_bytes, media_type="application/json", headers=base_headers)
 
 
 async def _torrent_action_handler(
