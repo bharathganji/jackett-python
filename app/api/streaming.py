@@ -34,6 +34,7 @@ SSE_RESPONSE_HEADERS: dict[str, str] = {
 DEFAULT_QUEUE_MAXSIZE = 1000
 DEFAULT_SSE_BATCH_MAX_FRAMES = 50
 DEFAULT_SSE_BATCH_MAX_BYTES = 65536
+DEFAULT_SSE_DRAIN_SLICE_SECONDS = 0.005
 _KEEPALIVE_SENTINEL: Any = object()
 
 
@@ -148,6 +149,38 @@ async def managed_indexer_tasks(
             await asyncio.gather(*tasks, return_exceptions=True)
 
 
+async def _dequeue_next_item_with_wait_flag(
+    result_queue: asyncio.Queue[dict[str, Any]],
+    deadline: float,
+    loop: asyncio.AbstractEventLoop,
+    *,
+    has_buffered: bool = False,
+    keepalive_interval: float = 0.0,
+) -> tuple[Any, bool]:
+    """
+    Check deadline and drain buffered items via get_nowait().
+    Returns (item, suspended) where suspended is True if the call awaited result_queue.get().
+    When has_buffered is True and the queue is empty, return (None, False) so the caller flushes immediately.
+    Otherwise await the next item up to min(remaining, keepalive_interval), returning
+    (_KEEPALIVE_SENTINEL, True) on idle keepalive wake without extending the total deadline.
+    """
+    remaining = deadline - loop.time()
+    if remaining <= 0:
+        raise TimeoutError
+
+    try:
+        return result_queue.get_nowait(), False
+    except asyncio.QueueEmpty:
+        if has_buffered:
+            return None, False
+        if keepalive_interval > 0.0 and keepalive_interval < remaining:
+            try:
+                return await asyncio.wait_for(result_queue.get(), timeout=keepalive_interval), True
+            except TimeoutError:
+                return _KEEPALIVE_SENTINEL, True
+        return await asyncio.wait_for(result_queue.get(), timeout=remaining), True
+
+
 async def _dequeue_next_item(
     result_queue: asyncio.Queue[dict[str, Any]],
     deadline: float,
@@ -162,21 +195,14 @@ async def _dequeue_next_item(
     Otherwise await the next item up to min(remaining, keepalive_interval), returning
     _KEEPALIVE_SENTINEL on idle keepalive wake without extending the total deadline.
     """
-    remaining = deadline - loop.time()
-    if remaining <= 0:
-        raise TimeoutError
-
-    try:
-        return result_queue.get_nowait()
-    except asyncio.QueueEmpty:
-        if has_buffered:
-            return None
-        if keepalive_interval > 0.0 and keepalive_interval < remaining:
-            try:
-                return await asyncio.wait_for(result_queue.get(), timeout=keepalive_interval)
-            except TimeoutError:
-                return _KEEPALIVE_SENTINEL
-        return await asyncio.wait_for(result_queue.get(), timeout=remaining)
+    item, _ = await _dequeue_next_item_with_wait_flag(
+        result_queue,
+        deadline,
+        loop,
+        has_buffered=has_buffered,
+        keepalive_interval=keepalive_interval,
+    )
+    return item
 
 
 def _format_raw_result(
@@ -351,6 +377,34 @@ def _handle_queue_item(
     return events, 0
 
 
+def _resolve_queue_timeouts(
+    deadline_seconds: float | None,
+    keepalive_interval_seconds: float | None,
+    settings: Settings | None,
+) -> tuple[float, float]:
+    current_settings = settings or get_settings()
+    total_timeout = deadline_seconds if deadline_seconds is not None else current_settings.SEARCH_DEADLINE_SECONDS
+    keepalive_interval = (
+        keepalive_interval_seconds
+        if keepalive_interval_seconds is not None
+        else current_settings.SSE_KEEPALIVE_INTERVAL_SECONDS
+    )
+    return max(0.0, total_timeout), max(0.0, keepalive_interval)
+
+
+async def _maybe_yield_drain_slice(slice_started_at: float, yield_slice_seconds: float) -> float:
+    """Yield control cooperatively when synchronous queue draining reaches the time-slice budget."""
+    if yield_slice_seconds > 0.0 and (time.monotonic() - slice_started_at) >= yield_slice_seconds:
+        await asyncio.sleep(0)
+        return time.monotonic()
+    return slice_started_at
+
+
+def _flush_with_trailing(buffer: _FrameBuffer, trailing: list[str | bytes]) -> list[str | bytes]:
+    flushed = buffer.flush()
+    return [flushed, *trailing] if flushed is not None else trailing
+
+
 async def process_results_queue(
     result_queue: asyncio.Queue[dict[str, Any]],
     valid_indexers: AbstractSet[str],
@@ -361,38 +415,36 @@ async def process_results_queue(
     max_batch_frames: int = DEFAULT_SSE_BATCH_MAX_FRAMES,
     max_batch_bytes: int = DEFAULT_SSE_BATCH_MAX_BYTES,
     keepalive_interval_seconds: float | None = None,
+    yield_slice_seconds: float = DEFAULT_SSE_DRAIN_SLICE_SECONDS,
     settings: Settings | None = None,
 ) -> AsyncIterator[str | bytes | dict[str, Any]]:
     """
     Common queue polling loop for SSE generators with bounded total search deadline,
     periodic SSE comment keepalives, get_nowait() fast path, bounded SSE frame coalescing,
-    and per-item error isolation.
+    time-sliced cooperative yielding, and per-item error isolation.
     """
     completed_indexers: set[str] = set()
     failed_indexers: set[str] = set()
     total_indexers = len(valid_indexers)
     results_streamed = 0
 
-    current_settings = settings or get_settings()
-    total_timeout = deadline_seconds if deadline_seconds is not None else current_settings.SEARCH_DEADLINE_SECONDS
-    keepalive_interval = (
-        keepalive_interval_seconds
-        if keepalive_interval_seconds is not None
-        else current_settings.SSE_KEEPALIVE_INTERVAL_SECONDS
-    )
+    total_timeout, keepalive_interval = _resolve_queue_timeouts(deadline_seconds, keepalive_interval_seconds, settings)
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + max(0.0, total_timeout)
+    deadline = loop.time() + total_timeout
     buffer = _FrameBuffer(max_batch_frames, max_batch_bytes)
+    slice_started_at = time.monotonic()
 
     while len(completed_indexers) + len(failed_indexers) < total_indexers:
         try:
-            item = await _dequeue_next_item(
+            item, suspended = await _dequeue_next_item_with_wait_flag(
                 result_queue,
                 deadline,
                 loop,
                 has_buffered=bool(buffer),
-                keepalive_interval=max(0.0, keepalive_interval),
+                keepalive_interval=keepalive_interval,
             )
+            if suspended:
+                slice_started_at = time.monotonic()
             if item is _KEEPALIVE_SENTINEL:
                 yield SSE_KEEPALIVE_FRAME
                 continue
@@ -402,23 +454,22 @@ async def process_results_queue(
             results_streamed += delta
             for ev in events:
                 yield ev
+            slice_started_at = await _maybe_yield_drain_slice(slice_started_at, yield_slice_seconds)
         except TimeoutError:
-            flushed = buffer.flush()
-            if flushed is not None:
-                yield flushed
-            for event in _build_timeout_events(valid_indexers, completed_indexers, failed_indexers, is_single):
+            timeout_events: list[str | bytes] = list(
+                _build_timeout_events(valid_indexers, completed_indexers, failed_indexers, is_single)
+            )
+            for event in _flush_with_trailing(buffer, timeout_events):
                 yield event
             break
         except Exception as e:  # noqa: BLE001
-            flushed = buffer.flush()
-            if flushed is not None:
-                yield flushed
-            yield _build_processing_error_event(valid_indexers, is_single, e)
+            err_event = _build_processing_error_event(valid_indexers, is_single, e)
+            for event in _flush_with_trailing(buffer, [err_event]):
+                yield event
             break
 
-    flushed = buffer.flush()
-    if flushed is not None:
-        yield flushed
+    for event in _flush_with_trailing(buffer, []):
+        yield event
 
     yield {
         "completed": completed_indexers,

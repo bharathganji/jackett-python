@@ -18,11 +18,13 @@ from app.services.download_clients.transmission.probe import (
 )
 from app.services.download_clients.transmission.telemetry import (
     _list_transmission_torrents_json,
+    _list_transmission_torrents_payload,
     _list_transmission_torrents_with_telemetry,
 )
 
 __all__ = [
     "_list_transmission_torrents_json",
+    "_list_transmission_torrents_payload",
     "_list_transmission_torrents_with_telemetry",
     "_probe_transmission",
     "_send_batch_transmission",

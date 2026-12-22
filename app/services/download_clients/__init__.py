@@ -48,12 +48,18 @@ from app.services.download_clients.service import (
     list_download_clients,
     list_download_torrents,
     list_download_torrents_json,
+    list_download_torrents_payload,
     perform_download_torrent_action,
     send_to_download_client,
     set_download_speed_limit,
 )
+from app.services.download_clients.sync_common import (
+    CachedTorrentsPayload,
+    if_none_match_matches,
+)
 
 __all__ = [
+    "CachedTorrentsPayload",
     "ClientType",
     "DownloadClientConfigError",
     "DownloadClientInfo",
@@ -85,12 +91,14 @@ __all__ = [
     "get_configured_clients",
     "get_download_http_client",
     "get_download_torrent_diagnostics",
+    "if_none_match_matches",
     "init_download_http_client",
     "list_download_clients",
     "list_download_torrent_files",
     "list_download_torrent_files_json",
     "list_download_torrents",
     "list_download_torrents_json",
+    "list_download_torrents_payload",
     "perform_download_torrent_action",
     "reset_download_client_state",
     "resolve_default_client_id",

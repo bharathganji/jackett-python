@@ -198,8 +198,18 @@ class _QbSessionState:
     sync_telemetry: dict[str, Any] = field(default_factory=dict)
     sync_cached_client_id: str | None = None
     sync_cached_json: bytes | None = None
+    sync_cached_etag: str | None = None
+    sync_cached_gzip: bytes | None = None
+    sync_cached_gzip_level: int | None = None
     sync_flight: _SyncFlight | None = None
     last_free_space_bytes: int | None = None
+
+    def invalidate_sync_response_cache(self) -> None:
+        self.sync_cached_client_id = None
+        self.sync_cached_json = None
+        self.sync_cached_etag = None
+        self.sync_cached_gzip = None
+        self.sync_cached_gzip_level = None
 
     def reset_sync_cache(self) -> None:
         self.sync_rid = 0
@@ -209,8 +219,7 @@ class _QbSessionState:
         self.sync_normalized_torrents.clear()
         self.sync_server_state.clear()
         self.sync_telemetry.clear()
-        self.sync_cached_client_id = None
-        self.sync_cached_json = None
+        self.invalidate_sync_response_cache()
 
 
 @dataclass
@@ -232,10 +241,20 @@ class _TransmissionSessionState:
     sync_telemetry: dict[str, Any] = field(default_factory=dict)
     sync_cached_client_id: str | None = None
     sync_cached_json: bytes | None = None
+    sync_cached_etag: str | None = None
+    sync_cached_gzip: bytes | None = None
+    sync_cached_gzip_level: int | None = None
     sync_flight: _SyncFlight | None = None
     session_telemetry_alt_speed: bool | None = None
     session_telemetry_free_space: int | None = None
     session_telemetry_cached_until: float = 0.0
+
+    def invalidate_sync_response_cache(self) -> None:
+        self.sync_cached_client_id = None
+        self.sync_cached_json = None
+        self.sync_cached_etag = None
+        self.sync_cached_gzip = None
+        self.sync_cached_gzip_level = None
 
     def reset_sync_cache(self) -> None:
         self.sync_initialized = False
@@ -245,9 +264,8 @@ class _TransmissionSessionState:
         self.sync_id_to_hash.clear()
         self.sync_normalized_torrents.clear()
         self.sync_telemetry.clear()
-        self.sync_cached_client_id = None
-        self.sync_cached_json = None
+        self.invalidate_sync_response_cache()
 
     def invalidate_session_telemetry(self) -> None:
         self.session_telemetry_cached_until = 0.0
-        self.sync_cached_json = None
+        self.invalidate_sync_response_cache()

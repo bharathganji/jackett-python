@@ -251,5 +251,6 @@ def build_cors_config(allowed_origins_raw: str, allow_credentials: bool = False)
         "allow_origins": origins,
         "allow_credentials": effective_credentials,
         "allow_methods": ["GET", "POST", "OPTIONS"],
-        "allow_headers": ["Authorization", "Content-Type", "Accept", "Cache-Control"],
+        "allow_headers": ["Authorization", "Content-Type", "Accept", "Cache-Control", "If-None-Match"],
+        "expose_headers": ["ETag"],
     }

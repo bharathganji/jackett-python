@@ -104,26 +104,36 @@ async def _apply_tr_full_snapshot(
     state.sync_session_id = state.session_id
     state.sync_last_updated_at = ts
     state.sync_last_full_at = ts
-    state.sync_cached_json = None
+    state.invalidate_sync_response_cache()
 
 
-def _merge_tr_delta_entries(state: _TransmissionSessionState, raw_torrents: list[Any]) -> bool:
+def _commit_tr_delta_maps(
+    state: _TransmissionSessionState,
+    id_to_hash: dict[int, str],
+    normalized_map: dict[str, dict[str, Any]],
+) -> bool:
     changed = False
-    for entry in raw_torrents:
-        if not isinstance(entry, dict):
-            continue
-        normalized = normalize_transmission_torrent(entry)
-        if normalized is None:
-            continue
-        info_hash = normalized["info_hash"]
-        tid = _valid_torrent_id(entry.get("id"))
-        if tid is not None:
-            state.sync_id_to_hash[tid] = info_hash
+    if id_to_hash:
+        state.sync_id_to_hash.update(id_to_hash)
+    for info_hash, normalized in normalized_map.items():
         existing = state.sync_normalized_torrents.get(info_hash)
         if existing != normalized:
             state.sync_normalized_torrents[info_hash] = normalized
             changed = True
     return changed
+
+
+async def _merge_tr_delta_entries(
+    state: _TransmissionSessionState,
+    raw_torrents: list[Any],
+    *,
+    offload: bool = False,
+) -> bool:
+    if offload or len(raw_torrents) >= _TR_SYNC_NORMALIZE_OFFLOAD_MIN_ITEMS:
+        id_to_hash, normalized_map = await asyncio.to_thread(_build_full_tr_sync_maps, raw_torrents)
+    else:
+        id_to_hash, normalized_map = _build_full_tr_sync_maps(raw_torrents)
+    return _commit_tr_delta_maps(state, id_to_hash, normalized_map)
 
 
 def _remove_tr_delta_ids(state: _TransmissionSessionState, removed_ids: list[Any]) -> bool:
@@ -139,15 +149,16 @@ def _remove_tr_delta_ids(state: _TransmissionSessionState, removed_ids: list[Any
     return changed
 
 
-def _apply_tr_delta(
+async def _apply_tr_delta(
     state: _TransmissionSessionState,
     raw_torrents: list[Any],
     removed_ids: list[Any] | None,
     telemetry: dict[str, Any],
     *,
+    offload: bool = False,
     synced_at: float | None = None,
 ) -> None:
-    changed = _merge_tr_delta_entries(state, raw_torrents) if raw_torrents else False
+    changed = await _merge_tr_delta_entries(state, raw_torrents, offload=offload) if raw_torrents else False
     if removed_ids and _remove_tr_delta_ids(state, removed_ids):
         changed = True
     if telemetry != state.sync_telemetry:
@@ -155,7 +166,7 @@ def _apply_tr_delta(
         changed = True
     state.sync_last_updated_at = synced_at if synced_at is not None else time.monotonic()
     if changed:
-        state.sync_cached_json = None
+        state.invalidate_sync_response_cache()
 
 
 async def _ensure_cached_tr_sync_json(

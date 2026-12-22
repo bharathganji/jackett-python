@@ -5,7 +5,7 @@ from typing import Any
 
 import httpx
 
-from app.services.download_clients.schemas import _QbSessionState
+from app.services.download_clients.schemas import DownloadClientUpstreamError, _QbSessionState
 from app.services.download_clients.sync_common import (
     JSON_ENCODE_OFFLOAD_MIN_ITEMS,
     SYNC_JSON_OFFLOAD_MIN_BYTES,
@@ -105,26 +105,72 @@ async def _apply_full_sync_snapshot(
     next_rid = _valid_rid(payload.get("rid"))
     if next_rid is not None:
         state.sync_rid = next_rid
-    state.sync_cached_json = None
+    state.invalidate_sync_response_cache()
     return True
 
 
-def _merge_delta_torrents(state: _QbSessionState, raw_torrents: dict[str, Any]) -> bool:
+def _build_delta_sync_updates(
+    existing_raw: dict[str, dict[str, Any]],
+    raw_torrents: dict[str, Any],
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], list[str], bool]:
+    merged_raw: dict[str, dict[str, Any]] = {}
+    normalized_updates: dict[str, dict[str, Any]] = {}
+    dropped_hashes: list[str] = []
     changed = False
     for torrent_hash, patch in raw_torrents.items():
         if not isinstance(patch, dict):
             continue
-        existing = state.sync_raw_torrents.get(torrent_hash)
+        existing = existing_raw.get(torrent_hash)
         merged = {**existing, **patch} if existing is not None else dict(patch)
         if not merged.get("hash"):
             merged["hash"] = torrent_hash
-        state.sync_raw_torrents[torrent_hash] = merged
+        merged_raw[torrent_hash] = merged
         normalized = normalize_qb_torrent(merged)
         if normalized is not None:
-            state.sync_normalized_torrents[torrent_hash] = normalized
+            normalized_updates[torrent_hash] = normalized
         else:
-            state.sync_normalized_torrents.pop(torrent_hash, None)
+            dropped_hashes.append(torrent_hash)
         changed = True
+    return merged_raw, normalized_updates, dropped_hashes, changed
+
+
+def _commit_delta_sync_updates(
+    state: _QbSessionState,
+    merged_raw: dict[str, dict[str, Any]],
+    normalized_updates: dict[str, dict[str, Any]],
+    dropped_hashes: list[str],
+) -> None:
+    if merged_raw:
+        state.sync_raw_torrents.update(merged_raw)
+    if normalized_updates:
+        state.sync_normalized_torrents.update(normalized_updates)
+    for dropped_hash in dropped_hashes:
+        state.sync_normalized_torrents.pop(dropped_hash, None)
+
+
+async def _merge_delta_torrents(
+    state: _QbSessionState,
+    raw_torrents: dict[str, Any],
+    *,
+    offload: bool = False,
+) -> bool:
+    if offload or len(raw_torrents) >= _QB_SYNC_NORMALIZE_OFFLOAD_MIN_ITEMS:
+        existing_snapshot = {
+            torrent_hash: existing
+            for torrent_hash in raw_torrents
+            if (existing := state.sync_raw_torrents.get(torrent_hash)) is not None
+        }
+        merged_raw, normalized_updates, dropped_hashes, changed = await asyncio.to_thread(
+            _build_delta_sync_updates,
+            existing_snapshot,
+            raw_torrents,
+        )
+    else:
+        merged_raw, normalized_updates, dropped_hashes, changed = _build_delta_sync_updates(
+            state.sync_raw_torrents,
+            raw_torrents,
+        )
+    _commit_delta_sync_updates(state, merged_raw, normalized_updates, dropped_hashes)
     return changed
 
 
@@ -139,7 +185,12 @@ def _remove_delta_torrents(state: _QbSessionState, torrents_removed: list[Any]) 
     return changed
 
 
-def _apply_incremental_sync_delta(state: _QbSessionState, payload: dict[str, Any]) -> bool:
+async def _apply_incremental_sync_delta(
+    state: _QbSessionState,
+    payload: dict[str, Any],
+    *,
+    offload: bool = False,
+) -> bool:
     raw_torrents = payload.get("torrents")
     torrents_removed = payload.get("torrents_removed")
     server_state = payload.get("server_state")
@@ -151,7 +202,7 @@ def _apply_incremental_sync_delta(state: _QbSessionState, payload: dict[str, Any
     if server_state is not None and not isinstance(server_state, dict):
         return False
 
-    changed = _merge_delta_torrents(state, raw_torrents) if raw_torrents else False
+    changed = await _merge_delta_torrents(state, raw_torrents, offload=offload) if raw_torrents else False
     if torrents_removed and _remove_delta_torrents(state, torrents_removed):
         changed = True
 
@@ -169,7 +220,7 @@ def _apply_incremental_sync_delta(state: _QbSessionState, payload: dict[str, Any
         state.sync_rid = next_rid
     state.sync_updated_at = time.monotonic()
     if changed:
-        state.sync_cached_json = None
+        state.invalidate_sync_response_cache()
     return True
 
 
@@ -186,3 +237,37 @@ async def _ensure_cached_sync_json(
         telemetry,
         encoder=_encode_torrents_response_json,
     )
+
+
+def _normalize_qb_torrents_list(payload: object) -> list[dict[str, Any]]:
+    if not isinstance(payload, list):
+        raise DownloadClientUpstreamError("Invalid torrent list response from qBittorrent", status_code=502)
+    torrents: list[dict[str, Any]] = []
+    for entry in payload:
+        if isinstance(entry, dict):
+            normalized = normalize_qb_torrent(entry)
+            if normalized is not None:
+                torrents.append(normalized)
+    return torrents
+
+
+def _decode_and_normalize_qb_torrents(raw_bytes: bytes) -> list[dict[str, Any]]:
+    try:
+        payload = json.loads(raw_bytes)
+    except (json.JSONDecodeError, ValueError, TypeError) as exc:
+        raise DownloadClientUpstreamError("Invalid torrent list response from qBittorrent", status_code=502) from exc
+    return _normalize_qb_torrents_list(payload)
+
+
+async def _parse_qb_fallback_torrents(raw_bytes: bytes) -> list[dict[str, Any]]:
+    if len(raw_bytes) >= _QB_SYNC_JSON_OFFLOAD_MIN_BYTES:
+        return await asyncio.to_thread(_decode_and_normalize_qb_torrents, raw_bytes)
+    try:
+        payload = json.loads(raw_bytes)
+    except (json.JSONDecodeError, ValueError, TypeError) as exc:
+        raise DownloadClientUpstreamError("Invalid torrent list response from qBittorrent", status_code=502) from exc
+    if not isinstance(payload, list):
+        raise DownloadClientUpstreamError("Invalid torrent list response from qBittorrent", status_code=502)
+    if len(payload) >= _QB_SYNC_NORMALIZE_OFFLOAD_MIN_ITEMS:
+        return await asyncio.to_thread(_normalize_qb_torrents_list, payload)
+    return _normalize_qb_torrents_list(payload)
