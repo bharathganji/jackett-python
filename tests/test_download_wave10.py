@@ -773,3 +773,62 @@ async def test_transmission_batch_enforces_deadline_across_lock_waits_and_409_ro
     assert all(r.error == "Batch download deadline exceeded" for r in results)
     assert elapsed < 0.5
     reset_download_client_state()
+
+
+@pytest.mark.asyncio
+async def test_transmission_409_guards_headerless_same_id_and_allows_concurrent_rotation() -> None:
+    from app.services.download_clients.schemas import _TransmissionSessionState
+    from app.services.download_clients.transmission.rpc import (
+        _transmission_rpc_call,
+        _transmission_rpc_call_shared,
+    )
+
+    cfg = _make_tr_cfg("https://tr-409-guard.test/transmission/rpc")
+    payload = {"method": "session-get"}
+
+    # 1. Headerless 409 must not retry with stale session ID.
+    headerless_calls: list[str | None] = []
+
+    def headerless_handler(request: httpx.Request) -> httpx.Response:
+        headerless_calls.append(request.headers.get("X-Transmission-Session-Id"))
+        return httpx.Response(409)
+
+    state = _TransmissionSessionState(session_id="stale-sid")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(headerless_handler)) as client:
+        resp = await _transmission_rpc_call_shared(client, cfg, payload, state, timeout=2.0)
+    assert resp.status_code == 409
+    assert headerless_calls == ["stale-sid"]
+
+    # 2. Same-ID 409 must not retry in either shared or direct RPC helper.
+    same_id_calls: list[str | None] = []
+
+    def same_id_handler(request: httpx.Request) -> httpx.Response:
+        same_id_calls.append(request.headers.get("X-Transmission-Session-Id"))
+        return httpx.Response(409, headers={"X-Transmission-Session-Id": "stale-sid"})
+
+    state_same = _TransmissionSessionState(session_id="stale-sid")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(same_id_handler)) as client:
+        resp_shared = await _transmission_rpc_call_shared(client, cfg, payload, state_same, timeout=2.0)
+        resp_direct, sid_after = await _transmission_rpc_call(client, cfg, payload, "stale-sid", timeout=2.0)
+    assert resp_shared.status_code == 409
+    assert resp_direct.status_code == 409
+    assert sid_after == "stale-sid"
+    assert same_id_calls == ["stale-sid", "stale-sid"]
+
+    # 3. Concurrent rotation by another coroutine to a different ID still retries once.
+    concurrent_calls: list[str | None] = []
+    state_concurrent = _TransmissionSessionState(session_id="sid-old")
+
+    def concurrent_handler(request: httpx.Request) -> httpx.Response:
+        sid = request.headers.get("X-Transmission-Session-Id")
+        concurrent_calls.append(sid)
+        if sid == "sid-old":
+            # Another coroutine rotates state.session_id while this 409 has no header.
+            state_concurrent.session_id = "sid-new"
+            return httpx.Response(409)
+        return httpx.Response(200, json={"result": "success", "arguments": {}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(concurrent_handler)) as client:
+        resp_ok = await _transmission_rpc_call_shared(client, cfg, payload, state_concurrent, timeout=2.0)
+    assert resp_ok.status_code == 200
+    assert concurrent_calls == ["sid-old", "sid-new"]

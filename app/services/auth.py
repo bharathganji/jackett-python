@@ -227,6 +227,13 @@ async def _request_with_auth_retry(
     Releases any semaphore before awaiting cookie refresh / _cookie_lock, and re-acquires it only for the retry.
     Raises JackettAuthError if re-authentication fails or auth still fails after retry.
     """
+    effective_budget = (
+        budget
+        if budget is not None
+        else IndexerExecutionBudget(
+            total_timeout=max(0.0, timeout), search_deadline=time.monotonic() + max(0.0, timeout)
+        )
+    )
     active_cookie = _resolve_live_cookie(current_cookie, use_cached_cookie=use_cached_cookie)
     attempt_headers = _headers_with_cookie(headers, active_cookie)
     response = await _send_request(
@@ -237,7 +244,7 @@ async def _request_with_auth_retry(
         attempt_headers,
         timeout,
         semaphore=semaphore,
-        budget=budget,
+        budget=effective_budget,
     )
 
     if _is_auth_failure_response(response):
@@ -245,12 +252,12 @@ async def _request_with_auth_retry(
             f"Jackett cookie invalid or expired (status={response.status_code}, path={redact_url(response.url)}). "
             "Refreshing cookie and retrying..."
         )
-        if budget is not None and budget.remaining_budget(time.monotonic()) <= 0.0:
+        if effective_budget.remaining_budget(time.monotonic()) <= 0.0:
             raise JackettAuthError("Timed out refreshing Jackett cookie")
         try:
             refresh_kwargs: dict[str, Any] = {"force_refresh": True, "failed_cookie": active_cookie}
-            if budget is not None and _accepts_kwarg(get_jackett_cookie_cached, "budget"):
-                refresh_kwargs["budget"] = budget
+            if _accepts_kwarg(get_jackett_cookie_cached, "budget"):
+                refresh_kwargs["budget"] = effective_budget
             if settings is not None and _accepts_kwarg(get_jackett_cookie_cached, "settings"):
                 refresh_kwargs["settings"] = settings
             new_cookie = await get_jackett_cookie_cached(**refresh_kwargs)
@@ -272,7 +279,7 @@ async def _request_with_auth_retry(
             retry_headers,
             timeout,
             semaphore=semaphore,
-            budget=budget,
+            budget=effective_budget,
         )
 
         if _is_auth_failure_response(response):

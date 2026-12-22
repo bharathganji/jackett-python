@@ -323,4 +323,5 @@ async def _send_batch_transmission(
                 for item, item_labels in zip(items, per_item_labels, strict=True)
             )
         )
+        state.reset_sync_cache()
         return list(results)

@@ -76,7 +76,7 @@ async def _transmission_rpc_call(
     response = await _transmission_post(client, cfg, payload, headers, timeout=timeout, deadline=deadline)
     if response.status_code == 409:
         new_session_id = response.headers.get("X-Transmission-Session-Id")
-        if new_session_id:
+        if new_session_id and new_session_id != session_id:
             headers["X-Transmission-Session-Id"] = new_session_id
             response = await _transmission_post(client, cfg, payload, headers, timeout=timeout, deadline=deadline)
             return response, new_session_id
@@ -169,7 +169,7 @@ async def _transmission_rpc_call_shared(
         timeout=timeout,
         deadline=deadline,
     )
-    if not retry_session_id:
+    if not retry_session_id or retry_session_id == current_session_id:
         return response
     return await _transmission_post(
         client,

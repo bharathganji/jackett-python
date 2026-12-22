@@ -142,7 +142,11 @@ async def test_fetch_indexers_data_expired_cookie_reauth_and_retry() -> None:
 
         assert result == [{"id": "0magnet", "configured": True}]
         assert call_count == 2
-        mock_get_cookie.assert_called_with(force_refresh=True, failed_cookie="stale_cookie")
+        mock_get_cookie.assert_called_once()
+        call_kwargs = mock_get_cookie.call_args.kwargs
+        assert call_kwargs["force_refresh"] is True
+        assert call_kwargs["failed_cookie"] == "stale_cookie"
+        assert call_kwargs.get("budget") is not None
 
 
 @pytest.mark.asyncio

@@ -11,6 +11,7 @@ from app.api import app
 from app.api.indexers import load_detailed_indexers
 from app.config import get_settings
 from app.services.cache import (
+    clear_browse_backend_unsupported_in_cache,
     clear_browse_negative_cache,
     is_browse_backend_unsupported_in_cache,
     record_browse_backend_unsupported_in_cache,
@@ -229,6 +230,91 @@ def test_browse_negative_cache_lru_eviction_sweep_and_zero_cap(monkeypatch: pyte
     disabled = Settings(NEGATIVE_CACHE_MAX_ENTRIES=0)
     record_browse_backend_unsupported_in_cache("idx_zero", "json", (), ttl_seconds=60.0, settings=disabled)
     assert len(cache_module._browse_negative_cache) == 0
+
+
+def test_clear_browse_backend_unsupported_in_cache_targets_indexer_backend_and_scope() -> None:
+    record_browse_backend_unsupported_in_cache("idx_a", "json", ())
+    record_browse_backend_unsupported_in_cache("idx_a", "json", ("2000",))
+    record_browse_backend_unsupported_in_cache("idx_a", "json", ("5000",))
+    record_browse_backend_unsupported_in_cache("idx_a", "torznab", ("2000",))
+    record_browse_backend_unsupported_in_cache("idx_b", "json", ("2000",))
+
+    clear_browse_backend_unsupported_in_cache("idx_a", "json", ("2000",))
+
+    assert is_browse_backend_unsupported_in_cache("idx_a", "json", ()) is False
+    assert is_browse_backend_unsupported_in_cache("idx_a", "json", ("2000",)) is False
+    assert is_browse_backend_unsupported_in_cache("idx_a", "json", ("5000",)) is True
+    assert is_browse_backend_unsupported_in_cache("idx_a", "torznab", ("2000",)) is True
+    assert is_browse_backend_unsupported_in_cache("idx_b", "json", ("2000",)) is True
+
+
+@pytest.mark.asyncio
+async def test_browse_negative_cache_evicts_json_on_force_retry_recovery() -> None:
+    calls: list[str] = []
+    json_recovered = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if "/results/torznab" in request.url.path:
+            return httpx.Response(200, content=SAMPLE_TORZNAB_UNSUPPORTED)
+        if json_recovered:
+            return httpx.Response(200, json={"Results": [{"Title": "Recovered JSON"}]})
+        return httpx.Response(400, json={"error": "query required"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_client:
+        assert await _fetch_results_from_jackett("idx_rec_json", "", "cookie=1", client=mock_client) == []
+        assert is_browse_backend_unsupported_in_cache("idx_rec_json", "json", ()) is True
+        assert is_browse_backend_unsupported_in_cache("idx_rec_json", "torznab", ()) is True
+
+        # Non-empty text query with force=True must NOT evict browse negative cache.
+        json_recovered = True
+        text_res = await _fetch_results_from_jackett(
+            "idx_rec_json", "ubuntu", "cookie=1", client=mock_client, force=True
+        )
+        assert len(text_res) == 1
+        assert is_browse_backend_unsupported_in_cache("idx_rec_json", "json", ()) is True
+
+        # Forced queryless browse recovers on JSON and evicts the JSON negative cache entry.
+        forced_res = await _fetch_results_from_jackett("idx_rec_json", "", "cookie=1", client=mock_client, force=True)
+        assert len(forced_res) == 1
+        assert is_browse_backend_unsupported_in_cache("idx_rec_json", "json", ()) is False
+
+        # Subsequent normal browse resumes using JSON directly.
+        calls.clear()
+        normal_res = await _fetch_results_from_jackett("idx_rec_json", "", "cookie=1", client=mock_client)
+        assert len(normal_res) == 1
+        assert calls == ["/api/v2.0/indexers/idx_rec_json/results"]
+
+
+@pytest.mark.asyncio
+async def test_browse_negative_cache_evicts_torznab_only_on_force_fallback_recovery() -> None:
+    calls: list[str] = []
+    torznab_recovered = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if "/results/torznab" in request.url.path:
+            if torznab_recovered:
+                return httpx.Response(200, content=SAMPLE_TORZNAB_OK)
+            return httpx.Response(200, content=SAMPLE_TORZNAB_UNSUPPORTED)
+        return httpx.Response(501, json={"error": "not implemented"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_client:
+        assert await _fetch_results_from_jackett("idx_rec_tz", "", "cookie=1", client=mock_client) == []
+        assert is_browse_backend_unsupported_in_cache("idx_rec_tz", "json", ()) is True
+        assert is_browse_backend_unsupported_in_cache("idx_rec_tz", "torznab", ()) is True
+
+        torznab_recovered = True
+        forced_res = await _fetch_results_from_jackett("idx_rec_tz", "", "cookie=1", client=mock_client, force=True)
+        assert len(forced_res) == 1
+        assert is_browse_backend_unsupported_in_cache("idx_rec_tz", "json", ()) is True
+        assert is_browse_backend_unsupported_in_cache("idx_rec_tz", "torznab", ()) is False
+
+        # Subsequent normal browse skips JSON and uses recovered Torznab directly.
+        calls.clear()
+        normal_res = await _fetch_results_from_jackett("idx_rec_tz", "", "cookie=1", client=mock_client)
+        assert len(normal_res) == 1
+        assert calls == ["/api/v2.0/indexers/idx_rec_tz/results/torznab/api"]
 
 
 # ---------------------------------------------------------------------------

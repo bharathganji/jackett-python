@@ -5,7 +5,12 @@ import httpx
 from fastapi import HTTPException
 
 from app.config import Settings, get_settings
-from app.services.auth import JackettAuthError, _post_with_auth_retry
+from app.services.auth import (
+    IndexerExecutionBudget,
+    IndexerQueueTimeoutError,
+    JackettAuthError,
+    _post_with_auth_retry,
+)
 from app.services.http_client import get_http_client, is_secure_url, sanitize_error_text
 from app.services.jackett_client.pool import (
     _build_jackett_headers,
@@ -43,6 +48,10 @@ async def test_jackett_indexer(
     lock = _get_indexer_test_lock(indexer_id)
     async with lock:
         started = time.monotonic()
+        budget = IndexerExecutionBudget(
+            total_timeout=max(0.0, timeout),
+            search_deadline=started + max(0.0, timeout),
+        )
         try:
             active_client = client or get_http_client()
             if active_client is not None:
@@ -54,6 +63,7 @@ async def test_jackett_indexer(
                     cookie,
                     timeout=timeout,
                     semaphore=None,
+                    budget=budget,
                     settings=current_settings,
                 )
             else:
@@ -66,6 +76,7 @@ async def test_jackett_indexer(
                         cookie,
                         timeout=timeout,
                         semaphore=None,
+                        budget=budget,
                         settings=current_settings,
                     )
             latency_ms = round((time.monotonic() - started) * 1000.0, 1)
@@ -84,7 +95,7 @@ async def test_jackett_indexer(
             return False, latency_ms, error_msg
         except (HTTPException, JackettAuthError):
             raise
-        except httpx.TimeoutException:
+        except (httpx.TimeoutException, IndexerQueueTimeoutError):
             latency_ms = round((time.monotonic() - started) * 1000.0, 1)
             return False, latency_ms, "Timeout testing upstream indexer"
         except httpx.HTTPError:

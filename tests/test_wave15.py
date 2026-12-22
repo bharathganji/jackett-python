@@ -248,6 +248,104 @@ async def test_fetch_indexers_with_retries_enforces_total_timeout_budget() -> No
     assert attempts == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [401, 403])
+async def test_fetch_indexers_with_retries_bounds_auth_refresh_to_total_timeout(status_code: int) -> None:
+    from app.services.auth import JackettAuthError, _request_with_auth_retry
+
+    async def slow_login(*_args: Any, **_kwargs: Any) -> str | None:
+        await asyncio.sleep(0.5)
+        return "fresh-cookie"
+
+    client = _mock_async_client(lambda _req: httpx.Response(status_code, text="Unauthorized"))
+    with patch("app.services.auth.get_jackett_cookie", new=AsyncMock(side_effect=slow_login)):
+        started = time.monotonic()
+        with pytest.raises(JackettAuthError, match="Timed out refreshing Jackett cookie"):
+            await _fetch_indexers_with_retries(
+                client,
+                f"{TEST_JACKETT_URL}/api/v2.0/indexers",
+                {"apikey": "k"},
+                {"Cookie": "Jackett=stale"},
+                "stale",
+                max_retries=1,
+                base_delay=0.05,
+                timeout=5.0,
+                total_timeout=0.08,
+            )
+        elapsed = time.monotonic() - started
+        assert elapsed < 0.35
+
+        # Calling _request_with_auth_retry with budget=None still bounds refresh to timeout.
+        started_fallback = time.monotonic()
+        with pytest.raises(JackettAuthError, match="Timed out refreshing Jackett cookie"):
+            await _request_with_auth_retry(
+                client,
+                "GET",
+                f"{TEST_JACKETT_URL}/api/v2.0/indexers",
+                {"apikey": "k"},
+                {"Cookie": "Jackett=stale"},
+                "stale",
+                timeout=0.08,
+                budget=None,
+            )
+        assert (time.monotonic() - started_fallback) < 0.35
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [401, 403])
+async def test_probe_bounds_auth_refresh_and_releases_lock(status_code: int) -> None:
+    from app.config import Settings
+    from app.services.auth import IndexerQueueTimeoutError, JackettAuthError
+    from app.services.jackett_client.pool import _get_indexer_test_lock
+    from app.services.jackett_client.probe import test_jackett_indexer
+
+    settings = Settings(
+        JACKETT_API_URL=TEST_JACKETT_URL,
+        API_KEY="test-key",
+        APP_AUTH_TOKEN="test-token",
+        INDEXER_REQUEST_TIMEOUT_SECONDS=0.08,
+    )
+
+    async def slow_login(*_args: Any, **_kwargs: Any) -> str | None:
+        await asyncio.sleep(0.5)
+        return "fresh-cookie"
+
+    client = _mock_async_client(lambda _req: httpx.Response(status_code, text="Unauthorized"))
+    with patch("app.services.auth.get_jackett_cookie", new=AsyncMock(side_effect=slow_login)):
+        started = time.monotonic()
+        with pytest.raises(JackettAuthError, match="Timed out refreshing Jackett cookie"):
+            await test_jackett_indexer("idx_probe_budget", "stale", client=client, settings=settings)
+        assert (time.monotonic() - started) < 0.35
+
+    # Lock must be released after timeout failure.
+    assert not _get_indexer_test_lock("idx_probe_budget").locked()
+
+    # IndexerQueueTimeoutError is mapped to standard timeout tuple.
+    with patch(
+        "app.services.jackett_client.probe._post_with_auth_retry",
+        new=AsyncMock(side_effect=IndexerQueueTimeoutError("budget exhausted")),
+    ):
+        ok, _latency, err = await test_jackett_indexer("idx_probe_qto", "ok", client=client, settings=settings)
+    assert ok is False
+    assert err == "Timeout testing upstream indexer"
+
+
+@pytest.mark.asyncio
+async def test_fetch_indexers_data_maps_queue_timeout_to_504() -> None:
+    from fastapi import HTTPException
+
+    from app.services.auth import IndexerQueueTimeoutError
+    from app.services.jackett_client.indexers import fetch_indexers_data
+
+    with patch(
+        "app.services.jackett_client.indexers._fetch_indexers_with_retries",
+        new=AsyncMock(side_effect=IndexerQueueTimeoutError("budget exhausted")),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            await fetch_indexers_data("cookie-ok")
+    assert exc_info.value.status_code == 504
+
+
 # ---------------------------------------------------------------------------
 # 2. Explicit auth deadlines, preflight timeout, and malformed 200 JSON helper
 # ---------------------------------------------------------------------------

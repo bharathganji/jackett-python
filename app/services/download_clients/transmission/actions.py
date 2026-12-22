@@ -138,6 +138,7 @@ async def _transmission_perform_action(
     async with _acquire_download_http_client(timeout, client_type="transmission") as client:
         state = _get_transmission_session_state(cfg)
         await _transmission_rpc_expect_success(client, cfg, payload, state, f"{action} action", timeout, deadline)
+        state.reset_sync_cache()
 
 
 def _merge_transmission_labels(
@@ -339,4 +340,4 @@ async def _transmission_update_metadata(
         finally:
             if attempted_labels:
                 state.labels_cached_until = 0.0
-            state.sync_cached_json = None
+            state.reset_sync_cache()

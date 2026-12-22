@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from typing import Any
@@ -8,7 +9,11 @@ import httpx
 
 from app.config import Settings
 from app.services.download_clients.http import _failed_item, _remaining_budget
-from app.services.download_clients.schemas import DownloadItemResult, _ValidatedItem
+from app.services.download_clients.schemas import (
+    DownloadClientUpstreamError,
+    DownloadItemResult,
+    _ValidatedItem,
+)
 from app.services.download_helpers import (
     extract_magnet_infohash,
     extract_torrent_bytes_infohash,
@@ -25,20 +30,68 @@ from app.services.torrent_proxy import (
 logger = logging.getLogger(__name__)
 
 
-def _format_qb_ratio_limit(ratio_limit: float | None) -> str:
-    if ratio_limit is None or ratio_limit == -2.0:
+def _format_qb_ratio_limit(ratio_limit: float) -> str:
+    if ratio_limit == -2.0:
         return "-2"
     if ratio_limit <= 0.0:
         return "-1"
     return str(ratio_limit)
 
 
-def _format_qb_seeding_time_limit(seeding_time_limit: int | None) -> str:
-    if seeding_time_limit is None or seeding_time_limit == -2:
+def _format_qb_seeding_time_limit(seeding_time_limit: int) -> str:
+    if seeding_time_limit == -2:
         return "-2"
     if seeding_time_limit <= 0:
         return "-1"
     return str(seeding_time_limit)
+
+
+def _parse_qb_live_ratio_limit(raw: object) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
+        raise DownloadClientUpstreamError("Invalid ratio_limit in qBittorrent torrent info", status_code=502)
+    return float(raw)
+
+
+def _parse_qb_live_seeding_time_limit(raw: object) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise DownloadClientUpstreamError("Invalid seeding_time_limit in qBittorrent torrent info", status_code=502)
+    return raw
+
+
+def _group_qb_partial_share_limits(
+    hashes: list[str],
+    raw_torrents: object,
+    *,
+    ratio_limit: float | None,
+    seeding_time_limit: int | None,
+) -> list[tuple[str, float, int]]:
+    if not isinstance(raw_torrents, list):
+        raise DownloadClientUpstreamError("Invalid torrent info response from qBittorrent", status_code=502)
+    by_hash: dict[str, dict[str, Any]] = {}
+    for entry in raw_torrents:
+        if isinstance(entry, dict):
+            raw_hash = entry.get("hash")
+            if isinstance(raw_hash, str) and raw_hash.strip():
+                by_hash[raw_hash.strip().lower()] = entry
+
+    groups: dict[tuple[str, str], tuple[list[str], float, int]] = {}
+    for torrent_hash in hashes:
+        info = by_hash.get(torrent_hash.lower())
+        if info is None:
+            continue
+        eff_ratio = ratio_limit if ratio_limit is not None else _parse_qb_live_ratio_limit(info.get("ratio_limit"))
+        eff_seed = (
+            seeding_time_limit
+            if seeding_time_limit is not None
+            else _parse_qb_live_seeding_time_limit(info.get("seeding_time_limit"))
+        )
+        key = (_format_qb_ratio_limit(eff_ratio), _format_qb_seeding_time_limit(eff_seed))
+        bucket = groups.get(key)
+        if bucket is None:
+            groups[key] = ([torrent_hash], eff_ratio, eff_seed)
+        else:
+            bucket[0].append(torrent_hash)
+    return [("|".join(group_hashes), eff_ratio, eff_seed) for group_hashes, eff_ratio, eff_seed in groups.values()]
 
 
 def _format_qb_speed_limit(limit: int) -> str:
@@ -56,9 +109,23 @@ def _build_qb_limit_coroutines(
     seeding_time_limit: int | None,
     download_limit: int | None,
     upload_limit: int | None,
+    share_limit_groups: list[tuple[str, float, int]] | None = None,
 ) -> list[Coroutine[Any, Any, None]]:
     coros: list[Coroutine[Any, Any, None]] = []
-    if ratio_limit is not None or seeding_time_limit is not None:
+    if share_limit_groups is not None:
+        for group_hashes, eff_ratio, eff_seed in share_limit_groups:
+            coros.append(
+                step_fn(
+                    "/api/v2/torrents/setShareLimits",
+                    {
+                        "hashes": group_hashes,
+                        "ratioLimit": _format_qb_ratio_limit(eff_ratio),
+                        "seedingTimeLimit": _format_qb_seeding_time_limit(eff_seed),
+                    },
+                    "share_limits",
+                )
+            )
+    elif ratio_limit is not None and seeding_time_limit is not None:
         coros.append(
             step_fn(
                 "/api/v2/torrents/setShareLimits",
@@ -108,23 +175,13 @@ def _apply_qb_optional_limits(
     upload_limit: int | None = None,
 ) -> None:
     if ratio_limit is not None:
-        if ratio_limit == -2.0:
-            data["ratioLimit"] = "-2"
-        elif ratio_limit <= 0.0:
-            data["ratioLimit"] = "-1"
-        else:
-            data["ratioLimit"] = str(ratio_limit)
+        data["ratioLimit"] = _format_qb_ratio_limit(ratio_limit)
     if seeding_time_limit is not None:
-        if seeding_time_limit == -2:
-            data["seedingTimeLimit"] = "-2"
-        elif seeding_time_limit <= 0:
-            data["seedingTimeLimit"] = "-1"
-        else:
-            data["seedingTimeLimit"] = str(seeding_time_limit)
+        data["seedingTimeLimit"] = _format_qb_seeding_time_limit(seeding_time_limit)
     if download_limit is not None:
-        data["dlLimit"] = "0" if download_limit <= 0 else str(download_limit)
+        data["dlLimit"] = _format_qb_speed_limit(download_limit)
     if upload_limit is not None:
-        data["upLimit"] = "0" if upload_limit <= 0 else str(upload_limit)
+        data["upLimit"] = _format_qb_speed_limit(upload_limit)
 
 
 def _build_qb_form_data(

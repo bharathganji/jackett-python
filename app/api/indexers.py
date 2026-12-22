@@ -145,10 +145,20 @@ async def _fetch_upstream_detailed_indexers_with_stale_fallback(
     Authenticate and fetch detailed indexers from Jackett, serving stale cache on failure.
     Returns (indexers, is_stale).
     """
-    cookie_kwargs: dict[str, Any] = (
-        {"settings": settings} if settings is not None and _accepts_kwarg(get_jackett_cookie_cached, "settings") else {}
-    )
-    jackett_cookie = await get_jackett_cookie_cached(**cookie_kwargs)
+    current_settings = settings or get_settings()
+    cookie_kwargs: dict[str, Any] = {}
+    if settings is not None and _accepts_kwarg(get_jackett_cookie_cached, "settings"):
+        cookie_kwargs["settings"] = settings
+    if _accepts_kwarg(get_jackett_cookie_cached, "timeout"):
+        cookie_kwargs["timeout"] = current_settings.INDEXER_TOTAL_TIMEOUT_SECONDS
+    try:
+        jackett_cookie = await get_jackett_cookie_cached(**cookie_kwargs)
+    except TimeoutError as exc:
+        stale = await asyncio.to_thread(get_stale_detailed_indexers_from_cache)
+        if stale is not None:
+            logger.warning("Timed out retrieving Jackett cookie; serving stale cached indexers")
+            return stale, True
+        raise HTTPException(status_code=504, detail="Timeout connecting to Jackett API") from exc
     if not jackett_cookie:
         stale = await asyncio.to_thread(get_stale_detailed_indexers_from_cache)
         if stale is not None:
