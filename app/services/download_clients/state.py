@@ -187,6 +187,7 @@ class _QbSessionState:
     sync_rid: int = 0
     sync_auth_generation: int = 0
     sync_initialized: bool = False
+    sync_updated_at: float = 0.0
     sync_raw_torrents: dict[str, dict[str, Any]] = field(default_factory=dict)
     sync_normalized_torrents: dict[str, dict[str, Any]] = field(default_factory=dict)
     sync_server_state: dict[str, Any] = field(default_factory=dict)
@@ -199,6 +200,7 @@ class _QbSessionState:
     def reset_sync_cache(self) -> None:
         self.sync_rid = 0
         self.sync_initialized = False
+        self.sync_updated_at = 0.0
         self.sync_raw_torrents.clear()
         self.sync_normalized_torrents.clear()
         self.sync_server_state.clear()

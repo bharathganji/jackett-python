@@ -8,6 +8,7 @@ import httpx
 from app.services.download_clients.http import (
     _acquire_download_http_client,
     _get_or_create_qb_session_state,
+    _remaining_budget,
     _run_primary_with_telemetry,
 )
 from app.services.download_clients.qbittorrent.auth import (
@@ -38,7 +39,12 @@ from app.services.download_helpers import (
 __all__ = [
     "_list_qb_torrents_json",
     "_list_qb_torrents_with_telemetry",
+    "_qb_seed_sync_for_free_space_best_effort",
 ]
+
+
+class _QbSyncUnavailableError(RuntimeError):
+    """Internal signal that sync/maindata could not be applied when fallback is disabled."""
 
 
 async def _qb_fetch_transfer_info_best_effort(
@@ -188,21 +194,23 @@ async def _execute_qb_sync_flight(
     *,
     clear_cookies: bool,
     encode_json: bool,
+    allow_fallback: bool = True,
+    deadline: float | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], bytes | None]:
-    deadline = time.monotonic() + timeout
+    effective_deadline = deadline if deadline is not None else time.monotonic() + timeout
     async with _acquire_download_http_client(timeout, client_type="qbittorrent") as client:
         if clear_cookies:
             client.cookies.clear()
-        if not await _qb_ensure_authenticated(client, cfg, state, timeout, deadline=deadline):
+        if not await _qb_ensure_authenticated(client, cfg, state, timeout, deadline=effective_deadline):
             raise DownloadClientUpstreamError("Failed to authenticate with qBittorrent", status_code=502)
 
         if state.sync_auth_generation != state.generation:
             state.reset_sync_cache()
             state.sync_auth_generation = state.generation
 
-        applied, retry_rid0 = await _fetch_sync_once(client, cfg, state, timeout, deadline)
+        applied, retry_rid0 = await _fetch_sync_once(client, cfg, state, timeout, effective_deadline)
         if not applied and retry_rid0:
-            applied, _ = await _fetch_sync_once(client, cfg, state, timeout, deadline)
+            applied, _ = await _fetch_sync_once(client, cfg, state, timeout, effective_deadline)
 
         if applied:
             torrents = list(state.sync_normalized_torrents.values())
@@ -214,6 +222,26 @@ async def _execute_qb_sync_flight(
             )
             return torrents, telemetry, encoded
 
+        if not allow_fallback:
+            raise _QbSyncUnavailableError("qBittorrent sync/maindata unavailable")
+
+        torrents, telemetry = await _list_qb_torrents_fallback(client, cfg, state, timeout, effective_deadline)
+        return torrents, telemetry, None
+
+
+async def _run_qb_fallback_only(
+    cfg: _ConfiguredClient,
+    state: _QbSessionState,
+    timeout: float,
+    *,
+    clear_cookies: bool,
+    deadline: float,
+) -> tuple[list[dict[str, Any]], dict[str, Any], bytes | None]:
+    async with _acquire_download_http_client(timeout, client_type="qbittorrent") as client:
+        if clear_cookies:
+            client.cookies.clear()
+        if not await _qb_ensure_authenticated(client, cfg, state, timeout, deadline=deadline):
+            raise DownloadClientUpstreamError("Failed to authenticate with qBittorrent", status_code=502)
         torrents, telemetry = await _list_qb_torrents_fallback(client, cfg, state, timeout, deadline)
         return torrents, telemetry, None
 
@@ -223,20 +251,44 @@ async def _run_qb_sync_singleflight(
     timeout: float,
     *,
     encode_json: bool,
+    allow_fallback: bool = True,
+    deadline: float | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], bytes | None]:
+    effective_deadline = deadline if deadline is not None else time.monotonic() + timeout
+    wait_timeout = _remaining_budget(effective_deadline, timeout)
+    if wait_timeout is None:
+        raise TimeoutError("Download client request timed out")
+
     state, switched = _get_or_create_qb_session_state(cfg)
     flight = state.sync_flight
     if flight is None or flight.task.done() or flight.task.cancelling() > 0:
         task = asyncio.create_task(
-            _execute_qb_sync_flight(cfg, state, timeout, clear_cookies=switched, encode_json=encode_json)
+            _execute_qb_sync_flight(
+                cfg,
+                state,
+                wait_timeout,
+                clear_cookies=switched,
+                encode_json=encode_json,
+                allow_fallback=allow_fallback,
+                deadline=effective_deadline,
+            )
         )
         flight = _QbSyncFlight(task=task, waiters=0)
         state.sync_flight = flight
 
     flight.waiters += 1
     try:
-        async with asyncio.timeout(timeout):
+        async with asyncio.timeout(wait_timeout):
             return await asyncio.shield(flight.task)
+    except _QbSyncUnavailableError:
+        if not allow_fallback:
+            raise
+        fallback_timeout = _remaining_budget(effective_deadline, timeout)
+        if fallback_timeout is None:
+            raise TimeoutError("Download client request timed out") from None
+        return await _run_qb_fallback_only(
+            cfg, state, fallback_timeout, clear_cookies=switched, deadline=effective_deadline
+        )
     finally:
         flight.waiters -= 1
         should_cancel = flight.waiters <= 0 and not flight.task.done()
@@ -245,6 +297,29 @@ async def _run_qb_sync_singleflight(
         if should_cancel:
             flight.task.cancel()
             await asyncio.gather(flight.task, return_exceptions=True)
+
+
+async def _qb_seed_sync_for_free_space_best_effort(
+    cfg: _ConfiguredClient,
+    state: _QbSessionState,
+    timeout: float,
+    *,
+    deadline: float | None = None,
+) -> int | None:
+    if state.last_free_space_bytes is not None:
+        return state.last_free_space_bytes
+    try:
+        _, telemetry, _ = await _run_qb_sync_singleflight(
+            cfg,
+            timeout,
+            encode_json=False,
+            allow_fallback=False,
+            deadline=deadline,
+        )
+        free_space = safe_non_negative_int(telemetry.get("free_space_bytes"))
+        return free_space if free_space is not None else state.last_free_space_bytes
+    except Exception:  # noqa: BLE001
+        return None
 
 
 async def _list_qb_torrents_with_telemetry(

@@ -15,12 +15,12 @@ from app.services.download_clients.qbittorrent.auth import (
     _qb_ensure_authenticated,
     _qb_get_authed,
 )
+from app.services.download_clients.qbittorrent.telemetry import _qb_seed_sync_for_free_space_best_effort
 from app.services.download_clients.schemas import (
     DownloadClientInfo,
     _ConfiguredClient,
     _QbSessionState,
 )
-from app.services.download_helpers import safe_non_negative_int
 
 logger = logging.getLogger(__name__)
 
@@ -85,32 +85,8 @@ async def _qb_fetch_free_space_best_effort(
     *,
     deadline: float | None = None,
 ) -> int | None:
-    if state.last_free_space_bytes is not None:
-        return state.last_free_space_bytes
-    try:
-        response = await _qb_get_authed(
-            client,
-            cfg,
-            state,
-            "/api/v2/sync/maindata",
-            timeout,
-            params={"rid": "0"},
-            deadline=deadline,
-        )
-        if response.status_code != 200:
-            return None
-        payload = response.json()
-        if not isinstance(payload, dict):
-            return None
-        server_state = payload.get("server_state")
-        if not isinstance(server_state, dict):
-            return None
-        free_space = safe_non_negative_int(server_state.get("free_space_on_disk"))
-        if free_space is not None:
-            state.last_free_space_bytes = free_space
-        return free_space
-    except Exception:  # noqa: BLE001
-        return None
+    del client
+    return await _qb_seed_sync_for_free_space_best_effort(cfg, state, timeout, deadline=deadline)
 
 
 async def _probe_qbittorrent(cfg: _ConfiguredClient, timeout: float) -> DownloadClientInfo:

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 from typing import Any
 
 import httpx
@@ -97,6 +98,7 @@ async def _apply_full_sync_snapshot(
     if isinstance(state.sync_telemetry.get("free_space_bytes"), int):
         state.last_free_space_bytes = state.sync_telemetry["free_space_bytes"]
     state.sync_initialized = True
+    state.sync_updated_at = time.monotonic()
     next_rid = _valid_rid(payload.get("rid"))
     if next_rid is not None:
         state.sync_rid = next_rid
@@ -162,6 +164,7 @@ def _apply_incremental_sync_delta(state: _QbSessionState, payload: dict[str, Any
     next_rid = _valid_rid(payload.get("rid"))
     if next_rid is not None:
         state.sync_rid = next_rid
+    state.sync_updated_at = time.monotonic()
     if changed:
         state.sync_cached_json = None
     return True
