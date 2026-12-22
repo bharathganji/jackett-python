@@ -15,6 +15,10 @@ from app.services.download_clients.qbittorrent.batch_helpers import (
     _qb_resume_after_file_selection,
     _qb_rollback_added_torrent,
 )
+from app.services.download_clients.qbittorrent.hash_coalescer import (
+    _QB_HASH_COALESCE_WINDOW_SECONDS,
+    _QbHashCheckCoalescer,
+)
 from app.services.download_clients.qbittorrent.payload import (
     _parse_qb_add_response,
     _PreparedQbItem,
@@ -32,6 +36,17 @@ logger = logging.getLogger(__name__)
 
 _QbPostAddFn = Callable[..., Awaitable[httpx.Response]]
 
+__all__ = [
+    "_QB_HASH_COALESCE_WINDOW_SECONDS",
+    "_QbBatchRunState",
+    "_QbHashCheckCoalescer",
+    "_flush_batched_resumes",
+    "_preflight_unauthed_qb_reachability",
+    "_qb_post_add",
+    "_submit_prepared_groups",
+    "_submit_prepared_qb_item",
+]
+
 
 @dataclass
 class _QbBatchRunState:
@@ -46,6 +61,8 @@ class _QbBatchRunState:
     present_hashes: set[str]
     checked_hashes: set[str]
     post_add: _QbPostAddFn | None = None
+    warm_sync_checked: bool = False
+    hash_coalescer: _QbHashCheckCoalescer | None = None
     pending_resumes: list[tuple[_ValidatedItem, str]] = field(default_factory=list)
     hash_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
 

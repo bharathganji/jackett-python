@@ -1248,3 +1248,259 @@ async def test_qb_partial_share_limit_updates_preserve_live_sibling_and_group_ba
             )
         assert exc_info.value.status_code == 502
         assert set_share_calls == []
+
+
+# ---------------------------------------------------------------------------
+# Backend Performance Wave 2: qBittorrent cold probe sync seeding & sharing
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_qb_cold_probe_seeds_sync_state_for_subsequent_torrent_poll(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.services.download_clients.qbittorrent.probe import _probe_qbittorrent
+
+    reset_download_client_state()
+    cfg = _qb_cfg()
+    rids_requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v2/auth/login":
+            return httpx.Response(200, text="Ok.")
+        if request.url.path == "/api/v2/torrents/categories":
+            return httpx.Response(200, json={})
+        if request.url.path == "/api/v2/torrents/tags":
+            return httpx.Response(200, json=[])
+        if request.url.path == "/api/v2/app/defaultSavePath":
+            return httpx.Response(200, text="/downloads")
+        if request.url.path == "/api/v2/sync/maindata":
+            rid = request.url.params.get("rid", "")
+            rids_requested.append(rid)
+            if rid == "0":
+                return httpx.Response(
+                    200,
+                    json={
+                        "rid": 7,
+                        "full_update": True,
+                        "torrents": {HASH_A: {"hash": HASH_A, "name": "Seeded", "state": "downloading"}},
+                        "server_state": {"free_space_on_disk": 55_555_555, "dl_info_speed": 100},
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "rid": 8,
+                    "torrents": {HASH_A: {"progress": 0.75}},
+                    "server_state": {"dl_info_speed": 250},
+                },
+            )
+        return httpx.Response(404)
+
+    mock_http = _mock_async_client(handler)
+    monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: mock_http)
+
+    info = await _probe_qbittorrent(cfg, timeout=5.0)
+    assert info.reachable is True
+    assert info.free_space_bytes == 55_555_555
+
+    state, _ = _get_or_create_qb_session_state(cfg)
+    assert state.sync_initialized is True
+    assert state.sync_rid == 7
+    assert state.sync_auth_generation == state.generation
+    assert state.last_free_space_bytes == 55_555_555
+    assert state.sync_updated_at > 0.0
+
+    torrents, telemetry = await _list_qb_torrents_with_telemetry(cfg, timeout=5.0)
+    assert rids_requested == ["0", "7"]
+    assert len(torrents) == 1
+    assert torrents[0]["info_hash"] == HASH_A
+    assert telemetry["free_space_bytes"] == 55_555_555
+    assert telemetry["download_speed"] == 250
+
+
+@pytest.mark.asyncio
+async def test_qb_concurrent_cold_probe_and_torrent_list_coalesce_single_rid0(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.download_clients.qbittorrent.probe import _probe_qbittorrent
+
+    reset_download_client_state()
+    cfg = _qb_cfg()
+    maindata_calls = 0
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal maindata_calls
+        if request.url.path == "/api/v2/auth/login":
+            return httpx.Response(200, text="Ok.")
+        if request.url.path == "/api/v2/torrents/categories":
+            return httpx.Response(200, json={})
+        if request.url.path == "/api/v2/torrents/tags":
+            return httpx.Response(200, json=[])
+        if request.url.path == "/api/v2/app/defaultSavePath":
+            return httpx.Response(200, text="/downloads")
+        if request.url.path == "/api/v2/sync/maindata":
+            maindata_calls += 1
+            started.set()
+            await release.wait()
+            return httpx.Response(
+                200,
+                json={
+                    "rid": 11,
+                    "full_update": True,
+                    "torrents": {HASH_A: {"hash": HASH_A, "name": "Shared", "state": "seeding"}},
+                    "server_state": {"free_space_on_disk": 77_000_000},
+                },
+            )
+        return httpx.Response(404)
+
+    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: mock_http)
+
+    probe_task = asyncio.create_task(_probe_qbittorrent(cfg, timeout=5.0))
+    await started.wait()
+    list_task = asyncio.create_task(_list_qb_torrents_with_telemetry(cfg, timeout=5.0))
+    await asyncio.sleep(0.01)
+    release.set()
+
+    info, (torrents, telemetry) = await asyncio.gather(probe_task, list_task)
+    await mock_http.aclose()
+
+    assert maindata_calls == 1
+    assert info.reachable is True
+    assert info.free_space_bytes == 77_000_000
+    assert len(torrents) == 1
+    assert telemetry["free_space_bytes"] == 77_000_000
+
+
+@pytest.mark.asyncio
+async def test_qb_cold_probe_offloads_large_sync_decode_via_to_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.services.download_clients.qbittorrent.probe import _probe_qbittorrent
+
+    reset_download_client_state()
+    cfg = _qb_cfg()
+    large_torrents = {
+        f"{i:040x}": {"hash": f"{i:040x}", "name": f"Torrent-{i}-" + ("x" * 120), "state": "seeding"}
+        for i in range(400)
+    }
+    raw_body = json.dumps(
+        {
+            "rid": 3,
+            "full_update": True,
+            "torrents": large_torrents,
+            "server_state": {"free_space_on_disk": 88_000_000},
+        }
+    ).encode("utf-8")
+    assert len(raw_body) >= 65536
+
+    to_thread_funcs: list[str] = []
+    real_to_thread = asyncio.to_thread
+
+    async def spy_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        to_thread_funcs.append(getattr(func, "__name__", str(func)))
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", spy_to_thread)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v2/auth/login":
+            return httpx.Response(200, text="Ok.")
+        if request.url.path == "/api/v2/torrents/categories":
+            return httpx.Response(200, json={})
+        if request.url.path == "/api/v2/torrents/tags":
+            return httpx.Response(200, json=[])
+        if request.url.path == "/api/v2/app/defaultSavePath":
+            return httpx.Response(200, text="/downloads")
+        if request.url.path == "/api/v2/sync/maindata":
+            return httpx.Response(200, content=raw_body, headers={"content-type": "application/json"})
+        return httpx.Response(404)
+
+    mock_http = _mock_async_client(handler)
+    monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: mock_http)
+
+    info = await _probe_qbittorrent(cfg, timeout=5.0)
+    assert info.reachable is True
+    assert info.free_space_bytes == 88_000_000
+    assert "loads" in to_thread_funcs
+    assert "_build_full_sync_maps" in to_thread_funcs
+
+
+@pytest.mark.asyncio
+async def test_qb_cold_probe_maindata_failure_has_zero_fallback_calls_and_tail_wait_detaches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.download_clients.qbittorrent.probe import _probe_qbittorrent
+
+    reset_download_client_state()
+    cfg = _qb_cfg()
+    requested_paths: list[str] = []
+
+    def fail_handler(request: httpx.Request) -> httpx.Response:
+        requested_paths.append(request.url.path)
+        if request.url.path == "/api/v2/auth/login":
+            return httpx.Response(200, text="Ok.")
+        if request.url.path == "/api/v2/torrents/categories":
+            return httpx.Response(200, json={})
+        if request.url.path == "/api/v2/torrents/tags":
+            return httpx.Response(200, json=[])
+        if request.url.path == "/api/v2/app/defaultSavePath":
+            return httpx.Response(200, text="/downloads")
+        if request.url.path == "/api/v2/sync/maindata":
+            return httpx.Response(500, text="boom")
+        return httpx.Response(404)
+
+    mock_http = _mock_async_client(fail_handler)
+    monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: mock_http)
+
+    info = await _probe_qbittorrent(cfg, timeout=5.0)
+    assert info.reachable is True
+    assert info.free_space_bytes is None
+    assert "/api/v2/torrents/info" not in requested_paths
+    assert "/api/v2/transfer/info" not in requested_paths
+    assert "/api/v2/transfer/speedLimitsMode" not in requested_paths
+
+    # Probe tail-wait timeout detaches waiter without cancelling a concurrent GET /downloads/torrents flight
+    reset_download_client_state()
+    monkeypatch.setattr("app.services.download_clients.http._TELEMETRY_TAIL_WAIT_SECONDS", 0.03)
+    sync_started = asyncio.Event()
+    release_sync = asyncio.Event()
+
+    async def slow_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v2/auth/login":
+            return httpx.Response(200, text="Ok.")
+        if request.url.path == "/api/v2/torrents/categories":
+            return httpx.Response(200, json={})
+        if request.url.path == "/api/v2/torrents/tags":
+            return httpx.Response(200, json=[])
+        if request.url.path == "/api/v2/app/defaultSavePath":
+            return httpx.Response(200, text="/downloads")
+        if request.url.path == "/api/v2/sync/maindata":
+            sync_started.set()
+            await release_sync.wait()
+            return httpx.Response(
+                200,
+                json={
+                    "rid": 19,
+                    "full_update": True,
+                    "torrents": {HASH_A: {"hash": HASH_A, "name": "Survived", "state": "seeding"}},
+                    "server_state": {"free_space_on_disk": 99_000_000},
+                },
+            )
+        return httpx.Response(404)
+
+    slow_http = httpx.AsyncClient(transport=httpx.MockTransport(slow_handler))
+    monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: slow_http)
+
+    list_task = asyncio.create_task(_list_qb_torrents_with_telemetry(cfg, timeout=5.0))
+    await sync_started.wait()
+    probe_info = await _probe_qbittorrent(cfg, timeout=5.0)
+    assert probe_info.reachable is True
+    assert probe_info.free_space_bytes is None
+    assert not list_task.done()
+
+    release_sync.set()
+    torrents, telemetry = await list_task
+    await slow_http.aclose()
+    assert len(torrents) == 1
+    assert torrents[0]["name"] == "Survived"
+    assert telemetry["free_space_bytes"] == 99_000_000

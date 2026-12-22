@@ -22,6 +22,11 @@ from app.services.download_clients.schemas import (
     _ValidatedItem,
 )
 from app.services.download_clients.transmission.actions import _build_transmission_limit_arguments
+from app.services.download_clients.transmission.batch_limits import (
+    _apply_transmission_post_add_limits_best_effort,
+    _flush_transmission_post_add_limits,
+    _PendingLimitEntry,
+)
 from app.services.download_clients.transmission.probe import _transmission_supports_labels
 from app.services.download_clients.transmission.rpc import (
     _b64encode_ascii,
@@ -122,40 +127,6 @@ def _map_transmission_submit_exception(
     return _failed_item(item, "Failed to submit torrent to Transmission")
 
 
-async def _apply_transmission_post_add_limits_best_effort(
-    client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _TransmissionSessionState,
-    added_id: int | str | None,
-    limit_args: dict[str, Any],
-    settings: Settings,
-    deadline: float,
-) -> str | None:
-    if added_id is None:
-        return "Torrent queued, but Transmission did not return an ID to apply per-torrent limits"
-    limit_timeout = _remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
-    if limit_timeout is None:
-        return "Torrent queued, but applying per-torrent limits timed out"
-    try:
-        resp = await _transmission_rpc_call_shared(
-            client,
-            cfg,
-            {"method": "torrent-set", "arguments": {"ids": [added_id], **limit_args}},
-            state,
-            timeout=limit_timeout,
-            deadline=deadline,
-        )
-        if resp.status_code != 200:
-            return f"Torrent queued, but applying per-torrent limits failed (HTTP {resp.status_code})"
-        body = _decode_json_response(resp, "Invalid torrent-set response from Transmission")
-        if not isinstance(body, dict) or body.get("result") != "success":
-            return "Torrent queued, but Transmission rejected per-torrent limits"
-        return None
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Transmission post-add limit application failed (%s)", type(exc).__name__)
-        return "Torrent queued, but applying per-torrent limits failed"
-
-
 async def _transmission_prepare_with_semaphore(
     item: _ValidatedItem,
     paused: bool,
@@ -190,6 +161,8 @@ async def _transmission_execute_add_rpc(
     settings: Settings,
     deadline: float,
     abort_event: asyncio.Event,
+    *,
+    pending_limits: list[_PendingLimitEntry] | None = None,
 ) -> DownloadItemResult:
     if abort_event.is_set():
         return _failed_item(item, "Transmission is unreachable")
@@ -206,8 +179,19 @@ async def _transmission_execute_add_rpc(
     )
     result, added_id = _parse_transmission_add_response(item, response)
     if result.status == "queued" and limit_args:
+        if added_id is None:
+            return DownloadItemResult(
+                index=result.index,
+                id=result.id,
+                title=result.title,
+                status="queued",
+                error="Torrent queued, but Transmission did not return an ID to apply per-torrent limits",
+            )
+        if pending_limits is not None:
+            pending_limits.append((item.index, added_id, limit_args))
+            return result
         warning = await _apply_transmission_post_add_limits_best_effort(
-            client, cfg, state, added_id, limit_args, settings, deadline
+            client, cfg, state, added_id, limit_args, settings, deadline, abort_event=abort_event
         )
         if warning is not None:
             return DownloadItemResult(
@@ -230,6 +214,7 @@ async def _transmission_submit_item(
     *,
     fetch_semaphore: asyncio.Semaphore | None = None,
     submit_semaphore: asyncio.Semaphore | None = None,
+    pending_limits: list[_PendingLimitEntry] | None = None,
 ) -> DownloadItemResult:
     if abort_event.is_set():
         return _failed_item(item, "Transmission is unreachable")
@@ -250,10 +235,28 @@ async def _transmission_submit_item(
         if submit_semaphore is not None:
             async with submit_semaphore:
                 return await _transmission_execute_add_rpc(
-                    client, cfg, item, prepared, limit_args, state, settings, deadline, abort_event
+                    client,
+                    cfg,
+                    item,
+                    prepared,
+                    limit_args,
+                    state,
+                    settings,
+                    deadline,
+                    abort_event,
+                    pending_limits=pending_limits,
                 )
         return await _transmission_execute_add_rpc(
-            client, cfg, item, prepared, limit_args, state, settings, deadline, abort_event
+            client,
+            cfg,
+            item,
+            prepared,
+            limit_args,
+            state,
+            settings,
+            deadline,
+            abort_event,
+            pending_limits=pending_limits,
         )
     except Exception as exc:  # noqa: BLE001
         return _map_transmission_submit_exception(item, exc, deadline, abort_event)
@@ -280,6 +283,7 @@ async def _send_batch_transmission(
     abort_event = asyncio.Event()
     per_item_labels = [_resolve_transmission_item_labels(item, tags) for item in items]
     any_labels = any(bool(labels) for labels in per_item_labels)
+    pending_limits: list[_PendingLimitEntry] = []
 
     async def _submit_with_limits(
         client: httpx.AsyncClient,
@@ -301,6 +305,7 @@ async def _send_batch_transmission(
             abort_event,
             fetch_semaphore=fetch_semaphore,
             submit_semaphore=submit_semaphore,
+            pending_limits=pending_limits,
         )
 
     async with _acquire_download_http_client(
@@ -323,5 +328,17 @@ async def _send_batch_transmission(
                 for item, item_labels in zip(items, per_item_labels, strict=True)
             )
         )
+        results_by_index = {res.index: res for res in results}
+        await _flush_transmission_post_add_limits(
+            client,
+            cfg,
+            state,
+            pending_limits,
+            settings,
+            deadline,
+            abort_event,
+            submit_semaphore,
+            results_by_index,
+        )
         state.reset_sync_cache()
-        return list(results)
+        return [results_by_index[item.index] for item in items]

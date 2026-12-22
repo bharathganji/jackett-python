@@ -26,6 +26,7 @@ from app.services.download_clients.qbittorrent.batch_submit import (
     _preflight_unauthed_qb_reachability,
     _qb_post_add,
     _QbBatchRunState,
+    _QbHashCheckCoalescer,
     _submit_prepared_groups,
     _submit_prepared_qb_item,
 )
@@ -37,10 +38,13 @@ from app.services.download_clients.qbittorrent.payload import (
 from app.services.download_clients.schemas import (
     DownloadItemResult,
     _ConfiguredClient,
+    _QbSessionState,
     _ValidatedItem,
 )
 
 logger = logging.getLogger(__name__)
+
+_QB_WARM_SYNC_FRESHNESS_SECONDS = 5.0
 
 __all__ = [
     "_QB_FILE_PRIO_RETRY_DELAYS",
@@ -51,10 +55,50 @@ __all__ = [
 ]
 
 
+def _has_fresh_qb_sync_state(state: _QbSessionState) -> bool:
+    return (
+        state.sync_initialized
+        and state.sync_auth_generation == state.generation
+        and state.sync_updated_at > 0.0
+        and (time.monotonic() - state.sync_updated_at) <= _QB_WARM_SYNC_FRESHNESS_SECONDS
+    )
+
+
+async def _ensure_pipelined_hash_checked(
+    run: _QbBatchRunState,
+    resolved_hash: str,
+    hash_check_future: asyncio.Future[None] | None,
+) -> None:
+    if hash_check_future is not None:
+        await asyncio.shield(hash_check_future)
+        return
+    if run.warm_sync_checked or resolved_hash in run.present_hashes or resolved_hash in run.checked_hashes:
+        return
+    if run.hash_coalescer is not None:
+        fut = run.hash_coalescer.register(resolved_hash, decrement_fetcher=False)
+        await asyncio.shield(fut)
+        return
+    run.checked_hashes.add(resolved_hash)
+    check_timeout = _remaining_budget(run.deadline, run.settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
+    if check_timeout is not None and not run.abort_event.is_set():
+        found = await _qb_fetch_existing_hashes_best_effort(
+            run.client,
+            run.cfg,
+            run.session_state,
+            check_timeout,
+            [resolved_hash],
+            concurrency=1,
+            deadline=run.deadline,
+        )
+        run.present_hashes |= found
+
+
 async def _submit_pipelined_prepared_item(
     run: _QbBatchRunState,
     prepared: _PreparedQbItem,
     upfront_events: dict[str, list[tuple[int, asyncio.Event]]],
+    *,
+    hash_check_future: asyncio.Future[None] | None = None,
 ) -> DownloadItemResult:
     if prepared.early_result is not None:
         return prepared.early_result
@@ -79,28 +123,9 @@ async def _submit_pipelined_prepared_item(
         if earlier_idx < prepared.item.index:
             await earlier_event.wait()
 
+    await _ensure_pipelined_hash_checked(run, resolved_hash, hash_check_future)
+
     async with run.get_hash_lock(resolved_hash):
-        if resolved_hash in run.present_hashes:
-            return DownloadItemResult(
-                index=prepared.item.index,
-                id=prepared.item.id,
-                title=prepared.item.title,
-                status="duplicate",
-            )
-        if resolved_hash not in run.checked_hashes:
-            run.checked_hashes.add(resolved_hash)
-            check_timeout = _remaining_budget(run.deadline, run.settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
-            if check_timeout is not None and not run.abort_event.is_set():
-                found = await _qb_fetch_existing_hashes_best_effort(
-                    run.client,
-                    run.cfg,
-                    run.session_state,
-                    check_timeout,
-                    [resolved_hash],
-                    concurrency=1,
-                    deadline=run.deadline,
-                )
-                run.present_hashes |= found
         if resolved_hash in run.present_hashes:
             return DownloadItemResult(
                 index=prepared.item.index,
@@ -125,6 +150,23 @@ async def _submit_pipelined_prepared_item(
         return result
 
 
+def _register_prepared_for_coalescer(
+    run: _QbBatchRunState,
+    coalescer: _QbHashCheckCoalescer,
+    prepared: _PreparedQbItem,
+) -> asyncio.Future[None] | None:
+    resolved_hash = prepared.resolved_hash
+    if (
+        prepared.early_result is None
+        and resolved_hash
+        and resolved_hash not in run.checked_hashes
+        and resolved_hash not in run.present_hashes
+    ):
+        return coalescer.register(resolved_hash, decrement_fetcher=True)
+    coalescer.fetcher_done()
+    return None
+
+
 async def _pipeline_fetch_items(
     run: _QbBatchRunState,
     fetch_items: list[_ValidatedItem],
@@ -143,7 +185,13 @@ async def _pipeline_fetch_items(
             event_by_index[item.index] = evt
             upfront_events.setdefault(item.info_hash, []).append((item.index, evt))
 
+    coalescer = run.hash_coalescer
+    if not run.warm_sync_checked and coalescer is None:
+        coalescer = _QbHashCheckCoalescer(run, active_fetchers=len(fetch_items))
+        run.hash_coalescer = coalescer
+
     async def _run_single(item: _ValidatedItem) -> DownloadItemResult:
+        decremented = False
         try:
             prepared = await _prepare_single_qb_item(
                 item,
@@ -156,13 +204,25 @@ async def _pipeline_fetch_items(
                 run.abort_event,
                 run.fetch_semaphore,
             )
-            return await _submit_pipelined_prepared_item(run, prepared, upfront_events)
+            hash_check_future: asyncio.Future[None] | None = None
+            if coalescer is not None:
+                hash_check_future = _register_prepared_for_coalescer(run, coalescer, prepared)
+                decremented = True
+            return await _submit_pipelined_prepared_item(
+                run, prepared, upfront_events, hash_check_future=hash_check_future
+            )
         finally:
+            if not decremented and coalescer is not None:
+                coalescer.fetcher_done()
             evt = event_by_index.get(item.index)
             if evt is not None:
                 evt.set()
 
-    return list(await asyncio.gather(*(_run_single(item) for item in fetch_items)))
+    try:
+        return list(await asyncio.gather(*(_run_single(item) for item in fetch_items)))
+    finally:
+        if coalescer is not None:
+            await coalescer.aclose()
 
 
 async def _send_batch_qbittorrent(
@@ -192,14 +252,22 @@ async def _send_batch_qbittorrent(
                 return [_failed_item(item, "Failed to authenticate with qBittorrent") for item in items]
 
             upfront_hashes = {item.info_hash for item in items if item.info_hash}
-            info_timeout = _remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
-            existing_hashes = (
-                await _qb_fetch_existing_hashes_best_effort(
-                    client, cfg, state, info_timeout, upfront_hashes, concurrency=concurrency, deadline=deadline
+            warm_sync_fresh = _has_fresh_qb_sync_state(state)
+            if warm_sync_fresh:
+                existing_hashes = {
+                    torrent_hash.strip().lower()
+                    for torrent_hash in state.sync_raw_torrents
+                    if isinstance(torrent_hash, str) and torrent_hash.strip()
+                }
+            else:
+                info_timeout = _remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
+                existing_hashes = (
+                    await _qb_fetch_existing_hashes_best_effort(
+                        client, cfg, state, info_timeout, upfront_hashes, concurrency=concurrency, deadline=deadline
+                    )
+                    if upfront_hashes and info_timeout is not None
+                    else set()
                 )
-                if upfront_hashes and info_timeout is not None
-                else set()
-            )
 
             prepared_by_index, to_prepare = _partition_upfront_qb_items(items, existing_hashes)
 
@@ -226,6 +294,7 @@ async def _send_batch_qbittorrent(
                 present_hashes=set(existing_hashes),
                 checked_hashes=set(upfront_hashes),
                 post_add=_qb_post_add,
+                warm_sync_checked=warm_sync_fresh,
             )
 
             (ready_results, ready_present_hashes), pipelined_results = await asyncio.gather(
