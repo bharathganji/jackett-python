@@ -6,15 +6,23 @@ from typing import Any
 import httpx
 
 from app.services.download_clients.schemas import _QbSessionState
+from app.services.download_clients.sync_common import (
+    JSON_ENCODE_OFFLOAD_MIN_ITEMS,
+    SYNC_JSON_OFFLOAD_MIN_BYTES,
+    SYNC_NORMALIZE_OFFLOAD_MIN_ITEMS,
+    decode_json_bytes,
+    encode_torrents_response_json,
+    ensure_cached_sync_json,
+)
 from app.services.download_helpers import (
     build_download_telemetry,
     normalize_qb_torrent,
     safe_non_negative_int,
 )
 
-_QB_SYNC_JSON_OFFLOAD_MIN_BYTES = 65536
-_QB_SYNC_NORMALIZE_OFFLOAD_MIN_ITEMS = 200
-_QB_JSON_ENCODE_OFFLOAD_MIN_ITEMS = 100
+_QB_SYNC_JSON_OFFLOAD_MIN_BYTES = SYNC_JSON_OFFLOAD_MIN_BYTES
+_QB_SYNC_NORMALIZE_OFFLOAD_MIN_ITEMS = SYNC_NORMALIZE_OFFLOAD_MIN_ITEMS
+_QB_JSON_ENCODE_OFFLOAD_MIN_ITEMS = JSON_ENCODE_OFFLOAD_MIN_ITEMS
 
 
 def _extract_telemetry_from_server_state(server_state: Any) -> dict[str, Any]:
@@ -51,19 +59,14 @@ def _encode_torrents_response_json(
     torrents: list[dict[str, Any]],
     telemetry: dict[str, Any],
 ) -> bytes:
-    payload = {"client_id": client_id, "torrents": torrents, **telemetry}
-    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return encode_torrents_response_json(client_id, torrents, telemetry)
 
 
 async def _decode_sync_payload(response: httpx.Response) -> dict[str, Any] | None:
     if response.status_code != 200:
         return None
-    content = response.content
     try:
-        if len(content) >= _QB_SYNC_JSON_OFFLOAD_MIN_BYTES:
-            payload = await asyncio.to_thread(json.loads, content)
-        else:
-            payload = json.loads(content)
+        payload = await decode_json_bytes(response.content, min_bytes=_QB_SYNC_JSON_OFFLOAD_MIN_BYTES)
     except (json.JSONDecodeError, ValueError, TypeError):
         return None
     return payload if isinstance(payload, dict) else None
@@ -176,12 +179,10 @@ async def _ensure_cached_sync_json(
     torrents: list[dict[str, Any]],
     telemetry: dict[str, Any],
 ) -> bytes:
-    if state.sync_cached_json is not None and state.sync_cached_client_id == client_id:
-        return state.sync_cached_json
-    if len(torrents) >= _QB_JSON_ENCODE_OFFLOAD_MIN_ITEMS:
-        encoded = await asyncio.to_thread(_encode_torrents_response_json, client_id, torrents, telemetry)
-    else:
-        encoded = _encode_torrents_response_json(client_id, torrents, telemetry)
-    state.sync_cached_client_id = client_id
-    state.sync_cached_json = encoded
-    return encoded
+    return await ensure_cached_sync_json(
+        state,
+        client_id,
+        torrents,
+        telemetry,
+        encoder=_encode_torrents_response_json,
+    )

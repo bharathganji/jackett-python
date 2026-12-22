@@ -1,11 +1,12 @@
 import functools
+from typing import Self
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore", frozen=True)
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", frozen=True, allow_inf_nan=False)
 
     JACKETT_API_URL: str = ""
     API_KEY: str = ""
@@ -17,19 +18,19 @@ class Settings(BaseSettings):
     MAX_CONCURRENT_INDEXERS: int = Field(default=25, ge=1)
     MAX_INDEXER_IDS: int = Field(default=100, ge=1)
     MAX_QUERY_LENGTH: int = Field(default=500, ge=1)
-    SEARCH_DEADLINE_SECONDS: float = Field(default=120.0, gt=0.0, allow_inf_nan=False)
+    SEARCH_DEADLINE_SECONDS: float = Field(default=120.0, gt=0.0)
     SSE_KEEPALIVE_INTERVAL_SECONDS: float = Field(default=15.0, ge=0.0)
-    INDEXER_REQUEST_TIMEOUT_SECONDS: float = Field(default=30.0, gt=0.0, allow_inf_nan=False)
-    INDEXER_TOTAL_TIMEOUT_SECONDS: float = Field(default=60.0, gt=0.0, allow_inf_nan=False)
-    REFRESH_COOLDOWN_SECONDS: float = Field(default=5.0, ge=0.0, allow_inf_nan=False)
+    INDEXER_REQUEST_TIMEOUT_SECONDS: float = Field(default=30.0, gt=0.0)
+    INDEXER_TOTAL_TIMEOUT_SECONDS: float = Field(default=60.0, gt=0.0)
+    REFRESH_COOLDOWN_SECONDS: float = Field(default=5.0, ge=0.0)
     STALE_FALLBACK_RETRY_SECONDS: float = Field(default=30.0, ge=0.0)
     CIRCUIT_BREAKER_FAILURE_THRESHOLD: int = Field(default=5, ge=1)
-    CIRCUIT_BREAKER_COOLDOWN_SECONDS: float = Field(default=60.0, ge=0.0, allow_inf_nan=False)
+    CIRCUIT_BREAKER_COOLDOWN_SECONDS: float = Field(default=60.0, ge=0.0)
     HTTP_MAX_CONNECTIONS: int = Field(default=100, ge=1)
     HTTP_MAX_KEEPALIVE_CONNECTIONS: int = Field(default=30, ge=0)
     RETRY_MAX_ATTEMPTS: int = Field(default=2, ge=0)
-    RETRY_BASE_DELAY_SECONDS: float = Field(default=0.25, ge=0.0, allow_inf_nan=False)
-    AUTH_FAILURE_COOLDOWN_SECONDS: float = Field(default=5.0, ge=0.0, allow_inf_nan=False)
+    RETRY_BASE_DELAY_SECONDS: float = Field(default=0.25, ge=0.0)
+    AUTH_FAILURE_COOLDOWN_SECONDS: float = Field(default=5.0, ge=0.0)
     AUTH_LOGIN_TIMEOUT_SECONDS: float = Field(default=30.0, gt=0.0)
     TORZNAB_UNSUPPORTED_CACHE_TTL_SECONDS: float = Field(default=3600.0, ge=0.0)
     NEGATIVE_CACHE_MAX_ENTRIES: int = Field(default=1024, ge=0)
@@ -53,16 +54,32 @@ class Settings(BaseSettings):
     TRANSMISSION_DEFAULT_PAUSED: bool = False
     DOWNLOAD_CLIENT_DEFAULT: str = ""
     DOWNLOAD_ALLOWED_SAVE_PATHS: str = ""
-    DOWNLOAD_CLIENT_TIMEOUT_SECONDS: float = Field(default=15.0, gt=0.0, allow_inf_nan=False)
+    DOWNLOAD_CLIENT_TIMEOUT_SECONDS: float = Field(default=15.0, gt=0.0)
     DOWNLOAD_BATCH_CONCURRENCY: int = Field(default=5, ge=1)
     DOWNLOAD_BATCH_DEADLINE_SECONDS: float = Field(default=60.0, gt=0.0)
-    TORRENT_PROXY_TIMEOUT_SECONDS: float = Field(default=15.0, gt=0.0, allow_inf_nan=False)
+    TORRENT_PROXY_TIMEOUT_SECONDS: float = Field(default=15.0, gt=0.0)
     TORRENT_PROXY_MAX_BYTES: int = Field(default=10 * 1024 * 1024, ge=1)
 
     # HTTP response compression settings
     GZIP_ENABLED: bool = True
     GZIP_MIN_BYTES: int = Field(default=500, ge=0)
     GZIP_COMPRESS_LEVEL: int = Field(default=5, ge=1, le=9)
+
+    @model_validator(mode="after")
+    def _validate_cross_field_invariants(self) -> Self:
+        if self.HTTP_MAX_KEEPALIVE_CONNECTIONS > self.HTTP_MAX_CONNECTIONS:
+            raise ValueError("HTTP_MAX_KEEPALIVE_CONNECTIONS must be less than or equal to HTTP_MAX_CONNECTIONS")
+        if self.INDEXER_REQUEST_TIMEOUT_SECONDS > self.INDEXER_TOTAL_TIMEOUT_SECONDS:
+            raise ValueError(
+                "INDEXER_REQUEST_TIMEOUT_SECONDS must be less than or equal to INDEXER_TOTAL_TIMEOUT_SECONDS"
+            )
+        if self.INDEXER_TOTAL_TIMEOUT_SECONDS > self.SEARCH_DEADLINE_SECONDS:
+            raise ValueError("INDEXER_TOTAL_TIMEOUT_SECONDS must be less than or equal to SEARCH_DEADLINE_SECONDS")
+        if self.DOWNLOAD_CLIENT_TIMEOUT_SECONDS > self.DOWNLOAD_BATCH_DEADLINE_SECONDS:
+            raise ValueError(
+                "DOWNLOAD_CLIENT_TIMEOUT_SECONDS must be less than or equal to DOWNLOAD_BATCH_DEADLINE_SECONDS"
+            )
+        return self
 
 
 @functools.lru_cache(maxsize=1)

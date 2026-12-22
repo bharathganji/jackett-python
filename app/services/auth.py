@@ -14,7 +14,6 @@ from app.services.cache import (
     get_jackett_cookie_from_cache,
     set_jackett_cookie_in_cache,
 )
-from app.services.compat import _accepts_kwarg
 from app.services.http_client import is_secure_url, redact_url
 
 logger = logging.getLogger(__name__)
@@ -171,28 +170,6 @@ async def _send_request(
             semaphore.release()
 
 
-async def _send_get(
-    client: httpx.AsyncClient,
-    url: str,
-    params: dict[str, Any],
-    headers: dict[str, str],
-    timeout: float,
-    semaphore: asyncio.Semaphore | None = None,
-    budget: IndexerExecutionBudget | None = None,
-) -> httpx.Response:
-    """Execute a single GET request, acquiring the optional concurrency semaphore only during the HTTP call."""
-    return await _send_request(
-        client,
-        "GET",
-        url,
-        params,
-        headers,
-        timeout,
-        semaphore=semaphore,
-        budget=budget,
-    )
-
-
 def _resolve_live_cookie(current_cookie: str, *, use_cached_cookie: bool) -> str:
     if use_cached_cookie:
         cached = get_jackett_cookie_from_cache()
@@ -255,12 +232,12 @@ async def _request_with_auth_retry(
         if effective_budget.remaining_budget(time.monotonic()) <= 0.0:
             raise JackettAuthError("Timed out refreshing Jackett cookie")
         try:
-            refresh_kwargs: dict[str, Any] = {"force_refresh": True, "failed_cookie": active_cookie}
-            if _accepts_kwarg(get_jackett_cookie_cached, "budget"):
-                refresh_kwargs["budget"] = effective_budget
-            if settings is not None and _accepts_kwarg(get_jackett_cookie_cached, "settings"):
-                refresh_kwargs["settings"] = settings
-            new_cookie = await get_jackett_cookie_cached(**refresh_kwargs)
+            new_cookie = await get_jackett_cookie_cached(
+                force_refresh=True,
+                failed_cookie=active_cookie,
+                budget=effective_budget,
+                settings=settings,
+            )
         except TimeoutError as exc:
             raise JackettAuthError("Timed out refreshing Jackett cookie") from exc
         if not new_cookie:
@@ -419,12 +396,7 @@ async def _run_shared_jackett_login(settings: Settings | None = None) -> str | N
     login_deadline = time.monotonic() + auth_timeout
     try:
         async with asyncio.timeout(auth_timeout):
-            login_kwargs: dict[str, Any] = {}
-            if _accepts_kwarg(get_jackett_cookie, "deadline"):
-                login_kwargs["deadline"] = login_deadline
-            if settings is not None and _accepts_kwarg(get_jackett_cookie, "settings"):
-                login_kwargs["settings"] = settings
-            cookie = await get_jackett_cookie(**login_kwargs)
+            cookie = await get_jackett_cookie(deadline=login_deadline, settings=settings)
     except TimeoutError:
         logger.error("Shared Jackett login task timed out")
         cookie = None
@@ -604,10 +576,7 @@ async def get_jackett_cookie(
     )
 
     try:
-        if effective_deadline is not None and _accepts_kwarg(_perform_jackett_login_flow, "deadline"):
-            jackett_cookie = await _perform_jackett_login_flow(dashboard_url, login_url, deadline=effective_deadline)
-        else:
-            jackett_cookie = await _perform_jackett_login_flow(dashboard_url, login_url)
+        jackett_cookie = await _perform_jackett_login_flow(dashboard_url, login_url, deadline=effective_deadline)
 
         if not jackett_cookie:
             logger.warning("Jackett cookie not found after authentication flow")

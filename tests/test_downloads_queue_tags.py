@@ -17,6 +17,7 @@ from app.services.download_helpers import (
     validate_save_path,
 )
 from tests.conftest import TEST_APP_AUTH_TOKEN, TEST_JACKETT_URL
+from tests.conftest import mock_async_client as _mock_async_client
 
 AUTH_HEADERS = {"Authorization": f"Bearer {TEST_APP_AUTH_TOKEN}"}
 SAMPLE_TORRENT_BYTES = b"d8:announce24:https://tracker.test/ann4:infod4:name4:testee"
@@ -32,12 +33,11 @@ SAMPLE_MAGNET_B32 = "magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 
 @pytest.fixture
 def client() -> Iterator[TestClient]:
+    from app.services.download_clients import http as dc_http
+
     with TestClient(app) as test_client:
+        dc_http._download_http_clients.clear()
         yield test_client
-
-
-def _mock_async_client(handler: Any) -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
 
 # ---------------------------------------------------------------------------

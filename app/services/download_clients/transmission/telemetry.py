@@ -1,4 +1,3 @@
-import asyncio
 import json
 import time
 from typing import Any
@@ -15,11 +14,13 @@ from app.services.download_clients.schemas import (
     DownloadClientUpstreamError,
     _ConfiguredClient,
     _TransmissionSessionState,
-    _TransmissionSyncFlight,
+)
+from app.services.download_clients.sync_common import (
+    encode_torrents_json_fallback,
+    run_sync_singleflight,
 )
 from app.services.download_clients.transmission.rpc import _transmission_rpc_call_shared
 from app.services.download_clients.transmission.sync_state import (
-    _TR_JSON_ENCODE_OFFLOAD_MIN_ITEMS,
     _TR_SYNC_JSON_OFFLOAD_MIN_BYTES,
     _TRANSMISSION_SESSION_TELEMETRY_TTL_SECONDS,
     _apply_tr_delta,
@@ -295,24 +296,11 @@ async def _run_transmission_sync_singleflight(
     encode_json: bool,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], bytes | None]:
     state = _get_transmission_session_state(cfg)
-    flight = state.sync_flight
-    if flight is None or flight.task.done() or flight.task.cancelling() > 0:
-        task = asyncio.create_task(_execute_transmission_sync_flight(cfg, state, timeout, encode_json=encode_json))
-        flight = _TransmissionSyncFlight(task=task, waiters=0)
-        state.sync_flight = flight
-
-    flight.waiters += 1
-    try:
-        async with asyncio.timeout(timeout):
-            return await asyncio.shield(flight.task)
-    finally:
-        flight.waiters -= 1
-        should_cancel = flight.waiters <= 0 and not flight.task.done()
-        if state.sync_flight is flight and (flight.task.done() or flight.waiters <= 0):
-            state.sync_flight = None
-        if should_cancel:
-            flight.task.cancel()
-            await asyncio.gather(flight.task, return_exceptions=True)
+    return await run_sync_singleflight(
+        state,
+        lambda: _execute_transmission_sync_flight(cfg, state, timeout, encode_json=encode_json),
+        timeout,
+    )
 
 
 async def _list_transmission_torrents_with_telemetry(
@@ -330,6 +318,9 @@ async def _list_transmission_torrents_json(
     torrents, telemetry, encoded = await _run_transmission_sync_singleflight(cfg, timeout, encode_json=True)
     if encoded is not None:
         return encoded
-    if len(torrents) >= _TR_JSON_ENCODE_OFFLOAD_MIN_ITEMS:
-        return await asyncio.to_thread(_encode_tr_torrents_response_json, cfg.id, torrents, telemetry)
-    return _encode_tr_torrents_response_json(cfg.id, torrents, telemetry)
+    return await encode_torrents_json_fallback(
+        cfg.id,
+        torrents,
+        telemetry,
+        encoder=_encode_tr_torrents_response_json,
+    )

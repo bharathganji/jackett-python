@@ -27,44 +27,12 @@ from app.services.torrent_proxy import (
 from app.services.torrent_proxy import inspect as tp_inspect
 from app.services.torrent_proxy import validation as tp_validation
 from app.services.torznab import TorznabParseError, parse_torznab_xml
-from tests.conftest import TEST_JACKETT_URL
-
-
-def _bencode(value: object) -> bytes:
-    if isinstance(value, int):
-        return f"i{value}e".encode("ascii")
-    if isinstance(value, bytes):
-        return f"{len(value)}:".encode("ascii") + value
-    if isinstance(value, str):
-        raw = value.encode("utf-8")
-        return f"{len(raw)}:".encode("ascii") + raw
-    if isinstance(value, list):
-        return b"l" + b"".join(_bencode(v) for v in value) + b"e"
-    if isinstance(value, dict):
-        items = sorted(
-            ((k.encode("utf-8") if isinstance(k, str) else k, v) for k, v in value.items()),
-            key=lambda kv: kv[0],
-        )
-        return b"d" + b"".join(_bencode(k) + _bencode(v) for k, v in items) + b"e"
-    raise TypeError(f"Unsupported bencode type: {type(value)}")
+from tests.conftest import TEST_JACKETT_URL, make_tr_cfg
+from tests.conftest import bencode as _bencode
 
 
 def _make_tr_cfg(url: str = "https://tr.test/transmission/rpc") -> _ConfiguredClient:
-    return _ConfiguredClient(
-        id="transmission",
-        type="transmission",
-        name="Transmission",
-        url=url,
-        username="",
-        password="",
-        default_category=None,
-        default_tags=(),
-        default_paused=False,
-        supports_categories=False,
-        supports_tags=True,
-        supports_paused=True,
-        supports_save_path=True,
-    )
+    return make_tr_cfg(url=url)
 
 
 # ---------------------------------------------------------------------------

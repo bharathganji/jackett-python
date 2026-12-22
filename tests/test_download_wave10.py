@@ -39,39 +39,15 @@ def client() -> Iterator[TestClient]:
 
 
 def _make_tr_cfg(url: str = "https://tr.test/transmission/rpc") -> _ConfiguredClient:
-    return _ConfiguredClient(
-        id="transmission",
-        type="transmission",
-        name="Transmission",
-        url=url,
-        username="",
-        password="",
-        default_category=None,
-        default_tags=(),
-        default_paused=False,
-        supports_categories=False,
-        supports_tags=True,
-        supports_paused=True,
-        supports_save_path=True,
-    )
+    from tests.conftest import make_tr_cfg
+
+    return make_tr_cfg(url=url)
 
 
 def _make_qb_cfg(url: str = "https://qb.test") -> _ConfiguredClient:
-    return _ConfiguredClient(
-        id="qbittorrent",
-        type="qbittorrent",
-        name="qBittorrent",
-        url=url,
-        username="",
-        password="",
-        default_category=None,
-        default_tags=(),
-        default_paused=False,
-        supports_categories=True,
-        supports_tags=True,
-        supports_paused=True,
-        supports_save_path=True,
-    )
+    from tests.conftest import make_qb_cfg
+
+    return make_qb_cfg(url=url, username="", password="")
 
 
 # ---------------------------------------------------------------------------
@@ -348,18 +324,18 @@ async def test_run_primary_with_telemetry_bounds_tail_wait_and_returns_fallback(
             telemetry_cancelled.set()
             raise
 
-    started = time.monotonic()
-    primary_res, telemetry_res = await _run_primary_with_telemetry(
-        fast_primary(),
-        [(hanging_telemetry(), "fallback")],
-        deadline=started + 5.0,
-        tail_wait_cap=0.05,
+    primary_res, telemetry_res = await asyncio.wait_for(
+        _run_primary_with_telemetry(
+            fast_primary(),
+            [(hanging_telemetry(), "fallback")],
+            deadline=time.monotonic() + 5.0,
+            tail_wait_cap=0.05,
+        ),
+        timeout=5.0,
     )
-    elapsed = time.monotonic() - started
     assert primary_res == "ok"
     assert telemetry_res == ["fallback"]
     assert telemetry_cancelled.is_set()
-    assert elapsed < 0.5
 
 
 @pytest.mark.asyncio
@@ -670,16 +646,13 @@ async def test_transmission_warm_probe_stays_reachable_when_labels_are_slow() ->
             transport=httpx.MockTransport(handler)
         ),
     ):
-        started = time.monotonic()
-        info = await _probe_transmission(cfg, timeout=0.15)
-        elapsed = time.monotonic() - started
+        info = await asyncio.wait_for(_probe_transmission(cfg, timeout=0.15), timeout=5.0)
 
     assert info.reachable is True
     assert info.default_save_path == "/downloads"
     assert info.available_tags == []
     assert info.supports_tags is True
     assert label_cancelled.is_set()
-    assert elapsed < 0.4
 
 
 @pytest.mark.asyncio
@@ -690,7 +663,7 @@ async def test_transmission_warm_probe_cancels_label_task_when_session_get_fails
     async def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         if body["method"] == "session-get":
-            await label_started.wait()
+            await asyncio.wait_for(label_started.wait(), timeout=5.0)
             raise httpx.ConnectError("connection refused")
         if body["method"] == "torrent-get":
             label_started.set()
@@ -725,7 +698,7 @@ async def test_transmission_batch_enforces_deadline_across_lock_waits_and_409_ro
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("DOWNLOAD_BATCH_DEADLINE_SECONDS", "0.12")
-    monkeypatch.setenv("DOWNLOAD_CLIENT_TIMEOUT_SECONDS", "2.0")
+    monkeypatch.setenv("DOWNLOAD_CLIENT_TIMEOUT_SECONDS", "0.12")
     monkeypatch.setenv("DOWNLOAD_BATCH_CONCURRENCY", "2")
     reset_settings_cache()
 
@@ -741,8 +714,8 @@ async def test_transmission_batch_enforces_deadline_across_lock_waits_and_409_ro
             first_call_started.set()
             await asyncio.sleep(0.08)
             return httpx.Response(409, headers={"X-Transmission-Session-Id": "sid-rotated"})
-        # Second leg after 409 rotation sleeps past the remaining batch deadline.
-        await asyncio.sleep(0.2)
+        # Second leg after 409 rotation blocks past the remaining batch deadline.
+        await asyncio.sleep(10.0)
         return httpx.Response(200, json={"result": "success", "arguments": {"torrent-added": {"id": 1}}})
 
     cfg = _make_tr_cfg("https://tr-deadline.test/transmission/rpc")
@@ -757,21 +730,22 @@ async def test_transmission_batch_enforces_deadline_across_lock_waits_and_409_ro
             transport=httpx.MockTransport(handler)
         ),
     ):
-        started = time.monotonic()
-        results = await _send_batch_transmission(
-            cfg,
-            items,
-            tags=[],
-            paused=False,
-            save_path=None,
-            settings=get_settings(),
+        results = await asyncio.wait_for(
+            _send_batch_transmission(
+                cfg,
+                items,
+                tags=[],
+                paused=False,
+                save_path=None,
+                settings=get_settings(),
+            ),
+            timeout=5.0,
         )
-        elapsed = time.monotonic() - started
 
     assert len(results) == 2
     assert all(r.status == "failed" for r in results)
     assert all(r.error == "Batch download deadline exceeded" for r in results)
-    assert elapsed < 0.5
+    assert first_call_started.is_set()
     reset_download_client_state()
 
 

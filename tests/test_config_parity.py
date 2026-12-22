@@ -71,61 +71,160 @@ def test_all_openapi_routes_documented_in_readme() -> None:
     assert not missing_routes, f"OpenAPI routes missing from README.md: {missing_routes}"
 
 
-@pytest.mark.parametrize(
-    ("field_name", "invalid_values", "valid_boundaries"),
-    [
-        ("PORT", [0, -1, 65536], [1, 65535]),
-        ("MAX_CONCURRENT_INDEXERS", [0, -1], [1]),
-        ("MAX_INDEXER_IDS", [0, -5], [1]),
-        ("MAX_QUERY_LENGTH", [0, -10], [1]),
-        ("CIRCUIT_BREAKER_FAILURE_THRESHOLD", [0, -1], [1]),
-        ("HTTP_MAX_CONNECTIONS", [0, -1], [1]),
-        ("TORRENT_PROXY_MAX_BYTES", [0, -1], [1]),
-        ("HTTP_MAX_KEEPALIVE_CONNECTIONS", [-1], [0, 1]),
-        ("RETRY_MAX_ATTEMPTS", [-1], [0, 1]),
-        ("SEARCH_DEADLINE_SECONDS", [0.0, -1.0, float("inf"), float("nan")], [0.1, 120.0]),
-        ("INDEXER_REQUEST_TIMEOUT_SECONDS", [0.0, -1.0, float("inf"), float("nan")], [0.1, 30.0]),
-        ("INDEXER_TOTAL_TIMEOUT_SECONDS", [0.0, -1.0, float("inf"), float("nan")], [0.1, 60.0]),
-        ("DOWNLOAD_CLIENT_TIMEOUT_SECONDS", [0.0, -1.0, float("inf"), float("nan")], [0.1, 15.0]),
-        ("TORRENT_PROXY_TIMEOUT_SECONDS", [0.0, -1.0, float("inf"), float("nan")], [0.1, 15.0]),
-        ("REFRESH_COOLDOWN_SECONDS", [-0.1, float("inf"), float("nan")], [0.0, 5.0]),
-        ("CIRCUIT_BREAKER_COOLDOWN_SECONDS", [-0.1, float("inf"), float("nan")], [0.0, 60.0]),
-        ("RETRY_BASE_DELAY_SECONDS", [-0.1, float("inf"), float("nan")], [0.0, 1.0]),
-        ("AUTH_FAILURE_COOLDOWN_SECONDS", [-0.1, float("inf"), float("nan")], [0.0, 5.0]),
-    ],
-)
-def test_numeric_settings_enforce_bounds_and_accept_valid_boundaries(
-    field_name: str,
-    invalid_values: list[Any],
-    valid_boundaries: list[Any],
-) -> None:
+def _numeric_settings_fields() -> dict[str, Any]:
+    return {name: info for name, info in Settings.model_fields.items() if info.annotation in (int, float)}
+
+
+def _extract_numeric_bounds(field_info: Any) -> tuple[float | int | None, float | int | None, float | int | None]:
+    ge_val: float | int | None = None
+    gt_val: float | int | None = None
+    le_val: float | int | None = None
+    for meta in field_info.metadata:
+        if hasattr(meta, "ge") and meta.ge is not None:
+            ge_val = meta.ge
+        if hasattr(meta, "gt") and meta.gt is not None:
+            gt_val = meta.gt
+        if hasattr(meta, "le") and meta.le is not None:
+            le_val = meta.le
+    return ge_val, gt_val, le_val
+
+
+def _companion_overrides_for(field_name: str, value: float | int) -> dict[str, Any]:
+    overrides: dict[str, Any] = {}
+    if field_name == "HTTP_MAX_CONNECTIONS":
+        overrides["HTTP_MAX_KEEPALIVE_CONNECTIONS"] = 0
+    elif field_name == "HTTP_MAX_KEEPALIVE_CONNECTIONS":
+        overrides["HTTP_MAX_CONNECTIONS"] = max(1, int(value))
+    elif field_name == "SEARCH_DEADLINE_SECONDS":
+        overrides["INDEXER_REQUEST_TIMEOUT_SECONDS"] = float(value)
+        overrides["INDEXER_TOTAL_TIMEOUT_SECONDS"] = float(value)
+    elif field_name == "INDEXER_TOTAL_TIMEOUT_SECONDS":
+        overrides["INDEXER_REQUEST_TIMEOUT_SECONDS"] = float(value)
+        overrides["SEARCH_DEADLINE_SECONDS"] = max(120.0, float(value))
+    elif field_name == "INDEXER_REQUEST_TIMEOUT_SECONDS":
+        overrides["INDEXER_TOTAL_TIMEOUT_SECONDS"] = max(60.0, float(value))
+        overrides["SEARCH_DEADLINE_SECONDS"] = max(120.0, float(value))
+    elif field_name == "DOWNLOAD_BATCH_DEADLINE_SECONDS":
+        overrides["DOWNLOAD_CLIENT_TIMEOUT_SECONDS"] = float(value)
+    elif field_name == "DOWNLOAD_CLIENT_TIMEOUT_SECONDS":
+        overrides["DOWNLOAD_BATCH_DEADLINE_SECONDS"] = max(60.0, float(value))
+    return overrides
+
+
+def test_all_numeric_settings_declare_explicit_lower_bound() -> None:
+    missing_lower: list[str] = []
+    for field_name, field_info in _numeric_settings_fields().items():
+        ge_val, gt_val, _ = _extract_numeric_bounds(field_info)
+        if ge_val is None and gt_val is None:
+            missing_lower.append(field_name)
+    assert not missing_lower, f"Numeric settings missing explicit lower bound (ge/gt): {missing_lower}"
+
+
+@pytest.mark.parametrize("field_name", sorted(_numeric_settings_fields().keys()))
+def test_numeric_settings_enforce_bounds_and_accept_valid_boundaries(field_name: str) -> None:
+    field_info = Settings.model_fields[field_name]
+    is_float = field_info.annotation is float
+    ge_val, gt_val, le_val = _extract_numeric_bounds(field_info)
+
+    invalid_values: list[Any] = []
+    valid_boundaries: list[Any] = []
+
+    if ge_val is not None:
+        invalid_values.append(ge_val - (0.1 if is_float else 1))
+        valid_boundaries.append(ge_val)
+    if gt_val is not None:
+        invalid_values.extend([gt_val, gt_val - (1.0 if is_float else 1)])
+        valid_boundaries.append(gt_val + (0.1 if is_float else 1))
+    if le_val is not None:
+        invalid_values.append(le_val + (0.1 if is_float else 1))
+        valid_boundaries.append(le_val)
+    if is_float:
+        invalid_values.extend([float("inf"), float("-inf"), float("nan")])
+
+    assert invalid_values, f"Expected at least one invalid test value for {field_name}"
+    assert valid_boundaries, f"Expected at least one valid boundary for {field_name}"
+
     for bad in invalid_values:
         with pytest.raises(ValidationError):
             Settings(**{field_name: bad})
 
     for good in valid_boundaries:
-        instance = Settings(**{field_name: good})
+        kwargs = _companion_overrides_for(field_name, good)
+        kwargs[field_name] = good
+        instance = Settings(**kwargs)
         assert getattr(instance, field_name) == good
 
 
 def test_numeric_settings_preserve_defaults() -> None:
+    expected_defaults: dict[str, int | float] = {
+        "PORT": 9889,
+        "MAX_CONCURRENT_INDEXERS": 25,
+        "MAX_INDEXER_IDS": 100,
+        "MAX_QUERY_LENGTH": 500,
+        "SEARCH_DEADLINE_SECONDS": 120.0,
+        "SSE_KEEPALIVE_INTERVAL_SECONDS": 15.0,
+        "INDEXER_REQUEST_TIMEOUT_SECONDS": 30.0,
+        "INDEXER_TOTAL_TIMEOUT_SECONDS": 60.0,
+        "REFRESH_COOLDOWN_SECONDS": 5.0,
+        "STALE_FALLBACK_RETRY_SECONDS": 30.0,
+        "CIRCUIT_BREAKER_FAILURE_THRESHOLD": 5,
+        "CIRCUIT_BREAKER_COOLDOWN_SECONDS": 60.0,
+        "HTTP_MAX_CONNECTIONS": 100,
+        "HTTP_MAX_KEEPALIVE_CONNECTIONS": 30,
+        "RETRY_MAX_ATTEMPTS": 2,
+        "RETRY_BASE_DELAY_SECONDS": 0.0,  # Overridden to 0.0 in tests/conftest.py
+        "AUTH_FAILURE_COOLDOWN_SECONDS": 5.0,
+        "AUTH_LOGIN_TIMEOUT_SECONDS": 30.0,
+        "TORZNAB_UNSUPPORTED_CACHE_TTL_SECONDS": 3600.0,
+        "NEGATIVE_CACHE_MAX_ENTRIES": 1024,
+        "TORZNAB_XML_PARSE_WORKERS": 2,
+        "TORZNAB_XML_PROCESS_POOL_MIN_BYTES": 65536,
+        "JACKETT_JSON_PROCESS_POOL_MIN_BYTES": 65536,
+        "PROCESS_POOL_RECOVERY_COOLDOWN_SECONDS": 5.0,
+        "TORRENT_BENCODE_PROCESS_POOL_MIN_BYTES": 65536,
+        "DOWNLOAD_CLIENT_TIMEOUT_SECONDS": 15.0,
+        "DOWNLOAD_BATCH_CONCURRENCY": 5,
+        "DOWNLOAD_BATCH_DEADLINE_SECONDS": 60.0,
+        "TORRENT_PROXY_TIMEOUT_SECONDS": 15.0,
+        "TORRENT_PROXY_MAX_BYTES": 10 * 1024 * 1024,
+        "GZIP_MIN_BYTES": 500,
+        "GZIP_COMPRESS_LEVEL": 5,
+    }
+    numeric_fields = set(_numeric_settings_fields().keys())
+    assert set(expected_defaults.keys()) == numeric_fields
+
     defaults = Settings()
-    assert defaults.PORT == 9889
-    assert defaults.MAX_CONCURRENT_INDEXERS == 25
-    assert defaults.MAX_INDEXER_IDS == 100
-    assert defaults.MAX_QUERY_LENGTH == 500
-    assert defaults.SEARCH_DEADLINE_SECONDS == 120.0
-    assert defaults.INDEXER_REQUEST_TIMEOUT_SECONDS == 30.0
-    assert defaults.INDEXER_TOTAL_TIMEOUT_SECONDS == 60.0
-    assert defaults.REFRESH_COOLDOWN_SECONDS == 5.0
-    assert defaults.CIRCUIT_BREAKER_FAILURE_THRESHOLD == 5
-    assert defaults.CIRCUIT_BREAKER_COOLDOWN_SECONDS == 60.0
-    assert defaults.HTTP_MAX_CONNECTIONS == 100
-    assert defaults.HTTP_MAX_KEEPALIVE_CONNECTIONS == 30
-    assert defaults.RETRY_MAX_ATTEMPTS == 2
-    assert defaults.RETRY_BASE_DELAY_SECONDS == 0.0
-    assert defaults.AUTH_FAILURE_COOLDOWN_SECONDS == 5.0
-    assert defaults.DOWNLOAD_CLIENT_TIMEOUT_SECONDS == 15.0
-    assert defaults.TORRENT_PROXY_TIMEOUT_SECONDS == 15.0
-    assert defaults.TORRENT_PROXY_MAX_BYTES == 10 * 1024 * 1024
-    assert defaults.NEGATIVE_CACHE_MAX_ENTRIES == 1024
+    for field_name, expected in expected_defaults.items():
+        assert getattr(defaults, field_name) == expected, f"Default mismatch for {field_name}"
+
+
+@pytest.mark.parametrize(
+    "valid_kwargs",
+    [
+        {"HTTP_MAX_CONNECTIONS": 10, "HTTP_MAX_KEEPALIVE_CONNECTIONS": 10},
+        {
+            "INDEXER_REQUEST_TIMEOUT_SECONDS": 30.0,
+            "INDEXER_TOTAL_TIMEOUT_SECONDS": 30.0,
+            "SEARCH_DEADLINE_SECONDS": 30.0,
+        },
+        {"DOWNLOAD_CLIENT_TIMEOUT_SECONDS": 15.0, "DOWNLOAD_BATCH_DEADLINE_SECONDS": 15.0},
+    ],
+)
+def test_settings_cross_field_invariants_accept_equal_boundaries(valid_kwargs: dict[str, Any]) -> None:
+    instance = Settings(**valid_kwargs)
+    for key, expected in valid_kwargs.items():
+        assert getattr(instance, key) == expected
+
+
+@pytest.mark.parametrize(
+    "invalid_kwargs",
+    [
+        {"HTTP_MAX_CONNECTIONS": 10, "HTTP_MAX_KEEPALIVE_CONNECTIONS": 11},
+        {"INDEXER_REQUEST_TIMEOUT_SECONDS": 61.0, "INDEXER_TOTAL_TIMEOUT_SECONDS": 60.0},
+        {"INDEXER_TOTAL_TIMEOUT_SECONDS": 121.0, "SEARCH_DEADLINE_SECONDS": 120.0},
+        {"DOWNLOAD_CLIENT_TIMEOUT_SECONDS": 61.0, "DOWNLOAD_BATCH_DEADLINE_SECONDS": 60.0},
+    ],
+)
+def test_settings_cross_field_invariants_reject_mismatched_values(invalid_kwargs: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        Settings(**invalid_kwargs)

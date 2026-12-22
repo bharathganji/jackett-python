@@ -1,7 +1,6 @@
 import asyncio
 import base64
 import json
-import time
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
 from unittest.mock import patch
@@ -33,7 +32,13 @@ from app.services.torrent_proxy import (
     validate_bencoded_torrent,
     validate_jackett_torrent_url,
 )
-from tests.conftest import TEST_APP_AUTH_TOKEN, TEST_JACKETT_URL
+from tests.conftest import (
+    TEST_APP_AUTH_TOKEN,
+    TEST_JACKETT_URL,
+    AsyncBarrier,
+)
+from tests.conftest import bencode as _bencode
+from tests.conftest import mock_async_client as _mock_async_client
 
 AUTH_HEADERS = {"Authorization": f"Bearer {TEST_APP_AUTH_TOKEN}"}
 SAMPLE_TORRENT_BYTES = b"d8:announce24:https://tracker.test/ann4:infod4:name4:testee"
@@ -42,12 +47,11 @@ SAMPLE_MAGNET = "magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01"
 
 @pytest.fixture
 def client() -> Iterator[TestClient]:
+    from app.services.download_clients import http as dc_http
+
     with TestClient(app) as test_client:
+        dc_http._download_http_clients.clear()
         yield test_client
-
-
-def _mock_async_client(handler: Any) -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
 
 # ---------------------------------------------------------------------------
@@ -972,6 +976,8 @@ def test_send_downloads_qbittorrent_runs_concurrently_with_semaphore_bound_and_o
     login_calls = 0
     active_fetches = 0
     max_active_fetches = 0
+    concurrency_barrier = AsyncBarrier(4)
+    barrier_entered = 0
 
     async def qb_handler(request: httpx.Request) -> httpx.Response:
         nonlocal login_calls
@@ -979,18 +985,19 @@ def test_send_downloads_qbittorrent_runs_concurrently_with_semaphore_bound_and_o
             login_calls += 1
             return httpx.Response(200, text="Ok.")
         if request.url.path == "/api/v2/torrents/add":
-            await asyncio.sleep(0.02)
             if b"item-3.torrent" in request.content:
                 return httpx.Response(200, text="Fails.")
             return httpx.Response(200, text="Ok.")
         return httpx.Response(404)
 
     async def jackett_handler(request: httpx.Request) -> httpx.Response:
-        nonlocal active_fetches, max_active_fetches
+        nonlocal active_fetches, max_active_fetches, barrier_entered
         active_fetches += 1
         max_active_fetches = max(max_active_fetches, active_fetches)
         try:
-            await asyncio.sleep(0.05)
+            if barrier_entered < 4:
+                barrier_entered += 1
+                await concurrency_barrier.wait()
             if request.url.path.endswith("/fail"):
                 return httpx.Response(502, text="Upstream error")
             suffix = request.url.path.rsplit("/", 1)[-1].encode("ascii")
@@ -1024,16 +1031,11 @@ def test_send_downloads_qbittorrent_runs_concurrently_with_semaphore_bound_and_o
             return_value=_mock_async_client(jackett_handler),
         ),
     ):
-        started = time.monotonic()
         response = client.post("/downloads/send", headers=AUTH_HEADERS, json={"items": items})
-        elapsed = time.monotonic() - started
 
     assert response.status_code == 200
     assert login_calls == 1
-    assert max_active_fetches >= 2, "Expected concurrent execution across qBittorrent batch items"
-    assert max_active_fetches <= 4, f"Exceeded DOWNLOAD_BATCH_CONCURRENCY=4 (saw {max_active_fetches})"
-    # Serial time for 12 items would be >= 12 * 0.05 = 0.60s; concurrent (4 workers) completes ~0.21s
-    assert elapsed < 0.45, f"Batch took {elapsed:.3f}s; expected concurrent speedup"
+    assert max_active_fetches == 4, f"Expected full DOWNLOAD_BATCH_CONCURRENCY=4 overlap (saw {max_active_fetches})"
 
     data = response.json()
     assert data["queued"] == 10
@@ -1055,6 +1057,8 @@ def test_send_downloads_transmission_runs_concurrently_with_single_409_handshake
     handshake_409_count = 0
     active_fetches = 0
     max_active_fetches = 0
+    concurrency_barrier = AsyncBarrier(4)
+    barrier_entered = 0
 
     async def tr_handler(request: httpx.Request) -> httpx.Response:
         nonlocal handshake_409_count
@@ -1062,15 +1066,16 @@ def test_send_downloads_transmission_runs_concurrently_with_single_409_handshake
         if session_id != "tr-concurrent-session":
             handshake_409_count += 1
             return httpx.Response(409, headers={"X-Transmission-Session-Id": "tr-concurrent-session"})
-        await asyncio.sleep(0.02)
         return httpx.Response(200, json={"result": "success", "arguments": {"torrent-added": {"id": 1}}})
 
     async def jackett_handler(request: httpx.Request) -> httpx.Response:
-        nonlocal active_fetches, max_active_fetches
+        nonlocal active_fetches, max_active_fetches, barrier_entered
         active_fetches += 1
         max_active_fetches = max(max_active_fetches, active_fetches)
         try:
-            await asyncio.sleep(0.05)
+            if barrier_entered < 4:
+                barrier_entered += 1
+                await concurrency_barrier.wait()
             # Item 0 fails before reaching Transmission to verify lock handles non-zero first RPC caller
             if request.url.path.endswith("/0") or request.url.path.endswith("/7"):
                 return httpx.Response(502, text="Upstream error")
@@ -1093,15 +1098,11 @@ def test_send_downloads_transmission_runs_concurrently_with_single_409_handshake
             return_value=_mock_async_client(jackett_handler),
         ),
     ):
-        started = time.monotonic()
         response = client.post("/downloads/send", headers=AUTH_HEADERS, json={"items": items})
-        elapsed = time.monotonic() - started
 
     assert response.status_code == 200
     assert handshake_409_count == 1, f"Expected single 409 session handshake, saw {handshake_409_count}"
-    assert max_active_fetches >= 2, "Expected concurrent execution across Transmission batch items"
-    assert max_active_fetches <= 4, f"Exceeded DOWNLOAD_BATCH_CONCURRENCY=4 (saw {max_active_fetches})"
-    assert elapsed < 0.45, f"Batch took {elapsed:.3f}s; expected concurrent speedup"
+    assert max_active_fetches == 4, f"Expected full DOWNLOAD_BATCH_CONCURRENCY=4 overlap (saw {max_active_fetches})"
 
     data = response.json()
     assert data["queued"] == 10
@@ -1437,6 +1438,7 @@ def test_send_downloads_enforces_monotonic_batch_deadline(
 ) -> None:
     monkeypatch.setenv("QBITTORRENT_URL", "http://qbittorrent:8080")
     monkeypatch.setenv("DOWNLOAD_BATCH_CONCURRENCY", "1")
+    monkeypatch.setenv("DOWNLOAD_CLIENT_TIMEOUT_SECONDS", "0.25")
     monkeypatch.setenv("DOWNLOAD_BATCH_DEADLINE_SECONDS", "0.25")
     reset_settings_cache()
 
@@ -1652,6 +1654,7 @@ async def test_probe_qbittorrent_runs_concurrently_coalesces_401_and_enforces_sh
     active_meta = 0
     max_active_meta = 0
     authed = False
+    meta_barrier = AsyncBarrier(3)
 
     async def qb_handler(request: httpx.Request) -> httpx.Response:
         nonlocal login_calls, active_meta, max_active_meta, authed
@@ -1666,7 +1669,7 @@ async def test_probe_qbittorrent_runs_concurrently_coalesces_401_and_enforces_sh
             active_meta += 1
             max_active_meta = max(max_active_meta, active_meta)
             try:
-                await asyncio.sleep(0.05)
+                await meta_barrier.wait()
                 if path == "/api/v2/torrents/categories":
                     return httpx.Response(200, json={"movies": {"name": "movies"}})
                 if path == "/api/v2/torrents/tags":
@@ -1680,9 +1683,7 @@ async def test_probe_qbittorrent_runs_concurrently_coalesces_401_and_enforces_sh
         "app.services.download_clients.http._create_download_http_client",
         side_effect=lambda timeout: _mock_async_client(qb_handler),
     ):
-        started = time.monotonic()
-        resp = await list_download_clients()
-        elapsed = time.monotonic() - started
+        resp = await asyncio.wait_for(list_download_clients(), timeout=5.0)
 
     assert len(resp.clients) == 1
     info = resp.clients[0]
@@ -1691,30 +1692,32 @@ async def test_probe_qbittorrent_runs_concurrently_coalesces_401_and_enforces_sh
     assert info.available_tags == []
     assert info.default_save_path == "/downloads"
     assert login_calls == 1
-    assert max_active_meta >= 2
-    assert elapsed < 0.14, f"Expected concurrent ~1 RTT (~50ms), took {elapsed:.3f}s"
+    assert max_active_meta == 3
 
     # Slow metadata endpoints stop at the shared deadline
     monkeypatch.setenv("DOWNLOAD_CLIENT_TIMEOUT_SECONDS", "0.08")
     reset_settings_cache()
     reset_download_client_state()
+    slow_cancelled = asyncio.Event()
 
     async def slow_handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/v2/auth/login":
             return httpx.Response(200, text="Ok.")
-        await asyncio.sleep(0.5)
+        try:
+            await asyncio.sleep(10.0)
+        except asyncio.CancelledError:
+            slow_cancelled.set()
+            raise
         return httpx.Response(200, json={})
 
     with patch(
         "app.services.download_clients.http._create_download_http_client",
         side_effect=lambda timeout: _mock_async_client(slow_handler),
     ):
-        started_slow = time.monotonic()
-        slow_resp = await list_download_clients()
-        slow_elapsed = time.monotonic() - started_slow
+        slow_resp = await asyncio.wait_for(list_download_clients(), timeout=5.0)
 
     assert slow_resp.clients[0].reachable is False
-    assert slow_elapsed < 0.35
+    assert slow_cancelled.is_set()
 
 
 def test_qbittorrent_sid_cookie_never_leaks_to_transmission_on_same_host(
@@ -1865,25 +1868,6 @@ def test_downloads_torrent_rejects_redirect_location_with_semicolon(client: Test
         )
 
     assert resp.status_code == 400
-
-
-def _bencode(value: Any) -> bytes:
-    if isinstance(value, int):
-        return f"i{value}e".encode()
-    if isinstance(value, bytes):
-        return f"{len(value)}:".encode() + value
-    if isinstance(value, str):
-        encoded = value.encode("utf-8")
-        return f"{len(encoded)}:".encode() + encoded
-    if isinstance(value, list):
-        return b"l" + b"".join(_bencode(item) for item in value) + b"e"
-    if isinstance(value, dict):
-        items = sorted(
-            ((k.encode("utf-8") if isinstance(k, str) else k, v) for k, v in value.items()),
-            key=lambda kv: kv[0],
-        )
-        return b"d" + b"".join(_bencode(k) + _bencode(v) for k, v in items) + b"e"
-    raise TypeError(f"Unsupported bencode type: {type(value)}")
 
 
 def test_inspect_torrent_endpoint_single_and_multifile_with_redaction_and_suspicious_files(
@@ -2125,15 +2109,18 @@ def test_qbittorrent_batch_promotes_fallback_on_upfront_fetch_failure(
         assert add_count == 1
 
 
-def test_qbittorrent_batch_promotes_fallback_on_submission_rejection_and_exception(
-    client: TestClient,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _configure_qb_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("QBITTORRENT_URL", "http://qbittorrent:8080")
     monkeypatch.setenv("QBITTORRENT_USERNAME", "admin")
     monkeypatch.setenv("QBITTORRENT_PASSWORD", "secret")
     reset_settings_cache()
 
+
+def test_qbittorrent_batch_promotes_fallback_on_submission_rejection(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure_qb_env(monkeypatch)
     add_attempt = 0
 
     def qb_rejection_handler(request: httpx.Request) -> httpx.Response:
@@ -2177,7 +2164,12 @@ def test_qbittorrent_batch_promotes_fallback_on_submission_rejection_and_excepti
     assert data["failed"] == 2
     assert add_attempt == 3
 
-    # Non-transport submission exception on item-0 promotes item-1 to queued.
+
+def test_qbittorrent_batch_promotes_fallback_on_submission_exception(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure_qb_env(monkeypatch)
     post_calls = 0
 
     async def flaky_post_add(*args: Any, **kwargs: Any) -> httpx.Response:
@@ -2218,7 +2210,13 @@ def test_qbittorrent_batch_promotes_fallback_on_submission_rejection_and_excepti
     assert [r["status"] for r in data_exc["results"]] == ["failed", "queued"]
     assert post_calls == 2
 
-    # Transport error sets abort_event so remaining same-hash candidate fails instead of becoming duplicate.
+
+def test_qbittorrent_batch_aborts_same_hash_candidates_on_transport_error(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure_qb_env(monkeypatch)
+
     def qb_transport_fail_handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/v2/auth/login":
             return httpx.Response(200, text="Ok.")

@@ -16,14 +16,12 @@ from app.services.cache import (
     get_all_indexer_search_capabilities_from_cache,
     peek_all_indexer_search_capabilities_from_memory,
 )
-from app.services.compat import _accepts_kwarg
 from app.services.jackett_client import stream_jackett_results_for_indexer
 from app.services.resilience import CircuitBreaker
 from app.services.torznab import IndexerSearchCapabilities, StructuredSearchParams
 from app.services.utils import ResultDeduplicator, trimmed_result
 
 logger = logging.getLogger(__name__)
-_default_get_all_indexer_search_capabilities_from_cache = get_all_indexer_search_capabilities_from_cache
 
 SEARCH_ERROR = "Unexpected error occurred during search"
 CRITICAL_ERROR = "Critical error occurred"
@@ -95,13 +93,10 @@ async def _load_cached_capabilities_snapshot(
     *,
     settings: Settings | None = None,
 ) -> dict[str, IndexerSearchCapabilities]:
-    if get_all_indexer_search_capabilities_from_cache is _default_get_all_indexer_search_capabilities_from_cache:
-        mem_caps = peek_all_indexer_search_capabilities_from_memory()
-        if mem_caps is not None:
-            return mem_caps
-    if settings is not None and _accepts_kwarg(get_all_indexer_search_capabilities_from_cache, "settings"):
-        return await asyncio.to_thread(get_all_indexer_search_capabilities_from_cache, settings=settings)
-    return await asyncio.to_thread(get_all_indexer_search_capabilities_from_cache)
+    mem_caps = peek_all_indexer_search_capabilities_from_memory()
+    if mem_caps is not None:
+        return mem_caps
+    return await asyncio.to_thread(get_all_indexer_search_capabilities_from_cache, settings=settings)
 
 
 @asynccontextmanager
@@ -131,11 +126,11 @@ async def managed_indexer_tasks(
     if structured is not None and structured.is_structured:
         extra_kwargs["structured"] = structured
         extra_kwargs["capabilities_snapshot"] = await _load_cached_capabilities_snapshot(settings=settings)
-    if search_deadline is not None and _accepts_kwarg(stream_jackett_results_for_indexer, "search_deadline"):
+    if search_deadline is not None:
         extra_kwargs["search_deadline"] = search_deadline
-    if circuit_breaker is not None and _accepts_kwarg(stream_jackett_results_for_indexer, "circuit_breaker"):
+    if circuit_breaker is not None:
         extra_kwargs["circuit_breaker"] = circuit_breaker
-    if settings is not None and _accepts_kwarg(stream_jackett_results_for_indexer, "settings"):
+    if settings is not None:
         extra_kwargs["settings"] = settings
     tasks: list[asyncio.Task[None]] = [
         asyncio.create_task(

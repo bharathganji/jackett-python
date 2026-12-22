@@ -15,7 +15,6 @@ from app.services.cache import (
     record_browse_backend_unsupported_in_cache,
     record_torznab_unsupported_in_cache,
 )
-from app.services.compat import _accepts_kwarg
 from app.services.jackett_client.pool import _build_jackett_headers
 from app.services.jackett_client.retry import (
     _execute_indexer_fetch,
@@ -236,9 +235,7 @@ async def _resolve_indexer_capabilities(
 ) -> IndexerSearchCapabilities | None:
     if capabilities_snapshot is not None:
         return capabilities_snapshot.get(indexer_id)
-    if settings is not None and _accepts_kwarg(get_indexer_search_capabilities_from_cache, "settings"):
-        return await asyncio.to_thread(get_indexer_search_capabilities_from_cache, indexer_id, settings=settings)
-    return await asyncio.to_thread(get_indexer_search_capabilities_from_cache, indexer_id)
+    return await asyncio.to_thread(get_indexer_search_capabilities_from_cache, indexer_id, settings=settings)
 
 
 async def _fetch_structured_with_fallback(

@@ -38,7 +38,7 @@ line-length = 120
 target-version = "py312"
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "UP"]
+select = ["E", "F", "W", "I", "UP", "C90"]
 ignore = ["E501", "W293"]
 
 [tool.mypy]
