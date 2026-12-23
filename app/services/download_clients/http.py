@@ -21,6 +21,7 @@ from app.services.download_clients.schemas import (
     _TransmissionSessionState,
     _ValidatedItem,
 )
+from app.services.http_client import install_pool_orphan_guard
 
 logger = logging.getLogger(__name__)
 
@@ -41,11 +42,13 @@ def _build_pooled_client(settings: Settings | None = None) -> httpx.AsyncClient:
         max_connections=current.HTTP_MAX_CONNECTIONS,
         max_keepalive_connections=current.HTTP_MAX_KEEPALIVE_CONNECTIONS,
     )
-    return httpx.AsyncClient(
-        verify=True,
-        follow_redirects=False,
-        limits=limits,
-        timeout=current.DOWNLOAD_CLIENT_TIMEOUT_SECONDS,
+    return install_pool_orphan_guard(
+        httpx.AsyncClient(
+            verify=True,
+            follow_redirects=False,
+            limits=limits,
+            timeout=current.DOWNLOAD_CLIENT_TIMEOUT_SECONDS,
+        )
     )
 
 

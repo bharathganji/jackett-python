@@ -85,6 +85,9 @@ def _classify_stream_error(
     if isinstance(exc, httpx.HTTPStatusError):
         logger.error(f"HTTP error fetching from indexer {indexer_id!r}: status={exc.response.status_code}")
         return True, f"Upstream indexer error (HTTP {exc.response.status_code})"
+    if isinstance(exc, httpx.PoolTimeout):
+        logger.warning(f"HTTP connection pool timeout fetching from indexer {indexer_id!r}")
+        return False, "HTTP connection pool timeout while connecting to upstream indexer"
     if isinstance(exc, httpx.TimeoutException):
         logger.warning(f"Timeout fetching from indexer {indexer_id!r}")
         return True, "Timeout fetching from upstream indexer"

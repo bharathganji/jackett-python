@@ -1,14 +1,19 @@
 import http.cookiejar
 import ipaddress
+import logging
 import re
 import urllib.request
+from typing import Any
 from urllib.parse import urlparse
 
 import httpx
 
 from app.config import Settings, get_settings
 
+logger = logging.getLogger(__name__)
+
 _APIKEY_PARAM_RE = re.compile(r"(?i)(apikey=)([^&\s'\"]+)")
+_POOL_HEADROOM_CONNECTIONS = 5
 _http_client: httpx.AsyncClient | None = None
 _torrent_proxy_client: httpx.AsyncClient | None = None
 
@@ -68,32 +73,104 @@ def is_secure_url(url: str) -> bool:
     return "." not in hostname
 
 
+def _prune_orphaned_connecting_connections(pool: Any) -> int:
+    """
+    Evict httpcore AsyncHTTPConnection entries stranded in CONNECTING state with no owning
+    pool_request (which occurs in httpcore 1.0.x when a task is cancelled between connection
+    assignment and handle_async_request, e.g. while closing expired keepalive connections).
+    """
+    connections = getattr(pool, "_connections", None)
+    requests = getattr(pool, "_requests", None)
+    if not isinstance(connections, list) or not isinstance(requests, list):
+        return 0
+
+    assigned_ids = {id(req.connection) for req in requests if getattr(req, "connection", None) is not None}
+    pruned = 0
+    for conn in list(connections):
+        info_fn = getattr(conn, "info", None)
+        if id(conn) not in assigned_ids and callable(info_fn) and info_fn() == "CONNECTING":
+            connections.remove(conn)
+            pruned += 1
+    return pruned
+
+
+def _iter_client_pools(client: httpx.AsyncClient) -> list[Any]:
+    transports: list[Any] = [getattr(client, "_transport", None)]
+    mounts = getattr(client, "_mounts", None)
+    if isinstance(mounts, dict):
+        transports.extend(mounts.values())
+
+    pools: list[Any] = []
+    seen_ids: set[int] = set()
+    for transport in transports:
+        pool = getattr(transport, "_pool", None)
+        if pool is not None and id(pool) not in seen_ids:
+            seen_ids.add(id(pool))
+            pools.append(pool)
+    return pools
+
+
+def install_pool_orphan_guard(client: httpx.AsyncClient) -> httpx.AsyncClient:
+    """Attach orphan-CONNECTING connection pruning to every httpcore pool on an httpx.AsyncClient."""
+    for pool in _iter_client_pools(client):
+        original_assign = getattr(pool, "_assign_requests_to_connections", None)
+        if not callable(original_assign) or getattr(original_assign, "_orphan_guard_installed", False):
+            continue
+
+        def _guarded_assign(_pool: Any = pool, _orig: Any = original_assign) -> Any:
+            pruned = _prune_orphaned_connecting_connections(_pool)
+            if pruned:
+                logger.warning("Pruned %d orphaned CONNECTING httpcore connection(s) from pool", pruned)
+            return _orig()
+
+        setattr(_guarded_assign, "_orphan_guard_installed", True)
+        setattr(pool, "_assign_requests_to_connections", _guarded_assign)
+    return client
+
+
+def _resolve_effective_max_connections(current_settings: Settings) -> int:
+    min_required = current_settings.MAX_CONCURRENT_INDEXERS + _POOL_HEADROOM_CONNECTIONS
+    if current_settings.HTTP_MAX_CONNECTIONS < current_settings.MAX_CONCURRENT_INDEXERS:
+        logger.warning(
+            "HTTP_MAX_CONNECTIONS (%d) is below MAX_CONCURRENT_INDEXERS (%d); raising effective pool limit to %d",
+            current_settings.HTTP_MAX_CONNECTIONS,
+            current_settings.MAX_CONCURRENT_INDEXERS,
+            min_required,
+        )
+    return max(current_settings.HTTP_MAX_CONNECTIONS, min_required)
+
+
 def init_http_client(settings: Settings | None = None) -> httpx.AsyncClient:
     """Initialize the shared pooled httpx.AsyncClient and isolated torrent proxy client."""
     global _http_client, _torrent_proxy_client
 
     current_settings = settings or get_settings()
+    effective_max_connections = _resolve_effective_max_connections(current_settings)
     limits = httpx.Limits(
-        max_connections=current_settings.HTTP_MAX_CONNECTIONS,
+        max_connections=effective_max_connections,
         max_keepalive_connections=current_settings.HTTP_MAX_KEEPALIVE_CONNECTIONS,
     )
 
     if _torrent_proxy_client is None or _torrent_proxy_client.is_closed:
-        _torrent_proxy_client = httpx.AsyncClient(
-            verify=True,
-            follow_redirects=False,
-            limits=limits,
-            cookies=create_cookieless_jar(),
+        _torrent_proxy_client = install_pool_orphan_guard(
+            httpx.AsyncClient(
+                verify=True,
+                follow_redirects=False,
+                limits=limits,
+                cookies=create_cookieless_jar(),
+            )
         )
 
     if _http_client is not None and not _http_client.is_closed:
         return _http_client
 
-    _http_client = httpx.AsyncClient(
-        verify=True,
-        follow_redirects=True,
-        limits=limits,
-        cookies=create_cookieless_jar(),
+    _http_client = install_pool_orphan_guard(
+        httpx.AsyncClient(
+            verify=True,
+            follow_redirects=True,
+            limits=limits,
+            cookies=create_cookieless_jar(),
+        )
     )
     return _http_client
 
