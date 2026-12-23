@@ -177,6 +177,12 @@ class _SyncFlight:
     waiters: int = 0
 
 
+@dataclass
+class _LabelsFlight:
+    task: asyncio.Task[list[str]]
+    waiters: int = 0
+
+
 _QbSyncFlight = _SyncFlight
 _TransmissionSyncFlight = _SyncFlight
 
@@ -232,6 +238,7 @@ class _TransmissionSessionState:
     speed_limit_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     cached_labels: list[str] = field(default_factory=list)
     labels_cached_until: float = 0.0
+    labels_flight: _LabelsFlight | None = None
     sync_initialized: bool = False
     sync_session_id: str | None = None
     sync_last_updated_at: float = 0.0

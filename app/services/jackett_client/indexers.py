@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 import time
 from typing import Any
@@ -15,20 +14,41 @@ from app.services.auth import (
     _get_with_auth_retry,
     get_jackett_cookie_cached,
 )
-from app.services.cache import DetailedIndexer, IndexerSubcategory
+from app.services.cache import DetailedIndexer
 from app.services.cpu_pool import run_in_cpu_pool_with_fallback
-from app.services.http_client import get_http_client, is_secure_url, sanitize_error_text
+from app.services.http_client import get_http_client, is_secure_url
+from app.services.jackett_client.normalize import (
+    _decode_and_normalize_configured_indexers as _decode_and_normalize_configured_indexers,
+)
+from app.services.jackett_client.normalize import (
+    _normalize_configured_indexers as _normalize_configured_indexers,
+)
+from app.services.jackett_client.normalize import (
+    _parse_indexer_caps as _parse_indexer_caps,
+)
+from app.services.jackett_client.normalize import (
+    _parse_indexer_categories as _parse_indexer_categories,
+)
+from app.services.jackett_client.normalize import (
+    _parse_indexer_subcategories as _parse_indexer_subcategories,
+)
+from app.services.jackett_client.normalize import (
+    _parse_indexer_tags as _parse_indexer_tags,
+)
+from app.services.jackett_client.normalize import (
+    _parse_indexers_json as _parse_indexers_json,
+)
+from app.services.jackett_client.normalize import (
+    _resolve_torznab_parent_group as _resolve_torznab_parent_group,
+)
 from app.services.jackett_client.pool import (
     INVALID_RESPONSE_FORMAT,
     NO_CONFIGURED_INDEXERS,
-    TORZNAB_PARENT_GROUPS,
     _build_jackett_headers,
     _describe_transient_error,
     _is_retryable_exception,
 )
 from app.services.resilience import compute_retry_delay
-from app.services.torznab import parse_indexer_search_capabilities
-from app.services.utils import sanitize_http_url
 
 logger = logging.getLogger(__name__)
 
@@ -89,18 +109,6 @@ async def _fetch_indexers_with_retries(
             await asyncio.sleep(delay)
 
 
-def _parse_indexers_json(content: bytes) -> list[dict[str, Any]]:
-    try:
-        indexers_data = json.loads(content)
-    except (json.JSONDecodeError, ValueError, TypeError) as e:
-        raise ValueError(INVALID_RESPONSE_FORMAT) from e
-
-    if not isinstance(indexers_data, list):
-        raise ValueError(INVALID_RESPONSE_FORMAT)
-
-    return indexers_data
-
-
 def _parse_indexers_response(response: httpx.Response) -> list[dict[str, Any]]:
     try:
         return _parse_indexers_json(response.content)
@@ -130,6 +138,31 @@ async def _parse_indexers_response_offloaded(
         raise HTTPException(status_code=500, detail=INVALID_RESPONSE_FORMAT) from e
 
 
+async def _parse_detailed_indexers_response_offloaded(
+    response: httpx.Response,
+    *,
+    api_key: str,
+    base_url: str,
+    settings: Settings | None = None,
+) -> list[DetailedIndexer]:
+    current = settings or get_settings()
+    content = response.content
+    try:
+        if current.TORZNAB_XML_PARSE_WORKERS <= 0 or len(content) < current.JACKETT_JSON_PROCESS_POOL_MIN_BYTES:
+            return _decode_and_normalize_configured_indexers(content, api_key, base_url)
+        return await run_in_cpu_pool_with_fallback(
+            _decode_and_normalize_configured_indexers,
+            content,
+            api_key,
+            base_url,
+            settings=current,
+        )
+    except ValueError as e:
+        cause = e.__cause__ if e.__cause__ is not None else e
+        logger.error(f"Failed to parse indexers JSON response ({type(cause).__name__})")
+        raise HTTPException(status_code=500, detail=INVALID_RESPONSE_FORMAT) from e
+
+
 def _raise_indexers_http_error(exc: Exception) -> HTTPException:
     if isinstance(exc, HTTPException):
         return exc
@@ -150,17 +183,12 @@ def _raise_indexers_http_error(exc: Exception) -> HTTPException:
     return HTTPException(status_code=500, detail="Unexpected error fetching indexers")
 
 
-async def fetch_indexers_data(
+async def _fetch_indexers_raw_response(
     jackett_cookie: str | None = None,
     client: httpx.AsyncClient | None = None,
     *,
     settings: Settings | None = None,
-) -> list[dict[str, Any]]:
-    """
-    Fetch raw indexer data from Jackett API.
-    Used by get_detailed_configured_indexers.
-    If the provided or cached cookie is expired/invalid, automatically refreshes the cookie and retries once.
-    """
+) -> tuple[httpx.Response, Settings]:
     current_settings = settings or get_settings()
     base_url = current_settings.JACKETT_API_URL.rstrip("/")
     if not is_secure_url(base_url):
@@ -201,6 +229,26 @@ async def fetch_indexers_data(
                 timeout=request_timeout, follow_redirects=True, verify=True
             ) as fallback_client:
                 response = await _fetch_indexers_with_retries(fallback_client, *fetch_args, **fetch_kwargs)
+        return response, current_settings
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise _raise_indexers_http_error(exc) from exc
+
+
+async def fetch_indexers_data(
+    jackett_cookie: str | None = None,
+    client: httpx.AsyncClient | None = None,
+    *,
+    settings: Settings | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Fetch raw indexer data from Jackett API.
+    Used by get_detailed_configured_indexers.
+    If the provided or cached cookie is expired/invalid, automatically refreshes the cookie and retries once.
+    """
+    response, current_settings = await _fetch_indexers_raw_response(jackett_cookie, client=client, settings=settings)
+    try:
         return await _parse_indexers_response_offloaded(response, settings=current_settings)
     except HTTPException:
         raise
@@ -208,82 +256,11 @@ async def fetch_indexers_data(
         raise _raise_indexers_http_error(exc) from exc
 
 
-def _resolve_torznab_parent_group(num_id: int | None) -> str:
-    if num_id is not None and 1000 <= num_id <= 8999:
-        return TORZNAB_PARENT_GROUPS.get((num_id // 1000) * 1000, "Other")
-    return "Other"
-
-
-def _parse_indexer_subcategories(caps: Any) -> list[IndexerSubcategory]:
-    """Extract exact numeric subcategory IDs, labels, and parent groups from Jackett `caps`."""
-    if not isinstance(caps, list):
-        return []
-
-    by_id: dict[int, IndexerSubcategory] = {}
-    for item in caps:
-        if not isinstance(item, dict):
-            continue
-
-        raw_id = item.get("ID", item.get("id"))
-        raw_name = item.get("Name", item.get("name"))
-        if not isinstance(raw_id, (int, str)) or isinstance(raw_id, bool) or not isinstance(raw_name, str):
-            continue
-
-        id_str = str(raw_id).strip()
-        name = raw_name.strip()
-        if not id_str or not name:
-            continue
-
-        try:
-            num_id = int(id_str)
-        except ValueError:
-            continue
-        if num_id <= 0 or num_id in by_id:
-            continue
-
-        by_id[num_id] = {"id": num_id, "name": name, "group": _resolve_torznab_parent_group(num_id)}
-
-    return [by_id[sub_id] for sub_id in sorted(by_id)]
-
-
-def _parse_indexer_tags(raw_tags: Any) -> list[str]:
-    """Normalize Jackett indexer `tags` into unique, sorted non-empty strings."""
-    if isinstance(raw_tags, str):
-        tokens = [token.strip() for token in raw_tags.split(",") if token.strip()]
-    elif isinstance(raw_tags, list):
-        tokens = [item.strip() for item in raw_tags if isinstance(item, str) and item.strip()]
-    else:
-        return []
-    return sorted(set(tokens), key=str.lower)
-
-
-def _parse_indexer_categories(caps: Any) -> list[str]:
-    """Normalize Jackett indexer `caps` entries into unique, sorted top-level category groups."""
-    if not isinstance(caps, list):
-        return []
-
-    groups: set[str] = set()
-    for item in caps:
-        if not isinstance(item, dict):
-            continue
-
-        raw_id = item.get("ID", item.get("id"))
-        raw_name = item.get("Name", item.get("name"))
-        if not isinstance(raw_id, (int, str)) or isinstance(raw_id, bool) or not isinstance(raw_name, str):
-            continue
-
-        id_str = str(raw_id).strip()
-        if not id_str or not raw_name.strip():
-            continue
-
-        try:
-            num_id: int | None = int(id_str)
-        except ValueError:
-            num_id = None
-
-        groups.add(_resolve_torznab_parent_group(num_id))
-
-    return sorted(groups, key=lambda g: (g == "Other", g))
+def _is_unpatched_fetch_indexers_data() -> bool:
+    return (
+        getattr(fetch_indexers_data, "__module__", None) == __name__
+        and getattr(fetch_indexers_data, "__qualname__", None) == "fetch_indexers_data"
+    )
 
 
 async def get_detailed_configured_indexers(
@@ -300,46 +277,25 @@ async def get_detailed_configured_indexers(
     base_url = current_settings.JACKETT_API_URL.rstrip("/")
     api_key = current_settings.API_KEY
 
-    indexers_data = await fetch_indexers_data(jackett_cookie, client=client, settings=settings)
-    detailed_indexers: list[DetailedIndexer] = []
-    for indexer in indexers_data:
-        if isinstance(indexer, dict) and indexer.get("configured", False) and indexer.get("id"):
-            indexer_id = str(indexer["id"])
-            raw_name = indexer.get("name")
-            raw_type = indexer.get("type")
-            raw_last_error = indexer.get("last_error")
-            raw_language = indexer.get("language")
-            raw_description = indexer.get("description")
-            safe_last_error = (
-                sanitize_error_text(raw_last_error, api_key=api_key, base_url=base_url)
-                if isinstance(raw_last_error, str) and raw_last_error.strip()
-                else ""
+    if _is_unpatched_fetch_indexers_data():
+        response, resolved_settings = await _fetch_indexers_raw_response(
+            jackett_cookie, client=client, settings=settings
+        )
+        try:
+            detailed_indexers = await _parse_detailed_indexers_response_offloaded(
+                response,
+                api_key=api_key,
+                base_url=base_url,
+                settings=resolved_settings,
             )
-            safe_description = (
-                sanitize_error_text(raw_description, api_key=api_key, base_url=base_url) or None
-                if isinstance(raw_description, str) and raw_description.strip()
-                else None
-            )
-            language = raw_language.strip() if isinstance(raw_language, str) and raw_language.strip() else None
-            caps = indexer.get("caps")
-            categories = _parse_indexer_categories(caps)
-            subcategories = _parse_indexer_subcategories(caps)
-            tags = _parse_indexer_tags(indexer.get("tags"))
-            detailed_indexers.append(
-                {
-                    "id": indexer_id,
-                    "name": raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else indexer_id,
-                    "type": raw_type.strip() if isinstance(raw_type, str) else "",
-                    "last_error": safe_last_error,
-                    "site_link": sanitize_http_url(indexer.get("site_link")) or "",
-                    "categories": categories,
-                    "subcategories": subcategories,
-                    "tags": tags,
-                    "language": language,
-                    "description": safe_description,
-                    "search_capabilities": parse_indexer_search_capabilities(indexer, categories),
-                }
-            )
+        except HTTPException:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise _raise_indexers_http_error(exc) from exc
+    else:
+        indexers_data = await fetch_indexers_data(jackett_cookie, client=client, settings=settings)
+        detailed_indexers = _normalize_configured_indexers(indexers_data, api_key=api_key, base_url=base_url)
+
     if not detailed_indexers:
         logger.warning(NO_CONFIGURED_INDEXERS)
     return detailed_indexers

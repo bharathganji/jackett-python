@@ -6,6 +6,7 @@ from collections.abc import Set as AbstractSet
 
 from fastapi import HTTPException
 
+from app.api.indexers_http import reset_indexers_http_cache
 from app.config import Settings, get_settings
 from app.services.cache import (
     DetailedIndexer,
@@ -44,6 +45,7 @@ def reset_refresh_cooldown() -> None:
     global _last_refresh_time, _indexers_lock
     _last_refresh_time = 0.0
     _indexers_lock = asyncio.Lock()
+    reset_indexers_http_cache()
 
 
 def _format_single_line_text(text: str, *, settings: Settings | None = None) -> str:

@@ -1,7 +1,7 @@
 import logging
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
@@ -12,6 +12,7 @@ from app.api.indexers import (
     ensure_jackett_auth_and_indexers,
     load_detailed_indexers,
 )
+from app.api.indexers_http import build_indexers_http_response
 from app.api.security import (
     MultipleIndexerSearchRequest,
     _validate_and_deduplicate_indexer_ids,
@@ -71,6 +72,26 @@ class IndexerTestResponse(BaseModel):
     circuit_state: str
     cooldown_remaining_s: float
     consecutive_failures: int
+
+
+def _serialize_indexers_response_json(
+    detailed_indexers: list[Any],
+    active_cb: CircuitBreaker,
+) -> bytes:
+    enriched_indexers = [
+        IndexerStatusItem.model_validate(
+            {
+                **indexer,
+                **active_cb.get_status(indexer["id"]),
+            }
+        )
+        for indexer in detailed_indexers
+    ]
+    payload = IndexersResponse(
+        indexers=enriched_indexers,
+        total=len(enriched_indexers),
+    )
+    return payload.model_dump_json(exclude_none=True).encode("utf-8")
 
 
 def _resolve_circuit_breaker(request: Request) -> CircuitBreaker:
@@ -193,7 +214,7 @@ def build_router() -> APIRouter:
         request: Request,
         refresh: bool = False,
         settings: Settings = Depends(get_request_settings),
-    ) -> IndexersResponse:
+    ) -> Response:
         """
         Get configured indexers with detailed information including id, site_link, categories,
         subcategories, tags, language, description, and live circuit breaker status.
@@ -201,18 +222,12 @@ def build_router() -> APIRouter:
         try:
             detailed_indexers = await load_detailed_indexers(refresh=refresh, settings=settings)
             active_cb = _resolve_circuit_breaker(request)
-            enriched_indexers = [
-                IndexerStatusItem.model_validate(
-                    {
-                        **indexer,
-                        **active_cb.get_status(indexer["id"]),
-                    }
-                )
-                for indexer in detailed_indexers
-            ]
-            return IndexersResponse(
-                indexers=enriched_indexers,
-                total=len(enriched_indexers),
+            return await build_indexers_http_response(
+                detailed_indexers,
+                active_cb,
+                request,
+                settings,
+                serialize_fn=_serialize_indexers_response_json,
             )
         except HTTPException:
             raise

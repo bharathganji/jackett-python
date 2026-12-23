@@ -205,6 +205,7 @@ async def update_download_torrent_metadata(
                 download_limit=request.download_limit,
                 upload_limit=request.upload_limit,
                 timeout=timeout,
+                concurrency=current.DOWNLOAD_BATCH_CONCURRENCY,
             )
         else:
             await _transmission_update_metadata(
