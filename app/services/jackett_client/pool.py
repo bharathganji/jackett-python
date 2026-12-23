@@ -71,6 +71,8 @@ def _build_jackett_headers(cookie: str) -> dict[str, str]:
 
 
 def _is_retryable_exception(exc: Exception) -> bool:
+    if isinstance(exc, httpx.PoolTimeout):
+        return False
     if isinstance(exc, httpx.HTTPStatusError):
         return exc.response.status_code in TRANSIENT_HTTP_STATUSES
     return isinstance(exc, (httpx.TimeoutException, httpx.TransportError))
