@@ -58,6 +58,8 @@ _torznab_negative_cache: OrderedDict[tuple[str, str, tuple[str, ...]], float] = 
 _browse_negative_cache: OrderedDict[tuple[str, str, tuple[str, ...]], float] = OrderedDict()
 # Stale fallback copy of detailed indexers for transient upstream failures
 _stale_detailed_indexers: list[DetailedIndexer] | None = None
+# Monotonic generation counter incremented whenever detailed indexers cache changes or is evicted
+_detailed_indexers_generation: int = 0
 
 
 def _build_capabilities_map(indexers: list[DetailedIndexer]) -> dict[str, IndexerSearchCapabilities]:
@@ -75,16 +77,46 @@ def _build_indexer_ids_set(indexers: list[DetailedIndexer]) -> frozenset[str]:
 
 
 def _update_detailed_derived_state_locked(indexers: list[DetailedIndexer]) -> None:
-    global _indexer_ids_set
+    global _indexer_ids_set, _detailed_indexers_generation
     _indexer_capabilities_map.clear()
     _indexer_capabilities_map.update(_build_capabilities_map(indexers))
     _indexer_ids_set = _build_indexer_ids_set(indexers)
+    _detailed_indexers_generation += 1
 
 
 def _clear_detailed_derived_state_locked() -> None:
-    global _indexer_ids_set
+    global _indexer_ids_set, _detailed_indexers_generation
     _indexer_capabilities_map.clear()
     _indexer_ids_set = frozenset()
+    _detailed_indexers_generation += 1
+
+
+def get_detailed_indexers_cache_generation() -> int:
+    """Return the monotonic generation counter for detailed configured indexers cache updates."""
+    with _cache_lock:
+        return _detailed_indexers_generation
+
+
+def is_current_detailed_indexers_cache_snapshot(indexers: list[DetailedIndexer]) -> tuple[bool, int]:
+    """
+    Check whether `indexers` matches the current unexpired in-memory detailed indexers cache
+    by object identity (O(I), immune to test-patched loaders bypassing cache).
+    Returns (matches_cache, cache_generation).
+    """
+    now = time.monotonic()
+    with _cache_lock:
+        mem_entry = _indexer_memory_cache.get(CACHE_KEY_DETAILED)
+        if mem_entry is None:
+            return False, _detailed_indexers_generation
+        cached_val, expires_at = mem_entry
+        if now >= expires_at or not isinstance(cached_val, list):
+            _indexer_memory_cache.pop(CACHE_KEY_DETAILED, None)
+            _clear_detailed_derived_state_locked()
+            return False, _detailed_indexers_generation
+        if len(indexers) != len(cached_val):
+            return False, _detailed_indexers_generation
+        matches = all(a is b for a, b in zip(indexers, cached_val, strict=True))
+        return matches, _detailed_indexers_generation
 
 
 def _resolve_cache_dir(settings: Settings | None = None) -> str:

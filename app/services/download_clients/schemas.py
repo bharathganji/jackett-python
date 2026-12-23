@@ -14,6 +14,7 @@ from app.services.download_clients.state import (
     DownloadTorrentTrackerItem,
     _ClientSessionKey,
     _ConfiguredClient,
+    _LabelsFlight,
     _QbSessionState,
     _QbSyncFlight,
     _SyncFlight,
@@ -42,6 +43,7 @@ TorrentFilePriority = Literal[0, 1, 6, 7]
 __all__ = [
     "_ClientSessionKey",
     "_ConfiguredClient",
+    "_LabelsFlight",
     "_QbSessionState",
     "_QbSyncFlight",
     "_SyncFlight",

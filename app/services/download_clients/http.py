@@ -66,11 +66,12 @@ def init_download_http_client(
 def _collect_and_clear_sync_flights(sessions: Mapping[Any, Any]) -> list[asyncio.Task[Any]]:
     tasks: list[asyncio.Task[Any]] = []
     for state in sessions.values():
-        flight = state.sync_flight
-        if flight is not None:
-            state.sync_flight = None
-            if not flight.task.done():
-                tasks.append(flight.task)
+        for attr in ("sync_flight", "labels_flight"):
+            flight = getattr(state, attr, None)
+            if flight is not None:
+                setattr(state, attr, None)
+                if not flight.task.done():
+                    tasks.append(flight.task)
     return tasks
 
 

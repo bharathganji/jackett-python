@@ -22,6 +22,7 @@ _TR_JSON_ENCODE_OFFLOAD_MIN_ITEMS = JSON_ENCODE_OFFLOAD_MIN_ITEMS
 _TRANSMISSION_SESSION_TELEMETRY_TTL_SECONDS = 20.0
 _TRANSMISSION_DELTA_MAX_AGE_SECONDS = 45.0
 _TRANSMISSION_FULL_RESYNC_INTERVAL_SECONDS = 300.0
+_TRANSMISSION_LABELS_CACHE_TTL_SECONDS = 30.0
 
 
 def _should_force_tr_full_sync(state: _TransmissionSessionState, poll_started_at: float) -> bool:
@@ -64,6 +65,21 @@ async def _decode_tr_sync_body(response: httpx.Response) -> dict[str, Any] | Non
     return body
 
 
+def _derive_sorted_labels_from_normalized(
+    normalized_map: dict[str, dict[str, Any]],
+) -> list[str]:
+    labels: set[str] = set()
+    for entry in normalized_map.values():
+        raw_tags = entry.get("tags")
+        if isinstance(raw_tags, list):
+            for tag in raw_tags:
+                if isinstance(tag, str):
+                    cleaned = tag.strip()
+                    if cleaned:
+                        labels.add(cleaned)
+    return sorted(labels)
+
+
 def _build_full_tr_sync_maps(
     raw_torrents: list[Any],
 ) -> tuple[dict[int, str], dict[str, dict[str, Any]]]:
@@ -83,6 +99,13 @@ def _build_full_tr_sync_maps(
     return id_to_hash, normalized_map
 
 
+def _build_full_tr_sync_maps_with_labels(
+    raw_torrents: list[Any],
+) -> tuple[dict[int, str], dict[str, dict[str, Any]], list[str]]:
+    id_to_hash, normalized_map = _build_full_tr_sync_maps(raw_torrents)
+    return id_to_hash, normalized_map, _derive_sorted_labels_from_normalized(normalized_map)
+
+
 async def _apply_tr_full_snapshot(
     state: _TransmissionSessionState,
     raw_torrents: list[Any],
@@ -92,9 +115,11 @@ async def _apply_tr_full_snapshot(
     synced_at: float | None = None,
 ) -> None:
     if offload or len(raw_torrents) >= _TR_SYNC_NORMALIZE_OFFLOAD_MIN_ITEMS:
-        id_to_hash, normalized_map = await asyncio.to_thread(_build_full_tr_sync_maps, raw_torrents)
+        id_to_hash, normalized_map, sorted_labels = await asyncio.to_thread(
+            _build_full_tr_sync_maps_with_labels, raw_torrents
+        )
     else:
-        id_to_hash, normalized_map = _build_full_tr_sync_maps(raw_torrents)
+        id_to_hash, normalized_map, sorted_labels = _build_full_tr_sync_maps_with_labels(raw_torrents)
 
     ts = synced_at if synced_at is not None else time.monotonic()
     state.sync_id_to_hash = id_to_hash
@@ -104,6 +129,8 @@ async def _apply_tr_full_snapshot(
     state.sync_session_id = state.session_id
     state.sync_last_updated_at = ts
     state.sync_last_full_at = ts
+    state.cached_labels = sorted_labels
+    state.labels_cached_until = ts + _TRANSMISSION_LABELS_CACHE_TTL_SECONDS
     state.invalidate_sync_response_cache()
 
 
@@ -164,7 +191,11 @@ async def _apply_tr_delta(
     if telemetry != state.sync_telemetry:
         state.sync_telemetry = dict(telemetry)
         changed = True
-    state.sync_last_updated_at = synced_at if synced_at is not None else time.monotonic()
+    ts = synced_at if synced_at is not None else time.monotonic()
+    state.sync_last_updated_at = ts
+    if changed or state.labels_cached_until <= 0.0:
+        state.cached_labels = _derive_sorted_labels_from_normalized(state.sync_normalized_torrents)
+    state.labels_cached_until = ts + _TRANSMISSION_LABELS_CACHE_TTL_SECONDS
     if changed:
         state.invalidate_sync_response_cache()
 

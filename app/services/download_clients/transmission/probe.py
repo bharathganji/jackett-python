@@ -1,5 +1,8 @@
+import asyncio
+import json
 import logging
 import time
+from collections.abc import Callable, Coroutine
 from typing import Any
 
 import httpx
@@ -15,17 +18,97 @@ from app.services.download_clients.schemas import (
     _TRANSMISSION_LABELS_MIN_RPC,
     DownloadClientInfo,
     _ConfiguredClient,
+    _LabelsFlight,
     _TransmissionSessionState,
 )
+from app.services.download_clients.sync_common import (
+    SYNC_JSON_OFFLOAD_MIN_BYTES,
+    run_bytes_offload,
+)
 from app.services.download_clients.transmission.rpc import _transmission_rpc_call_shared
+from app.services.download_clients.transmission.sync_state import (
+    _TRANSMISSION_LABELS_CACHE_TTL_SECONDS,
+    _derive_sorted_labels_from_normalized,
+)
 from app.services.download_helpers import safe_non_negative_int
 
 logger = logging.getLogger(__name__)
 
-_TRANSMISSION_LABELS_CACHE_TTL_SECONDS = 30.0
+
+def _is_warm_sync_labels_fresh(state: _TransmissionSessionState, now: float) -> bool:
+    return (
+        state.sync_initialized
+        and state.sync_last_updated_at > 0.0
+        and (state.sync_session_id is None or state.sync_session_id == state.session_id)
+        and (now - state.sync_last_updated_at) < _TRANSMISSION_LABELS_CACHE_TTL_SECONDS
+    )
 
 
-async def _transmission_fetch_labels_best_effort(
+def _has_fresh_transmission_labels(state: _TransmissionSessionState, now: float | None = None) -> bool:
+    current = time.monotonic() if now is None else now
+    return current < state.labels_cached_until or _is_warm_sync_labels_fresh(state, current)
+
+
+def _get_fresh_transmission_labels(state: _TransmissionSessionState, now: float | None = None) -> list[str] | None:
+    current = time.monotonic() if now is None else now
+    if current < state.labels_cached_until:
+        return list(state.cached_labels)
+    if _is_warm_sync_labels_fresh(state, current):
+        sorted_labels = _derive_sorted_labels_from_normalized(state.sync_normalized_torrents)
+        state.cached_labels = sorted_labels
+        state.labels_cached_until = state.sync_last_updated_at + _TRANSMISSION_LABELS_CACHE_TTL_SECONDS
+        return list(sorted_labels)
+    return None
+
+
+def _decode_and_extract_transmission_labels(raw_bytes: bytes) -> list[str] | None:
+    body = json.loads(raw_bytes)
+    if not isinstance(body, dict) or body.get("result") != "success":
+        return None
+    raw_args = body.get("arguments")
+    if not isinstance(raw_args, dict):
+        return None
+    torrents = raw_args.get("torrents", [])
+    if not isinstance(torrents, list):
+        return None
+    labels: set[str] = set()
+    for entry in torrents:
+        if isinstance(entry, dict) and isinstance(entry.get("labels"), list):
+            for lbl in entry["labels"]:
+                if isinstance(lbl, str):
+                    cleaned = lbl.strip()
+                    if cleaned:
+                        labels.add(cleaned)
+    return sorted(labels)
+
+
+async def _run_labels_singleflight(
+    state: _TransmissionSessionState,
+    coro_factory: Callable[[], Coroutine[Any, Any, list[str]]],
+    wait_timeout: float,
+) -> list[str]:
+    """Coalesce concurrent Transmission label RPCs on state.labels_flight with timeout, shielding, and last-waiter cancel."""
+    flight = state.labels_flight
+    if flight is None or flight.task.done() or flight.task.cancelling() > 0:
+        task = asyncio.create_task(coro_factory())
+        flight = _LabelsFlight(task=task, waiters=0)
+        state.labels_flight = flight
+
+    flight.waiters += 1
+    try:
+        async with asyncio.timeout(wait_timeout):
+            return list(await asyncio.shield(flight.task))
+    finally:
+        flight.waiters -= 1
+        should_cancel = flight.waiters <= 0 and not flight.task.done()
+        if state.labels_flight is flight and (flight.task.done() or flight.waiters <= 0):
+            state.labels_flight = None
+        if should_cancel:
+            flight.task.cancel()
+            await asyncio.gather(flight.task, return_exceptions=True)
+
+
+async def _transmission_fetch_labels_rpc_once(
     client: httpx.AsyncClient,
     cfg: _ConfiguredClient,
     state: _TransmissionSessionState,
@@ -33,8 +116,6 @@ async def _transmission_fetch_labels_best_effort(
     *,
     deadline: float | None = None,
 ) -> list[str]:
-    if time.monotonic() < state.labels_cached_until:
-        return list(state.cached_labels)
     try:
         response = await _transmission_rpc_call_shared(
             client,
@@ -46,22 +127,40 @@ async def _transmission_fetch_labels_best_effort(
         )
         if response.status_code != 200:
             return []
-        body = response.json()
-        if not isinstance(body, dict) or body.get("result") != "success":
+        sorted_labels = await run_bytes_offload(
+            response.content,
+            _decode_and_extract_transmission_labels,
+            min_bytes=SYNC_JSON_OFFLOAD_MIN_BYTES,
+        )
+        if sorted_labels is None:
             return []
-        torrents = body.get("arguments", {}).get("torrents", [])
-        if not isinstance(torrents, list):
-            return []
-        labels: set[str] = set()
-        for entry in torrents:
-            if isinstance(entry, dict) and isinstance(entry.get("labels"), list):
-                for lbl in entry["labels"]:
-                    if isinstance(lbl, str) and lbl.strip():
-                        labels.add(lbl.strip())
-        sorted_labels = sorted(labels)
         state.cached_labels = sorted_labels
         state.labels_cached_until = time.monotonic() + _TRANSMISSION_LABELS_CACHE_TTL_SECONDS
         return list(sorted_labels)
+    except Exception:  # noqa: BLE001
+        return []
+
+
+async def _transmission_fetch_labels_best_effort(
+    client: httpx.AsyncClient,
+    cfg: _ConfiguredClient,
+    state: _TransmissionSessionState,
+    timeout: float,
+    *,
+    deadline: float | None = None,
+) -> list[str]:
+    fresh = _get_fresh_transmission_labels(state)
+    if fresh is not None:
+        return fresh
+    wait_timeout = _remaining_budget(deadline, timeout) if deadline is not None else timeout
+    if wait_timeout is None or wait_timeout <= 0.0:
+        return []
+    try:
+        return await _run_labels_singleflight(
+            state,
+            lambda: _transmission_fetch_labels_rpc_once(client, cfg, state, timeout, deadline=deadline),
+            wait_timeout,
+        )
     except Exception:  # noqa: BLE001
         return []
 
@@ -102,7 +201,7 @@ async def _probe_transmission(cfg: _ConfiguredClient, timeout: float) -> Downloa
                 state.session_id is not None
                 and state.rpc_version is not None
                 and state.rpc_version >= _TRANSMISSION_LABELS_MIN_RPC
-                and time.monotonic() >= state.labels_cached_until
+                and not _has_fresh_transmission_labels(state)
             )
             if warm_parallel:
                 remaining = _remaining_budget(deadline, timeout)

@@ -8,7 +8,6 @@ import httpx
 from app.services.download_clients.http import (
     _acquire_download_http_client,
     _acquire_lock_with_deadline,
-    _decode_json_response,
     _get_qb_session_state,
 )
 from app.services.download_clients.qbittorrent.auth import (
@@ -16,9 +15,15 @@ from app.services.download_clients.qbittorrent.auth import (
     _qb_get_authed,
     _qb_post_authed,
 )
+from app.services.download_clients.qbittorrent.metadata_helpers import (
+    _dispatch_qb_metadata_coros,
+    _update_cached_qb_share_limits,
+)
+from app.services.download_clients.qbittorrent.metadata_helpers import (
+    _resolve_qb_partial_share_limit_groups as _resolve_qb_partial_share_limit_groups,
+)
 from app.services.download_clients.qbittorrent.payload import (
     _build_qb_limit_coroutines,
-    _group_qb_partial_share_limits,
 )
 from app.services.download_clients.schemas import (
     DownloadClientUpstreamError,
@@ -161,8 +166,14 @@ async def _qb_post_metadata_step(
     step_name: str,
     timeout: float,
     deadline: float,
+    *,
+    semaphore: asyncio.Semaphore | None = None,
 ) -> None:
-    response = await _qb_post_authed(client, cfg, state, path, data, timeout, deadline=deadline)
+    if semaphore is not None:
+        async with semaphore:
+            response = await _qb_post_authed(client, cfg, state, path, data, timeout, deadline=deadline)
+    else:
+        response = await _qb_post_authed(client, cfg, state, path, data, timeout, deadline=deadline)
     if response.status_code != 200:
         raise DownloadClientUpstreamError(
             f"qBittorrent rejected {step_name} update (HTTP {response.status_code})",
@@ -173,38 +184,6 @@ async def _qb_post_metadata_step(
 async def _run_chained_steps(steps: list[Coroutine[Any, Any, None]]) -> None:
     for step in steps:
         await step
-
-
-async def _resolve_qb_partial_share_limit_groups(
-    client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
-    hashes: list[str],
-    hashes_param: str,
-    *,
-    ratio_limit: float | None,
-    seeding_time_limit: int | None,
-    timeout: float,
-    deadline: float,
-) -> list[tuple[str, float, int]]:
-    response = await _qb_get_authed(
-        client,
-        cfg,
-        state,
-        "/api/v2/torrents/info",
-        timeout,
-        params={"hashes": hashes_param},
-        deadline=deadline,
-    )
-    if response.status_code != 200:
-        raise DownloadClientUpstreamError(
-            f"qBittorrent returned HTTP {response.status_code} while reading share limits",
-            status_code=502,
-        )
-    raw_torrents = _decode_json_response(response, "Invalid torrent info response from qBittorrent")
-    return _group_qb_partial_share_limits(
-        hashes, raw_torrents, ratio_limit=ratio_limit, seeding_time_limit=seeding_time_limit
-    )
 
 
 def _build_qb_metadata_coroutines(
@@ -224,11 +203,12 @@ def _build_qb_metadata_coroutines(
     timeout: float,
     deadline: float,
     share_limit_groups: list[tuple[str, float, int]] | None = None,
+    semaphore: asyncio.Semaphore | None = None,
 ) -> list[Coroutine[Any, Any, None]]:
     coros: list[Coroutine[Any, Any, None]] = []
 
     def _step(path: str, data: dict[str, str], name: str) -> Coroutine[Any, Any, None]:
-        return _qb_post_metadata_step(client, cfg, state, path, data, name, timeout, deadline)
+        return _qb_post_metadata_step(client, cfg, state, path, data, name, timeout, deadline, semaphore=semaphore)
 
     cat_loc_steps: list[Coroutine[Any, Any, None]] = []
     if category is not None:
@@ -298,9 +278,11 @@ async def _qb_update_metadata(
     download_limit: int | None = None,
     upload_limit: int | None = None,
     timeout: float,
+    concurrency: int = 5,
 ) -> None:
     deadline = time.monotonic() + timeout
     hashes_param = "|".join(hashes)
+    semaphore = asyncio.Semaphore(max(1, concurrency))
     async with _acquire_download_http_client(timeout, client_type="qbittorrent") as client:
         state = _get_qb_session_state(cfg, client)
         if not await _qb_ensure_authenticated(client, cfg, state, timeout, deadline=deadline):
@@ -318,6 +300,7 @@ async def _qb_update_metadata(
                 seeding_time_limit=seeding_time_limit,
                 timeout=timeout,
                 deadline=deadline,
+                semaphore=semaphore,
             )
 
         coros = _build_qb_metadata_coroutines(
@@ -336,12 +319,13 @@ async def _qb_update_metadata(
             timeout=timeout,
             deadline=deadline,
             share_limit_groups=share_limit_groups,
+            semaphore=semaphore,
         )
-        if len(coros) == 1:
-            await coros[0]
-            return
-        if len(coros) > 1:
-            results = await asyncio.gather(*coros, return_exceptions=True)
-            for res in results:
-                if isinstance(res, BaseException):
-                    raise res
+        await _dispatch_qb_metadata_coros(coros)
+        _update_cached_qb_share_limits(
+            state,
+            hashes,
+            ratio_limit=ratio_limit,
+            seeding_time_limit=seeding_time_limit,
+            share_limit_groups=share_limit_groups,
+        )

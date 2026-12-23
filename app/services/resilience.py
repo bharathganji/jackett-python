@@ -49,6 +49,15 @@ class CircuitBreaker:
     def __init__(self, settings: Settings | None = None) -> None:
         self._settings = settings
         self._states: dict[str, _CircuitState] = {}
+        self._generation: int = 0
+
+    @property
+    def generation(self) -> int:
+        return self._generation
+
+    def has_open_circuit(self) -> bool:
+        """Return True when any tracked indexer circuit is currently in the open state."""
+        return any(state.state == "open" for state in self._states.values())
 
     def _current_settings(self) -> Settings:
         return self._settings or get_settings()
@@ -71,6 +80,7 @@ class CircuitBreaker:
             if cooldown_elapsed or force:
                 state.state = "half_open"
                 state.half_open_in_flight = True
+                self._generation += 1
                 return True
             return False
 
@@ -78,6 +88,7 @@ class CircuitBreaker:
         if state.half_open_in_flight:
             return False
         state.half_open_in_flight = True
+        self._generation += 1
         return True
 
     def record_success(self, indexer_id: str) -> None:
@@ -86,6 +97,7 @@ class CircuitBreaker:
         state.opened_at = None
         state.state = "closed"
         state.half_open_in_flight = False
+        self._generation += 1
 
     def record_failure(self, indexer_id: str) -> None:
         state = self._get_or_create(indexer_id)
@@ -95,6 +107,7 @@ class CircuitBreaker:
         if state.state == "half_open" or state.consecutive_failures >= threshold:
             state.state = "open"
             state.opened_at = time.monotonic()
+        self._generation += 1
 
     def release_probe(self, indexer_id: str) -> None:
         """Release an in-flight half-open probe slot without recording a failure."""
@@ -105,6 +118,7 @@ class CircuitBreaker:
                 cooldown = self._current_settings().CIRCUIT_BREAKER_COOLDOWN_SECONDS
                 if (time.monotonic() - state.opened_at) < cooldown:
                     state.state = "open"
+            self._generation += 1
 
     def get_state(self, indexer_id: str) -> str:
         state = self._states.get(indexer_id)
@@ -140,6 +154,7 @@ class CircuitBreaker:
 
     def reset(self) -> None:
         self._states.clear()
+        self._generation += 1
 
 
 circuit_breaker = CircuitBreaker()
