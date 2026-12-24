@@ -1,6 +1,9 @@
 import asyncio
 import gzip
+import json
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 from fastapi import Request, Response
 
@@ -22,13 +25,86 @@ class _CachedIndexersHttpSnapshot:
     gzip_level: int | None = None
 
 
+@dataclass
+class _CachedBaseIndexersPayload:
+    cache_generation: int
+    base_items: tuple[dict[str, Any], ...]
+
+
 _cached_indexers_http_snapshot: _CachedIndexersHttpSnapshot | None = None
+_cached_base_indexers_payload: _CachedBaseIndexersPayload | None = None
 
 
 def reset_indexers_http_cache() -> None:
-    """Clear the derived GET /indexers serialized HTTP payload cache (for tests)."""
-    global _cached_indexers_http_snapshot
+    """Clear the derived GET /indexers HTTP snapshot and base payload caches (for tests)."""
+    global _cached_indexers_http_snapshot, _cached_base_indexers_payload
     _cached_indexers_http_snapshot = None
+    _cached_base_indexers_payload = None
+
+
+def _get_or_build_base_indexers_payload(
+    detailed_indexers: list[DetailedIndexer],
+    cache_gen: int,
+    build_base_items_fn: Callable[[list[DetailedIndexer]], list[dict[str, Any]]],
+) -> tuple[dict[str, Any], ...]:
+    global _cached_base_indexers_payload
+
+    cached_base = _cached_base_indexers_payload
+    if cached_base is not None and cached_base.cache_generation == cache_gen:
+        return cached_base.base_items
+
+    base_items = tuple(build_base_items_fn(detailed_indexers))
+    _cached_base_indexers_payload = _CachedBaseIndexersPayload(
+        cache_generation=cache_gen,
+        base_items=base_items,
+    )
+    return base_items
+
+
+def _encode_indexers_from_base_items(
+    base_items: tuple[dict[str, Any], ...],
+    active_cb: CircuitBreaker,
+) -> bytes:
+    enriched_indexers: list[dict[str, Any]] = []
+    for base_item in base_items:
+        merged = dict(base_item)
+        status = active_cb.get_status(str(base_item["id"]))
+        for key, value in status.items():
+            if value is None:
+                merged.pop(key, None)
+            else:
+                merged[key] = value
+        enriched_indexers.append(merged)
+    payload = {
+        "indexers": enriched_indexers,
+        "total": len(enriched_indexers),
+    }
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def _serialize_indexers_payload(
+    detailed_indexers: list[DetailedIndexer],
+    active_cb: CircuitBreaker,
+    *,
+    cache_matches: bool,
+    cache_gen: int,
+    serialize_fn: object,
+    build_base_items_fn: Callable[[list[DetailedIndexer]], list[dict[str, Any]]] | None,
+) -> bytes:
+    if cache_matches and build_base_items_fn is not None:
+        base_items = _get_or_build_base_indexers_payload(
+            detailed_indexers,
+            cache_gen,
+            build_base_items_fn,
+        )
+        return _encode_indexers_from_base_items(base_items, active_cb)
+
+    if not callable(serialize_fn):
+        raise TypeError("serialize_fn must be callable")
+    json_bytes = serialize_fn(detailed_indexers, active_cb)
+    if not isinstance(json_bytes, bytes):
+        raise TypeError("serialize_fn must return UTF-8 JSON bytes")
+    return json_bytes
 
 
 async def _compress_indexers_json(
@@ -49,12 +125,14 @@ async def build_indexers_http_response(
     settings: Settings,
     *,
     serialize_fn: object,
+    build_base_items_fn: Callable[[list[DetailedIndexer]], list[dict[str, Any]]] | None = None,
 ) -> Response:
     """
     Build the GET /indexers HTTP response with cached pre-validated JSON bytes,
     lazily compressed gzip bytes, strong ETag, and RFC 9110 If-None-Match / 304 support.
-    Bypasses the payload cache while any circuit breaker is in the open state or when
-    detailed_indexers does not match the current in-memory cache snapshot.
+    Reuses cached pre-validated base indexer dicts keyed by catalog cache_generation on
+    snapshot misses and while any circuit breaker is open, falling back to direct
+    serialization when detailed_indexers does not match the current in-memory cache snapshot.
     """
     global _cached_indexers_http_snapshot
 
@@ -74,11 +152,14 @@ async def build_indexers_http_response(
         json_bytes = snapshot.json_bytes
         etag = snapshot.etag
     else:
-        if not callable(serialize_fn):
-            raise TypeError("serialize_fn must be callable")
-        json_bytes = serialize_fn(detailed_indexers, active_cb)
-        if not isinstance(json_bytes, bytes):
-            raise TypeError("serialize_fn must return UTF-8 JSON bytes")
+        json_bytes = _serialize_indexers_payload(
+            detailed_indexers,
+            active_cb,
+            cache_matches=cache_matches,
+            cache_gen=cache_gen,
+            serialize_fn=serialize_fn,
+            build_base_items_fn=build_base_items_fn,
+        )
         etag = compute_strong_etag(json_bytes)
         if cacheable:
             snapshot = _CachedIndexersHttpSnapshot(
