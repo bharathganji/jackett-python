@@ -30,6 +30,7 @@ from app.api.streaming import (
     single_indexer_event_generator,
 )
 from app.config import Settings
+from app.services.cache import DetailedIndexer
 from app.services.jackett_client import JackettAuthError, test_jackett_indexer
 from app.services.resilience import CircuitBreaker, circuit_breaker
 
@@ -72,6 +73,27 @@ class IndexerTestResponse(BaseModel):
     circuit_state: str
     cooldown_remaining_s: float
     consecutive_failures: int
+
+
+_DEFAULT_CIRCUIT_STATUS: dict[str, Any] = {
+    "circuit_state": "closed",
+    "cooldown_remaining_s": 0.0,
+    "consecutive_failures": 0,
+}
+
+
+def _build_validated_base_indexers_payload(
+    detailed_indexers: list[DetailedIndexer],
+) -> list[dict[str, Any]]:
+    return [
+        IndexerStatusItem.model_validate(
+            {
+                **indexer,
+                **_DEFAULT_CIRCUIT_STATUS,
+            }
+        ).model_dump(mode="json", exclude_none=True)
+        for indexer in detailed_indexers
+    ]
 
 
 def _serialize_indexers_response_json(
@@ -228,6 +250,7 @@ def build_router() -> APIRouter:
                 request,
                 settings,
                 serialize_fn=_serialize_indexers_response_json,
+                build_base_items_fn=_build_validated_base_indexers_payload,
             )
         except HTTPException:
             raise

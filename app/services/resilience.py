@@ -92,7 +92,14 @@ class CircuitBreaker:
         return True
 
     def record_success(self, indexer_id: str) -> None:
-        state = self._get_or_create(indexer_id)
+        state = self._states.get(indexer_id)
+        if state is None or (
+            state.state == "closed"
+            and state.consecutive_failures == 0
+            and state.opened_at is None
+            and not state.half_open_in_flight
+        ):
+            return
         state.consecutive_failures = 0
         state.opened_at = None
         state.state = "closed"

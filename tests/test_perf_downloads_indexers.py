@@ -11,8 +11,9 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from app.api import create_app
+from app.api import indexers_http as indexers_http_module
 from app.api.indexers_http import reset_indexers_http_cache
-from app.api.routes import IndexerStatusItem
+from app.api.routes import IndexerStatusItem, _serialize_indexers_response_json
 from app.config import get_settings, reset_settings_cache
 from app.services.cache import (
     DetailedIndexer,
@@ -836,3 +837,261 @@ def test_get_indexers_offloads_large_gzip_to_thread(monkeypatch: pytest.MonkeyPa
         assert r.json()["total"] == 120
 
     assert gzip.compress in to_thread_fns
+
+
+def test_circuit_breaker_healthy_record_success_preserves_generation_and_http_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GZIP_ENABLED", "true")
+    monkeypatch.setenv("GZIP_MIN_BYTES", "100")
+    reset_settings_cache()
+    reset_indexers_http_cache()
+
+    indexers = _sample_detailed_indexers(15)
+    set_detailed_configured_indexers_in_cache(indexers)
+
+    validate_calls = 0
+    real_validate = IndexerStatusItem.model_validate
+
+    def spy_validate(obj: Any, *args: Any, **kwargs: Any) -> IndexerStatusItem:
+        nonlocal validate_calls
+        validate_calls += 1
+        return real_validate(obj, *args, **kwargs)
+
+    gzip_calls = 0
+    real_gzip = gzip.compress
+
+    def spy_gzip(data: bytes, *args: Any, **kwargs: Any) -> bytes:
+        nonlocal gzip_calls
+        gzip_calls += 1
+        return real_gzip(data, *args, **kwargs)
+
+    local_app = create_app()
+    with TestClient(local_app) as client:
+        cb = local_app.state.app_state.circuit_breaker
+        with (
+            patch.object(IndexerStatusItem, "model_validate", side_effect=spy_validate),
+            patch("app.api.indexers_http.gzip.compress", side_effect=spy_gzip),
+        ):
+            r_warmup = client.get("/indexers", headers={**AUTH_HEADERS, "Accept-Encoding": "gzip"})
+            assert r_warmup.status_code == 200
+            etag = r_warmup.headers["etag"]
+            gen_after_warmup = cb.generation
+            assert validate_calls == 15
+            assert gzip_calls == 1
+
+            # Interleaved healthy record_success calls on absent circuits do not create state or bump generation
+            for i in range(10):
+                cb.record_success(f"idx-{i}")
+                assert f"idx-{i}" not in cb._states
+                assert cb.generation == gen_after_warmup
+
+                r = client.get("/indexers", headers={**AUTH_HEADERS, "Accept-Encoding": "gzip"})
+                assert r.status_code == 200
+                assert r.headers["etag"] == etag
+
+            # 100% post-warmup cache hits: no additional validations or gzip compressions
+            assert validate_calls == 15
+            assert gzip_calls == 1
+
+            # Conditional request still returns 304 after healthy searches
+            r_304 = client.get("/indexers", headers={**AUTH_HEADERS, "If-None-Match": etag})
+            assert r_304.status_code == 304
+
+            # After a failure + recovery, the entry exists in clean closed state; further record_success is a no-op
+            cb.record_failure("idx-0")
+            cb.record_success("idx-0")
+            gen_after_recovery = cb.generation
+            r_post_recovery = client.get("/indexers", headers={**AUTH_HEADERS, "Accept-Encoding": "gzip"})
+            assert r_post_recovery.status_code == 200
+            etag_post_recovery = r_post_recovery.headers["etag"]
+            gzip_after_recovery = gzip_calls
+
+            cb.record_success("idx-0")
+            assert cb.generation == gen_after_recovery
+            r_post_noop = client.get("/indexers", headers={**AUTH_HEADERS, "Accept-Encoding": "gzip"})
+            assert r_post_noop.status_code == 200
+            assert r_post_noop.headers["etag"] == etag_post_recovery
+            assert gzip_calls == gzip_after_recovery
+            # Base payload cache was reused across recovery too
+            assert validate_calls == 15
+
+
+def test_circuit_breaker_state_transitions_increment_generation_and_invalidate_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CIRCUIT_BREAKER_FAILURE_THRESHOLD", "2")
+    monkeypatch.setenv("CIRCUIT_BREAKER_COOLDOWN_SECONDS", "30")
+    reset_settings_cache()
+    reset_indexers_http_cache()
+
+    set_detailed_configured_indexers_in_cache(_sample_detailed_indexers(3))
+    now_box = [500.0]
+    monkeypatch.setattr("app.services.resilience.time.monotonic", lambda: now_box[0])
+
+    local_app = create_app()
+    with TestClient(local_app) as client:
+        cb = local_app.state.app_state.circuit_breaker
+        r0 = client.get("/indexers", headers=AUTH_HEADERS)
+        etag0 = r0.headers["etag"]
+        gen0 = cb.generation
+
+        # 1. Failure increments generation and invalidates HTTP snapshot
+        cb.record_failure("idx-0")
+        assert cb.generation == gen0 + 1
+        r1 = client.get("/indexers", headers=AUTH_HEADERS)
+        assert r1.headers["etag"] != etag0
+        assert r1.json()["indexers"][0]["consecutive_failures"] == 1
+
+        # 2. Open transition increments generation
+        gen1 = cb.generation
+        cb.record_failure("idx-0")
+        assert cb.generation == gen1 + 1
+        assert cb.has_open_circuit() is True
+        r_open = client.get("/indexers", headers=AUTH_HEADERS)
+        assert r_open.json()["indexers"][0]["circuit_state"] == "open"
+        assert r_open.json()["indexers"][0]["cooldown_remaining_s"] == 30.0
+
+        # 3. Half-open probe increments generation and invalidates snapshot
+        now_box[0] = 531.0
+        gen_open = cb.generation
+        assert cb.allow_request("idx-0") is True
+        assert cb.generation == gen_open + 1
+        assert cb.has_open_circuit() is False
+        r_half_open = client.get("/indexers", headers=AUTH_HEADERS)
+        etag_half_open = r_half_open.headers["etag"]
+        assert r_half_open.json()["indexers"][0]["circuit_state"] == "half_open"
+
+        # 4. Recovery from half-open probe increments generation and invalidates snapshot immediately
+        gen_half_open = cb.generation
+        cb.record_success("idx-0")
+        assert cb.generation == gen_half_open + 1
+        r_recovered = client.get("/indexers", headers=AUTH_HEADERS)
+        assert r_recovered.headers["etag"] != etag_half_open
+        assert r_recovered.json()["indexers"][0]["circuit_state"] == "closed"
+        assert r_recovered.json()["indexers"][0]["consecutive_failures"] == 0
+
+
+def test_open_circuit_polling_reuses_cached_base_payload_without_mutating(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CIRCUIT_BREAKER_FAILURE_THRESHOLD", "2")
+    monkeypatch.setenv("CIRCUIT_BREAKER_COOLDOWN_SECONDS", "60")
+    reset_settings_cache()
+    reset_indexers_http_cache()
+
+    indexers = _sample_detailed_indexers(20)
+    # Include a None optional field to verify exclude_none=True byte parity
+    indexers[0]["description"] = None
+    set_detailed_configured_indexers_in_cache(indexers)
+
+    now_box = [2000.0]
+    monkeypatch.setattr("app.services.resilience.time.monotonic", lambda: now_box[0])
+
+    validate_calls = 0
+    real_validate = IndexerStatusItem.model_validate
+
+    def spy_validate(obj: Any, *args: Any, **kwargs: Any) -> IndexerStatusItem:
+        nonlocal validate_calls
+        validate_calls += 1
+        return real_validate(obj, *args, **kwargs)
+
+    local_app = create_app()
+    with TestClient(local_app) as client:
+        cb = local_app.state.app_state.circuit_breaker
+        cb.record_failure("idx-0")
+        cb.record_failure("idx-0")
+        assert cb.has_open_circuit() is True
+
+        with patch.object(IndexerStatusItem, "model_validate", side_effect=spy_validate):
+            r1 = client.get("/indexers", headers=AUTH_HEADERS)
+            assert r1.status_code == 200
+            assert r1.json()["indexers"][0]["circuit_state"] == "open"
+            assert r1.json()["indexers"][0]["cooldown_remaining_s"] == 60.0
+            assert "description" not in r1.json()["indexers"][0]
+            assert validate_calls == 20
+
+            # Byte-for-byte parity with direct Pydantic serialization
+            expected_bytes_1 = _serialize_indexers_response_json(indexers, cb)
+            assert r1.content == expected_bytes_1
+            # Reset spy count after direct reference comparison call
+            validate_calls = 20
+
+            # Advance monotonic time and poll again: live cooldown ticks down without re-validating
+            now_box[0] = 2015.0
+            r2 = client.get("/indexers", headers=AUTH_HEADERS)
+            assert r2.status_code == 200
+            assert r2.json()["indexers"][0]["cooldown_remaining_s"] == 45.0
+            assert r2.headers["etag"] != r1.headers["etag"]
+            assert validate_calls == 20
+
+            now_box[0] = 2050.0
+            r3 = client.get("/indexers", headers=AUTH_HEADERS)
+            assert r3.status_code == 200
+            assert r3.json()["indexers"][0]["cooldown_remaining_s"] == 10.0
+            assert validate_calls == 20
+
+            # Cached base dicts must never be mutated in place by open-circuit merges
+            cached_base = indexers_http_module._cached_base_indexers_payload
+            assert cached_base is not None
+            assert cached_base.base_items[0]["circuit_state"] == "closed"
+            assert cached_base.base_items[0]["cooldown_remaining_s"] == 0.0
+            assert cached_base.base_items[0]["consecutive_failures"] == 0
+
+            # New catalog cache generation triggers exactly one validation pass for the new generation
+            updated_indexers = _sample_detailed_indexers(5)
+            set_detailed_configured_indexers_in_cache(updated_indexers)
+            r4 = client.get("/indexers", headers=AUTH_HEADERS)
+            assert r4.status_code == 200
+            assert r4.json()["total"] == 5
+            assert validate_calls == 25
+
+
+def test_non_snapshot_fallback_does_not_pollute_base_cache_and_reset_clears_both_caches() -> None:
+    reset_indexers_http_cache()
+    set_detailed_configured_indexers_in_cache(_sample_detailed_indexers(3))
+
+    validate_calls = 0
+    real_validate = IndexerStatusItem.model_validate
+
+    def spy_validate(obj: Any, *args: Any, **kwargs: Any) -> IndexerStatusItem:
+        nonlocal validate_calls
+        validate_calls += 1
+        return real_validate(obj, *args, **kwargs)
+
+    local_app = create_app()
+    with TestClient(local_app) as client:
+        with patch.object(IndexerStatusItem, "model_validate", side_effect=spy_validate):
+            r1 = client.get("/indexers", headers=AUTH_HEADERS)
+            assert r1.status_code == 200
+            assert r1.json()["total"] == 3
+            assert validate_calls == 3
+
+            cached_base_before = indexers_http_module._cached_base_indexers_payload
+            assert cached_base_before is not None
+            assert len(cached_base_before.base_items) == 3
+
+            # Non-snapshot fallback uses direct validation without polluting the base cache
+            patched_list = _sample_detailed_indexers(4)
+            with patch("app.api.routes.load_detailed_indexers", new=AsyncMock(return_value=patched_list)):
+                r_patched = client.get("/indexers", headers=AUTH_HEADERS)
+            assert r_patched.status_code == 200
+            assert r_patched.json()["total"] == 4
+            assert validate_calls == 7
+            assert indexers_http_module._cached_base_indexers_payload is cached_base_before
+
+            # Real snapshot request still hits both caches without re-validating
+            r_after_patched = client.get("/indexers", headers=AUTH_HEADERS)
+            assert r_after_patched.status_code == 200
+            assert r_after_patched.json()["total"] == 3
+            assert validate_calls == 7
+
+            # reset_indexers_http_cache clears both HTTP snapshot and base payload caches
+            reset_indexers_http_cache()
+            assert indexers_http_module._cached_indexers_http_snapshot is None
+            assert indexers_http_module._cached_base_indexers_payload is None
+
+            r_after_reset = client.get("/indexers", headers=AUTH_HEADERS)
+            assert r_after_reset.status_code == 200
+            assert r_after_reset.json()["total"] == 3
+            assert validate_calls == 10
