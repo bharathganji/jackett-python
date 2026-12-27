@@ -17,8 +17,11 @@ from app.api.indexers import (
     load_detailed_indexers,
     reset_refresh_cooldown,
 )
+from app.api.mcp_server import McpMountProxy, create_mcp_server
 from app.api.middleware import (
     SECURITY_HEADERS,
+    McpAbuseProtectionMiddleware,
+    McpHostOriginMiddleware,
     SecurityHeadersMiddleware,
     SelectiveGZipMiddleware,
     build_cors_config,
@@ -63,6 +66,7 @@ from app.services.jackett_client import (
     init_torznab_xml_pool,
     reset_indexer_test_locks,
 )
+from app.services.mcp_serializer import reset_inspect_token_store
 from app.services.resilience import CircuitBreaker, circuit_breaker, get_indexer_semaphore
 
 __all__ = [
@@ -75,6 +79,8 @@ __all__ = [
     "INDEXER_FETCH_ERROR",
     "INDEXER_ID_PATTERN",
     "MAX_CATEGORY_IDS",
+    "McpAbuseProtectionMiddleware",
+    "McpHostOriginMiddleware",
     "MultipleIndexerSearchRequest",
     "QUERY_REQUIRED_ERROR",
     "SEARCH_ERROR",
@@ -140,13 +146,24 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
     )
     try:
         init_torznab_xml_pool(current_settings)
-        yield
+        mcp_server = getattr(fastapi_app.state, "mcp_server", None)
+        if mcp_server is not None:
+            if getattr(fastapi_app.state, "mcp_lifespan_used", False):
+                mcp_server, mcp_asgi_app = create_mcp_server(fastapi_app)
+                fastapi_app.state.mcp_server = mcp_server
+                fastapi_app.state.mcp_asgi_app = mcp_asgi_app
+            fastapi_app.state.mcp_lifespan_used = True
+            async with mcp_server.session_manager.run():
+                yield
+        else:
+            yield
     finally:
         await close_auth_tasks()
         await asyncio.to_thread(close_torznab_xml_pool)
         await close_download_http_client()
         await close_http_client()
         await asyncio.to_thread(close_cache)
+        reset_inspect_token_store()
         reset_indexer_test_locks()
 
 
@@ -170,18 +187,38 @@ def create_app(
     )
     fastapi_app.state.settings = settings
     fastapi_app.state.circuit_breaker = circuit_breaker_instance
-    fastapi_app.add_middleware(CORSMiddleware, **cors_config)
+    mcp_server, mcp_asgi_app = create_mcp_server(fastapi_app)
+    fastapi_app.state.mcp_server = mcp_server
+    fastapi_app.state.mcp_asgi_app = mcp_asgi_app
+    fastapi_app.state.mcp_lifespan_used = False
+
     fastapi_app.add_middleware(
         SelectiveGZipMiddleware,
         enabled=current_settings.GZIP_ENABLED,
         minimum_size=current_settings.GZIP_MIN_BYTES,
         compresslevel=current_settings.GZIP_COMPRESS_LEVEL,
     )
+    fastapi_app.add_middleware(
+        McpAbuseProtectionMiddleware,
+        rate_limit_rps=current_settings.MCP_RATE_LIMIT_RPS,
+        rate_limit_burst=current_settings.MCP_RATE_LIMIT_BURST,
+        max_concurrent_per_ip=current_settings.MCP_MAX_CONCURRENT_REQUESTS_PER_IP,
+        ip_tracker_max_entries=current_settings.MCP_IP_TRACKER_MAX_ENTRIES,
+        max_request_body_bytes=current_settings.MCP_MAX_REQUEST_BODY_BYTES,
+        trusted_proxy_ips=current_settings.MCP_TRUSTED_PROXY_IPS,
+    )
+    fastapi_app.add_middleware(CORSMiddleware, **cors_config)
+    fastapi_app.add_middleware(
+        McpHostOriginMiddleware,
+        allowed_hosts=current_settings.MCP_ALLOWED_HOSTS,
+        allowed_origins=current_settings.MCP_ALLOWED_ORIGINS,
+    )
     fastapi_app.add_middleware(SecurityHeadersMiddleware)
     fastapi_app.add_exception_handler(DownloadClientConfigError, _handle_download_client_status_error)
     fastapi_app.add_exception_handler(DownloadClientUpstreamError, _handle_download_client_status_error)
     fastapi_app.add_exception_handler(DownloadItemValidationError, _handle_download_item_validation_error)
     fastapi_app.include_router(build_router())
+    fastapi_app.mount("/mcp", McpMountProxy(fastapi_app))
     return fastapi_app
 
 

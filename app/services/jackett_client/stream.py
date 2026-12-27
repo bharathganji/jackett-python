@@ -122,6 +122,75 @@ def _classify_stream_error(
     return True, "Unexpected error fetching from upstream indexer"
 
 
+async def _fetch_indexer_results(
+    indexer_id: str,
+    query: str,
+    jackett_cookie: str,
+    *,
+    client: httpx.AsyncClient | None,
+    categories: list[str] | None,
+    force: bool,
+    structured: StructuredSearchParams | None,
+    capabilities_snapshot: dict[str, IndexerSearchCapabilities] | None,
+    search_deadline: float | None,
+    settings: Settings | None,
+    preframe_sse: bool,
+) -> Sequence[dict[str, Any] | FramedSearchResult]:
+    extra_settings: dict[str, Any] = {"settings": settings} if settings is not None else {}
+    if structured is not None and structured.is_structured:
+        if preframe_sse:
+            return await _fetch_structured_with_fallback(
+                indexer_id,
+                query,
+                jackett_cookie,
+                structured,
+                client=client,
+                categories=categories,
+                capabilities_snapshot=capabilities_snapshot,
+                search_deadline=search_deadline,
+                force=force,
+                preframe_sse=True,
+                **extra_settings,
+            )
+        return await _fetch_structured_with_fallback(
+            indexer_id,
+            query,
+            jackett_cookie,
+            structured,
+            client=client,
+            categories=categories,
+            capabilities_snapshot=capabilities_snapshot,
+            search_deadline=search_deadline,
+            force=force,
+            preframe_sse=False,
+            **extra_settings,
+        )
+    cat_kwargs: dict[str, Any] = {"categories": categories} if categories else {}
+    if preframe_sse:
+        return await _fetch_results_from_jackett(
+            indexer_id,
+            query,
+            jackett_cookie,
+            client=client,
+            search_deadline=search_deadline,
+            force=force,
+            preframe_sse=True,
+            **cat_kwargs,
+            **extra_settings,
+        )
+    return await _fetch_results_from_jackett(
+        indexer_id,
+        query,
+        jackett_cookie,
+        client=client,
+        search_deadline=search_deadline,
+        force=force,
+        preframe_sse=False,
+        **cat_kwargs,
+        **extra_settings,
+    )
+
+
 async def stream_jackett_results_for_indexer(
     indexer_id: str,
     query: str,
@@ -135,6 +204,7 @@ async def stream_jackett_results_for_indexer(
     search_deadline: float | None = None,
     circuit_breaker: CircuitBreaker | None = None,
     settings: Settings | None = None,
+    preframe_sse: bool = True,
 ) -> None:
     """
     Fetch results from a single indexer and put them in the queue as they arrive.
@@ -162,45 +232,19 @@ async def stream_jackett_results_for_indexer(
         return
 
     try:
-        extra_settings: dict[str, Any] = {"settings": settings} if settings is not None else {}
-        results: Sequence[dict[str, Any] | FramedSearchResult]
-        if structured is not None and structured.is_structured:
-            results = await _fetch_structured_with_fallback(
-                indexer_id,
-                query,
-                jackett_cookie,
-                structured,
-                client=client,
-                categories=categories,
-                capabilities_snapshot=capabilities_snapshot,
-                search_deadline=search_deadline,
-                force=force,
-                preframe_sse=True,
-                **extra_settings,
-            )
-        elif categories:
-            results = await _fetch_results_from_jackett(
-                indexer_id,
-                query,
-                jackett_cookie,
-                client=client,
-                categories=categories,
-                search_deadline=search_deadline,
-                force=force,
-                preframe_sse=True,
-                **extra_settings,
-            )
-        else:
-            results = await _fetch_results_from_jackett(
-                indexer_id,
-                query,
-                jackett_cookie,
-                client=client,
-                search_deadline=search_deadline,
-                force=force,
-                preframe_sse=True,
-                **extra_settings,
-            )
+        results = await _fetch_indexer_results(
+            indexer_id,
+            query,
+            jackett_cookie,
+            client=client,
+            categories=categories,
+            force=force,
+            structured=structured,
+            capabilities_snapshot=capabilities_snapshot,
+            search_deadline=search_deadline,
+            settings=settings,
+            preframe_sse=preframe_sse,
+        )
 
         active_cb.record_success(indexer_id)
 

@@ -1,14 +1,17 @@
+import hashlib
+import json
 import logging
 import os
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Iterable
 from typing import Any, NotRequired, TypedDict
 
 from diskcache import Cache
 
 from app.config import Settings, get_settings
-from app.services.torznab import IndexerSearchCapabilities
+from app.services.torznab import IndexerSearchCapabilities, StructuredSearchParams
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +59,9 @@ _indexer_ids_set: frozenset[str] = frozenset()
 _torznab_negative_cache: OrderedDict[tuple[str, str, tuple[str, ...]], float] = OrderedDict()
 # In-memory negative queryless browse cache: (indexer_id, backend, category_scope) -> expires_at_monotonic
 _browse_negative_cache: OrderedDict[tuple[str, str, tuple[str, ...]], float] = OrderedDict()
+# In-memory LRU-bounded TTL cache for normalized public MCP search results: key -> (payload, expires_at_monotonic)
+_search_result_cache: OrderedDict[str, tuple[dict[str, Any], float]] = OrderedDict()
+_SEARCH_CACHE_DISK_PREFIX = "mcp_search_v1:"
 # Stale fallback copy of detailed indexers for transient upstream failures
 _stale_detailed_indexers: list[DetailedIndexer] | None = None
 # Monotonic generation counter incremented whenever detailed indexers cache changes or is evicted
@@ -233,6 +239,7 @@ def reset_cache_state(reset_disk_cache: bool = False) -> None:
         _clear_detailed_derived_state_locked()
         _torznab_negative_cache.clear()
         _browse_negative_cache.clear()
+        _search_result_cache.clear()
         _stale_detailed_indexers = None
         if reset_disk_cache:
             if cache is not _UNSET and cache is not None and hasattr(cache, "close"):
@@ -706,3 +713,135 @@ def clear_jackett_cookie_cache() -> None:
     with _cache_lock:
         _memory_cache.pop(CACHE_KEY_COOKIE, None)
     logger.info("Cleared Jackett cookie from in-memory cache")
+
+
+def _normalize_search_query(query: str) -> str:
+    return " ".join(query.strip().lower().split())
+
+
+def build_search_cache_key(
+    *,
+    query: str,
+    categories: Iterable[str] | None = None,
+    indexer_ids: Iterable[str] | None = None,
+    structured: StructuredSearchParams | None = None,
+    include_mirrors: bool = False,
+) -> str:
+    """Build a deterministic SHA-256 cache key for normalized public MCP search parameters."""
+    normalized_categories = sorted({cat.strip() for cat in (categories or ()) if cat and cat.strip()})
+    normalized_indexers: list[str] | str
+    if indexer_ids is None:
+        normalized_indexers = "*"
+    else:
+        normalized_indexers = sorted({idx.strip().lower() for idx in indexer_ids if idx and idx.strip()})
+
+    structured_payload: dict[str, Any] | None = None
+    if structured is not None and structured.is_structured:
+        structured_payload = {
+            "search_type": structured.search_type,
+            "imdb_id": structured.imdb_id,
+            "tmdb_id": structured.tmdb_id,
+            "tvdb_id": structured.tvdb_id,
+            "season": structured.season,
+            "ep": structured.ep,
+            "year": structured.year,
+        }
+
+    canonical = {
+        "q": _normalize_search_query(query),
+        "cats": normalized_categories,
+        "indexers": normalized_indexers,
+        "structured": structured_payload,
+        "mirrors": bool(include_mirrors),
+    }
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _prune_search_cache_locked(now: float, max_entries: int) -> None:
+    expired_keys = [k for k, (_, exp) in _search_result_cache.items() if now >= exp]
+    for k in expired_keys:
+        _search_result_cache.pop(k, None)
+    while len(_search_result_cache) > max_entries:
+        _search_result_cache.popitem(last=False)
+
+
+def get_search_results_from_cache(
+    cache_key: str,
+    *,
+    settings: Settings | None = None,
+    now: float | None = None,
+) -> dict[str, Any] | None:
+    """
+    Look up cached normalized search results from the LRU-bounded in-memory OrderedDict,
+    falling back to diskcache on miss. Returns None on miss, expiry, or when caching is disabled.
+    """
+    current = settings or get_settings()
+    if current.MCP_SEARCH_CACHE_TTL_SECONDS <= 0.0 or current.MCP_SEARCH_CACHE_MAX_ENTRIES <= 0:
+        return None
+
+    current_time = time.monotonic() if now is None else now
+    with _cache_lock:
+        entry = _search_result_cache.get(cache_key)
+        if entry is not None:
+            payload, expires_at = entry
+            if current_time < expires_at:
+                _search_result_cache.move_to_end(cache_key)
+                return payload
+            _search_result_cache.pop(cache_key, None)
+
+    disk_cache = _get_disk_cache(settings=current)
+    if disk_cache is None:
+        return None
+
+    try:
+        raw_val, remaining_ttl = _read_disk_entry(disk_cache, f"{_SEARCH_CACHE_DISK_PREFIX}{cache_key}")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed reading MCP search cache from diskcache (%s)", type(exc).__name__)
+        return None
+
+    if not isinstance(raw_val, dict) or remaining_ttl is None or remaining_ttl <= 0.0:
+        return None
+
+    bounded_ttl = min(remaining_ttl, current.MCP_SEARCH_CACHE_TTL_SECONDS)
+    with _cache_lock:
+        _search_result_cache[cache_key] = (raw_val, current_time + bounded_ttl)
+        _search_result_cache.move_to_end(cache_key)
+        _prune_search_cache_locked(current_time, current.MCP_SEARCH_CACHE_MAX_ENTRIES)
+    return raw_val
+
+
+def set_search_results_in_cache(
+    cache_key: str,
+    payload: dict[str, Any],
+    *,
+    ttl_seconds: float | None = None,
+    max_entries: int | None = None,
+    settings: Settings | None = None,
+    now: float | None = None,
+) -> None:
+    """Store normalized public search results in the LRU-bounded in-memory cache and optional diskcache."""
+    current = settings or get_settings()
+    effective_ttl = current.MCP_SEARCH_CACHE_TTL_SECONDS if ttl_seconds is None else ttl_seconds
+    effective_max = current.MCP_SEARCH_CACHE_MAX_ENTRIES if max_entries is None else max_entries
+    if effective_ttl <= 0.0 or effective_max <= 0:
+        return
+
+    current_time = time.monotonic() if now is None else now
+    with _cache_lock:
+        _search_result_cache[cache_key] = (payload, current_time + effective_ttl)
+        _search_result_cache.move_to_end(cache_key)
+        _prune_search_cache_locked(current_time, effective_max)
+
+    disk_cache = _get_disk_cache(settings=current)
+    if disk_cache is not None:
+        try:
+            disk_cache.set(f"{_SEARCH_CACHE_DISK_PREFIX}{cache_key}", payload, expire=effective_ttl)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed writing MCP search cache to diskcache (%s)", type(exc).__name__)
+
+
+def clear_search_result_cache() -> None:
+    """Clear all normalized MCP search results from the in-memory cache."""
+    with _cache_lock:
+        _search_result_cache.clear()
