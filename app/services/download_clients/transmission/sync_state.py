@@ -5,7 +5,7 @@ from typing import Any
 
 import httpx
 
-from app.services.download_clients.schemas import _TransmissionSessionState
+from app.services.download_clients.schemas import TransmissionSessionState
 from app.services.download_clients.sync_common import (
     JSON_ENCODE_OFFLOAD_MIN_ITEMS,
     SYNC_JSON_OFFLOAD_MIN_BYTES,
@@ -26,7 +26,7 @@ _TRANSMISSION_FULL_RESYNC_INTERVAL_SECONDS = 300.0
 _TRANSMISSION_LABELS_CACHE_TTL_SECONDS = 30.0
 
 
-def _should_force_tr_full_sync(state: _TransmissionSessionState, poll_started_at: float) -> bool:
+def _should_force_tr_full_sync(state: TransmissionSessionState, poll_started_at: float) -> bool:
     if not state.sync_initialized:
         return True
     if state.sync_session_id is not None and state.session_id != state.sync_session_id:
@@ -151,7 +151,7 @@ def _build_full_tr_sync_maps_with_labels(
 
 
 async def _apply_tr_full_snapshot(
-    state: _TransmissionSessionState,
+    state: TransmissionSessionState,
     raw_torrents: list[Any],
     telemetry: dict[str, Any],
     *,
@@ -183,7 +183,7 @@ async def _apply_tr_full_snapshot(
 
 
 def _commit_tr_delta_maps(
-    state: _TransmissionSessionState,
+    state: TransmissionSessionState,
     id_to_hash: dict[int, str],
     normalized_map: dict[str, dict[str, Any]],
 ) -> tuple[bool, bool]:
@@ -203,7 +203,7 @@ def _commit_tr_delta_maps(
 
 
 def _is_tr_sync_generation_stale(
-    state: _TransmissionSessionState,
+    state: TransmissionSessionState,
     expected_sync_generation: int | None,
 ) -> bool:
     return expected_sync_generation is not None and (
@@ -212,7 +212,7 @@ def _is_tr_sync_generation_stale(
 
 
 async def _merge_tr_delta_entries(
-    state: _TransmissionSessionState,
+    state: TransmissionSessionState,
     raw_torrents: list[Any],
     *,
     offload: bool = False,
@@ -227,7 +227,7 @@ async def _merge_tr_delta_entries(
     return _commit_tr_delta_maps(state, id_to_hash, normalized_map)
 
 
-def _remove_tr_delta_ids(state: _TransmissionSessionState, removed_ids: list[Any]) -> tuple[bool, bool]:
+def _remove_tr_delta_ids(state: TransmissionSessionState, removed_ids: list[Any]) -> tuple[bool, bool]:
     changed = False
     labels_changed = False
     for raw_id in removed_ids:
@@ -247,7 +247,7 @@ def _remove_tr_delta_ids(state: _TransmissionSessionState, removed_ids: list[Any
 
 
 def _finalize_tr_delta_state(
-    state: _TransmissionSessionState,
+    state: TransmissionSessionState,
     telemetry: dict[str, Any],
     *,
     changed: bool,
@@ -267,7 +267,7 @@ def _finalize_tr_delta_state(
 
 
 async def _apply_tr_delta(
-    state: _TransmissionSessionState,
+    state: TransmissionSessionState,
     raw_torrents: list[Any],
     removed_ids: list[Any] | None,
     telemetry: dict[str, Any],
@@ -307,7 +307,7 @@ async def _apply_tr_delta(
 
 
 async def _ensure_cached_tr_sync_json(
-    state: _TransmissionSessionState,
+    state: TransmissionSessionState,
     client_id: str,
     torrents: list[dict[str, Any]],
     telemetry: dict[str, Any],

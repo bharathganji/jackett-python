@@ -5,25 +5,25 @@ from typing import Any
 import httpx
 
 from app.services.download_clients.http import (
-    _acquire_download_http_client,
-    _decode_json_response,
-    _get_qb_session_state,
-    _run_primary_with_telemetry,
+    acquire_download_http_client,
+    decode_json_response,
+    get_qb_session_state,
+    run_primary_with_telemetry,
 )
 from app.services.download_clients.qbittorrent.auth import (
     _qb_ensure_authenticated,
     _qb_get_authed,
 )
 from app.services.download_clients.schemas import (
+    ConfiguredClient,
     DownloadClientUpstreamError,
     DownloadTorrentDiagnosticsResponse,
     DownloadTorrentTrackerItem,
-    _ConfiguredClient,
-    _QbSessionState,
+    QbSessionState,
 )
 from app.services.download_helpers import (
-    _safe_optional_str,
     safe_non_negative_int,
+    safe_optional_str,
     sanitize_tracker_url,
 )
 
@@ -55,7 +55,7 @@ def _normalize_qb_trackers(raw_trackers: object) -> list[DownloadTorrentTrackerI
                 url=url,
                 tier=tier,
                 status=_QB_TRACKER_STATUS_MAP.get(status_code, "unknown"),
-                message=_safe_optional_str(entry.get("msg")),
+                message=safe_optional_str(entry.get("msg")),
                 num_seeds=safe_non_negative_int(entry.get("num_seeds")),
                 num_leeches=safe_non_negative_int(entry.get("num_leeches")),
                 num_peers=safe_non_negative_int(entry.get("num_peers")),
@@ -67,8 +67,8 @@ def _normalize_qb_trackers(raw_trackers: object) -> list[DownloadTorrentTrackerI
 
 async def _qb_fetch_torrent_info_best_effort(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
+    cfg: ConfiguredClient,
+    state: QbSessionState,
     info_hash: str,
     timeout: float,
     *,
@@ -114,18 +114,18 @@ def _summarize_qb_swarm(
     return peers_connected, None, None, num_seeds, num_leeches, None
 
 
-async def _qb_get_torrent_diagnostics(
-    cfg: _ConfiguredClient,
+async def qb_get_torrent_diagnostics(
+    cfg: ConfiguredClient,
     info_hash: str,
     timeout: float,
 ) -> DownloadTorrentDiagnosticsResponse:
     deadline = time.monotonic() + timeout
-    async with _acquire_download_http_client(timeout, client_type="qbittorrent") as client:
-        state = _get_qb_session_state(cfg, client)
+    async with acquire_download_http_client(timeout, client_type="qbittorrent") as client:
+        state = get_qb_session_state(cfg, client)
         if not await _qb_ensure_authenticated(client, cfg, state, timeout, deadline=deadline):
             raise DownloadClientUpstreamError("Failed to authenticate with qBittorrent", status_code=502)
 
-        response, (info_entry,) = await _run_primary_with_telemetry(
+        response, (info_entry,) = await run_primary_with_telemetry(
             _qb_get_authed(
                 client,
                 cfg,
@@ -145,7 +145,7 @@ async def _qb_get_torrent_diagnostics(
                 f"qBittorrent returned HTTP {response.status_code} while fetching torrent trackers",
                 status_code=502,
             )
-        raw_trackers = _decode_json_response(response, "Invalid tracker list response from qBittorrent")
+        raw_trackers = decode_json_response(response, "Invalid tracker list response from qBittorrent")
         trackers = _normalize_qb_trackers(raw_trackers)
         peers_connected, peers_sending, peers_getting, num_seeds, num_leeches, seeding_time = _summarize_qb_swarm(
             trackers, info_entry

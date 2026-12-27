@@ -6,7 +6,6 @@ from typing import Any
 import pytest
 
 from app.config import Settings
-from app.services import mcp_search as mcp_search_module
 from app.services.cache import (
     build_search_cache_key,
     get_search_results_from_cache,
@@ -15,6 +14,7 @@ from app.services.cache import (
 )
 from app.services.http_client import sanitize_error_text
 from app.services.mcp_search import mcp_inspect_torrent, mcp_search_torrents
+from app.services.mcp_search import search as mcp_search_module
 from app.services.mcp_serializer import (
     issue_inspect_token,
     reset_inspect_token_store,
@@ -89,7 +89,8 @@ def test_inspect_token_store_ttl_expiry_and_lru_eviction() -> None:
 
     tok1 = issue_inspect_token(f"{TEST_JACKETT_URL}/dl/idx/?id=1", settings=settings, now=10.0)
     tok2 = issue_inspect_token(f"{TEST_JACKETT_URL}/dl/idx/?id=2", settings=settings, now=20.0)
-    assert tok1 is not None and tok2 is not None
+    assert tok1 is not None
+    assert tok2 is not None
 
     # Touch tok1 so tok2 becomes LRU
     assert resolve_inspect_token(tok1, now=25.0) == f"{TEST_JACKETT_URL}/dl/idx/?id=1"
@@ -141,9 +142,10 @@ def test_sanitize_error_text_redacts_jackett_apikey_and_all_service_secrets() ->
 
 
 def test_normalized_search_cache_key_ttl_lru_and_reset(monkeypatch: pytest.MonkeyPatch) -> None:
-    from app.services import cache as cache_module
 
-    monkeypatch.setattr(cache_module, "cache", None)
+    from app.services.cache import state as cache_state
+
+    monkeypatch.setattr(cache_state, "cache", None)
 
     key_a = build_search_cache_key(
         query="  Dune   Part  Two ",
@@ -225,7 +227,7 @@ async def test_mcp_search_enforces_indexer_cap_limit_cap_and_circuit_breaker(mon
         await result_queue.put({"type": "indexer_complete", "indexer_id": indexer_id, "data": None})
 
     monkeypatch.setattr(mcp_search_module, "ensure_jackett_auth_and_indexers", fake_ensure_auth)
-    monkeypatch.setattr("app.api.streaming.stream_jackett_results_for_indexer", fake_stream)
+    monkeypatch.setattr("app.api.streaming.queue.stream_jackett_results_for_indexer", fake_stream)
 
     # Exceeding MCP_SEARCH_MAX_LIMIT is rejected
     with pytest.raises(ValueError, match="limit must be between"):

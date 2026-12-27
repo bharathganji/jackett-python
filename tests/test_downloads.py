@@ -1,7 +1,7 @@
 import asyncio
 import base64
 import json
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator
 from typing import Any
 from unittest.mock import patch
 from urllib.parse import parse_qs
@@ -11,7 +11,6 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from app.api import app
 from app.config import Settings, reset_settings_cache
 from app.services.download_clients import (
     DownloadClientConfigError,
@@ -19,7 +18,7 @@ from app.services.download_clients import (
     reset_download_client_state,
 )
 from app.services.download_clients.qbittorrent.auth import _qb_login
-from app.services.download_clients.schemas import _ConfiguredClient
+from app.services.download_clients.schemas import ConfiguredClient
 from app.services.download_clients.transmission.rpc import _transmission_rpc_call
 from app.services.http_client import close_http_client, get_http_client, init_http_client
 from app.services.torrent_proxy import (
@@ -43,15 +42,6 @@ from tests.conftest import mock_async_client as _mock_async_client
 AUTH_HEADERS = {"Authorization": f"Bearer {TEST_APP_AUTH_TOKEN}"}
 SAMPLE_TORRENT_BYTES = b"d8:announce24:https://tracker.test/ann4:infod4:name4:testee"
 SAMPLE_MAGNET = "magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01"
-
-
-@pytest.fixture
-def client() -> Iterator[TestClient]:
-    from app.services.download_clients import http as dc_http
-
-    with TestClient(app) as test_client:
-        dc_http._download_http_clients.clear()
-        yield test_client
 
 
 # ---------------------------------------------------------------------------
@@ -84,7 +74,7 @@ def test_validate_jackett_torrent_url_accepts_matching_origin_and_default_port()
 
 
 @pytest.mark.parametrize(
-    "bad_url,jackett_url",
+    ("bad_url", "jackett_url"),
     [
         ("http://jackett.test/dl/1", "https://jackett.test"),  # scheme mismatch
         ("https://evil.test/dl/1", "https://jackett.test"),  # host mismatch
@@ -615,7 +605,7 @@ def test_validate_jackett_torrent_url_supports_subpath_base_urls() -> None:
 
 
 @pytest.mark.parametrize(
-    "bad_url,jackett_url",
+    ("bad_url", "jackett_url"),
     [
         ("https://jackett.test/api/v2.0/server/config", "https://jackett.test"),
         ("https://jackett.test/UI/Dashboard", "https://jackett.test"),
@@ -794,7 +784,7 @@ def test_validate_bencoded_torrent_accepts_complex_valid_torrent() -> None:
 
 
 @pytest.mark.parametrize(
-    "content_type,body",
+    ("content_type", "body"),
     [
         ("text/html; charset=utf-8", SAMPLE_TORRENT_BYTES),
         ("application/json", b'{"secret":"value"}'),
@@ -1508,7 +1498,7 @@ async def test_download_clients_reject_remote_plaintext_http_urls_with_zero_outb
     assert outbound_requests == []
 
     # Defense-in-depth: direct internal calls with credentials also refuse insecure URLs
-    insecure_qb = _ConfiguredClient(
+    insecure_qb = ConfiguredClient(
         id="qbittorrent",
         type="qbittorrent",
         name="qBittorrent",
@@ -1522,7 +1512,7 @@ async def test_download_clients_reject_remote_plaintext_http_urls_with_zero_outb
         supports_tags=True,
         supports_paused=True,
     )
-    insecure_tr = _ConfiguredClient(
+    insecure_tr = ConfiguredClient(
         id="transmission",
         type="transmission",
         name="Transmission",
@@ -1828,7 +1818,7 @@ def test_qbittorrent_send_uses_filtered_hashes_and_deduplicates_within_batch(
 
 
 @pytest.mark.parametrize(
-    "bad_url,jackett_url",
+    ("bad_url", "jackett_url"),
     [
         ("https://jackett.test/dl/tracker;param/../../api/v2.0/server/config", "https://jackett.test"),
         ("https://jackett.test/dl/tracker;/../api/v2.0/indexers", "https://jackett.test"),

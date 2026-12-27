@@ -6,10 +6,10 @@ from typing import Any
 import httpx
 
 from app.services.download_clients.http import (
-    _acquire_lock_with_deadline,
-    _require_budget,
+    acquire_lock_with_deadline,
+    require_budget,
 )
-from app.services.download_clients.schemas import _ConfiguredClient, _QbSessionState
+from app.services.download_clients.schemas import ConfiguredClient, QbSessionState
 from app.services.http_client import is_secure_url
 
 logger = logging.getLogger(__name__)
@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 async def _qb_login(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
+    cfg: ConfiguredClient,
     *,
     timeout: float | None = None,
 ) -> bool:
@@ -46,8 +46,8 @@ async def _qb_login(
 
 async def _qb_ensure_authenticated(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
+    cfg: ConfiguredClient,
+    state: QbSessionState,
     timeout: float,
     *,
     deadline: float,
@@ -56,10 +56,10 @@ async def _qb_ensure_authenticated(
         return True
     if state.authenticated:
         return True
-    async with _acquire_lock_with_deadline(state.lock, deadline, timeout):
+    async with acquire_lock_with_deadline(state.lock, deadline, timeout):
         if state.authenticated:
             return True
-        step_timeout = _require_budget(deadline, timeout)
+        step_timeout = require_budget(deadline, timeout)
         ok = await _qb_login(client, cfg, timeout=step_timeout)
         state.authenticated = ok
         if ok:
@@ -69,8 +69,8 @@ async def _qb_ensure_authenticated(
 
 async def _qb_reauthenticate(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
+    cfg: ConfiguredClient,
+    state: QbSessionState,
     failed_generation: int,
     timeout: float,
     *,
@@ -78,11 +78,11 @@ async def _qb_reauthenticate(
 ) -> bool:
     if not cfg.username and not cfg.password:
         return False
-    async with _acquire_lock_with_deadline(state.lock, deadline, timeout):
+    async with acquire_lock_with_deadline(state.lock, deadline, timeout):
         if state.authenticated and state.generation != failed_generation:
             return True
         state.authenticated = False
-        step_timeout = _require_budget(deadline, timeout)
+        step_timeout = require_budget(deadline, timeout)
         ok = await _qb_login(client, cfg, timeout=step_timeout)
         state.authenticated = ok
         if ok:
@@ -99,7 +99,7 @@ async def _qb_get_once(
     timeout: float,
     deadline: float | None,
 ) -> httpx.Response:
-    step_timeout = _require_budget(deadline, timeout) if deadline is not None else timeout
+    step_timeout = require_budget(deadline, timeout) if deadline is not None else timeout
     async with asyncio.timeout(step_timeout):
         return await client.get(url, params=params, timeout=step_timeout)
 
@@ -112,15 +112,15 @@ async def _qb_post_once(
     timeout: float,
     deadline: float | None,
 ) -> httpx.Response:
-    step_timeout = _require_budget(deadline, timeout) if deadline is not None else timeout
+    step_timeout = require_budget(deadline, timeout) if deadline is not None else timeout
     async with asyncio.timeout(step_timeout):
         return await client.post(url, data=data, files=files, timeout=step_timeout)
 
 
 async def _qb_get_authed(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
+    cfg: ConfiguredClient,
+    state: QbSessionState,
     path: str,
     timeout: float,
     *,
@@ -140,8 +140,8 @@ async def _qb_get_authed(
 
 async def _qb_post_authed(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
+    cfg: ConfiguredClient,
+    state: QbSessionState,
     path: str,
     data: dict[str, str],
     timeout: float,

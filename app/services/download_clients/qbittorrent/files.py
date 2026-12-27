@@ -4,8 +4,8 @@ import time
 from typing import Any
 
 from app.services.download_clients.http import (
-    _acquire_download_http_client,
-    _get_qb_session_state,
+    acquire_download_http_client,
+    get_qb_session_state,
 )
 from app.services.download_clients.qbittorrent.auth import (
     _qb_ensure_authenticated,
@@ -13,11 +13,11 @@ from app.services.download_clients.qbittorrent.auth import (
     _qb_post_authed,
 )
 from app.services.download_clients.schemas import (
+    ConfiguredClient,
     DownloadClientUpstreamError,
     DownloadItemValidationError,
     DownloadTorrentFileItem,
     TorrentFilePriority,
-    _ConfiguredClient,
 )
 from app.services.download_clients.sync_common import (
     FILES_JSON_OFFLOAD_MIN_BYTES,
@@ -67,10 +67,6 @@ def _normalize_qb_torrent_files_dicts(raw_files: object) -> list[dict[str, Any]]
     return normalized
 
 
-def _normalize_qb_torrent_files(raw_files: object) -> list[DownloadTorrentFileItem]:
-    return [DownloadTorrentFileItem(**entry) for entry in _normalize_qb_torrent_files_dicts(raw_files)]
-
-
 def _decode_and_normalize_qb_files_dicts(raw_bytes: bytes) -> list[dict[str, Any]]:
     try:
         payload = json.loads(raw_bytes)
@@ -85,13 +81,13 @@ def _decode_normalize_encode_qb_files(raw_bytes: bytes, client_id: str, info_has
 
 
 async def _qb_fetch_torrent_files_bytes(
-    cfg: _ConfiguredClient,
+    cfg: ConfiguredClient,
     info_hash: str,
     timeout: float,
 ) -> bytes:
     deadline = time.monotonic() + timeout
-    async with _acquire_download_http_client(timeout, client_type="qbittorrent") as client:
-        state = _get_qb_session_state(cfg, client)
+    async with acquire_download_http_client(timeout, client_type="qbittorrent") as client:
+        state = get_qb_session_state(cfg, client)
         if not await _qb_ensure_authenticated(client, cfg, state, timeout, deadline=deadline):
             raise DownloadClientUpstreamError("Failed to authenticate with qBittorrent", status_code=502)
 
@@ -114,8 +110,8 @@ async def _qb_fetch_torrent_files_bytes(
         return response.content
 
 
-async def _qb_list_torrent_files(
-    cfg: _ConfiguredClient,
+async def qb_list_torrent_files(
+    cfg: ConfiguredClient,
     info_hash: str,
     timeout: float,
 ) -> list[DownloadTorrentFileItem]:
@@ -128,8 +124,8 @@ async def _qb_list_torrent_files(
     return [DownloadTorrentFileItem(**entry) for entry in dicts]
 
 
-async def _qb_list_torrent_files_json(
-    cfg: _ConfiguredClient,
+async def qb_list_torrent_files_json(
+    cfg: ConfiguredClient,
     info_hash: str,
     timeout: float,
 ) -> bytes:
@@ -143,8 +139,8 @@ async def _qb_list_torrent_files_json(
     )
 
 
-async def _qb_set_torrent_file_priorities(
-    cfg: _ConfiguredClient,
+async def qb_set_torrent_file_priorities(
+    cfg: ConfiguredClient,
     info_hash: str,
     file_indices: list[int],
     priority: TorrentFilePriority,
@@ -152,8 +148,8 @@ async def _qb_set_torrent_file_priorities(
 ) -> None:
     deadline = time.monotonic() + timeout
     id_param = "|".join(str(idx) for idx in file_indices)
-    async with _acquire_download_http_client(timeout, client_type="qbittorrent") as client:
-        state = _get_qb_session_state(cfg, client)
+    async with acquire_download_http_client(timeout, client_type="qbittorrent") as client:
+        state = get_qb_session_state(cfg, client)
         if not await _qb_ensure_authenticated(client, cfg, state, timeout, deadline=deadline):
             raise DownloadClientUpstreamError("Failed to authenticate with qBittorrent", status_code=502)
 

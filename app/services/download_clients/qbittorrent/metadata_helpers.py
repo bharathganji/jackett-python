@@ -6,7 +6,7 @@ from typing import Any
 
 import httpx
 
-from app.services.download_clients.http import _cancel_and_await_tasks, _remaining_budget
+from app.services.download_clients.http import cancel_and_await_tasks, remaining_budget
 from app.services.download_clients.qbittorrent.auth import _qb_get_authed
 from app.services.download_clients.qbittorrent.payload import (
     _group_qb_partial_share_limits,
@@ -14,12 +14,12 @@ from app.services.download_clients.qbittorrent.payload import (
     _parse_qb_live_seeding_time_limit,
 )
 from app.services.download_clients.schemas import (
+    ConfiguredClient,
     DownloadClientUpstreamError,
-    _ConfiguredClient,
-    _QbSessionState,
+    QbSessionState,
 )
 from app.services.download_clients.sync_common import decode_json_bytes, encode_torrent_fragment_json
-from app.services.download_helpers import _safe_positive_float, _safe_positive_int
+from app.services.download_helpers import safe_positive_float, safe_positive_int
 
 _QB_METADATA_HASH_CHUNK_SIZE = 25
 _QB_SYNC_SHARE_LIMIT_FRESH_SECONDS = 30.0
@@ -42,7 +42,7 @@ def _is_valid_cached_share_limit_entry(
 
 
 def _extract_warm_share_limit_entries(
-    state: _QbSessionState,
+    state: QbSessionState,
     hashes: list[str],
     *,
     ratio_limit: float | None,
@@ -85,8 +85,8 @@ def _extract_warm_share_limit_entries(
 
 async def _fetch_qb_share_limit_chunk(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
+    cfg: ConfiguredClient,
+    state: QbSessionState,
     chunk: list[str],
     *,
     timeout: float,
@@ -94,7 +94,7 @@ async def _fetch_qb_share_limit_chunk(
     semaphore: asyncio.Semaphore,
 ) -> list[dict[str, Any]]:
     async with semaphore:
-        step_timeout = _remaining_budget(deadline, timeout)
+        step_timeout = remaining_budget(deadline, timeout)
         if step_timeout is None:
             raise TimeoutError("Download client request timed out")
         response = await _qb_get_authed(
@@ -124,8 +124,8 @@ async def _fetch_qb_share_limit_chunk(
 
 async def _fetch_qb_share_limit_chunks(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
+    cfg: ConfiguredClient,
+    state: QbSessionState,
     missing_hashes: list[str],
     *,
     timeout: float,
@@ -156,10 +156,10 @@ async def _fetch_qb_share_limit_chunks(
             for finished in done:
                 exc = finished.exception()
                 if exc is not None:
-                    await _cancel_and_await_tasks(tasks)
+                    await cancel_and_await_tasks(tasks)
                     raise exc
     except BaseException:
-        await _cancel_and_await_tasks(tasks)
+        await cancel_and_await_tasks(tasks)
         raise
 
     fetched: list[dict[str, Any]] = []
@@ -170,8 +170,8 @@ async def _fetch_qb_share_limit_chunks(
 
 async def _resolve_qb_partial_share_limit_groups(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
+    cfg: ConfiguredClient,
+    state: QbSessionState,
     hashes: list[str],
     _hashes_param: str,
     *,
@@ -220,10 +220,10 @@ async def _dispatch_qb_metadata_coros(coros: list[Coroutine[Any, Any, None]]) ->
             for finished in done:
                 exc = finished.exception()
                 if exc is not None:
-                    await _cancel_and_await_tasks(tasks)
+                    await cancel_and_await_tasks(tasks)
                     raise exc
     except BaseException:
-        await _cancel_and_await_tasks(tasks)
+        await cancel_and_await_tasks(tasks)
         raise
 
 
@@ -260,7 +260,7 @@ def _lookup_share_limits_for_entry(
 
 
 def _update_cached_qb_share_limits(
-    state: _QbSessionState,
+    state: QbSessionState,
     hashes: list[str],
     *,
     ratio_limit: float | None,
@@ -290,8 +290,8 @@ def _update_cached_qb_share_limits(
         if limits is None:
             continue
         raw_ratio, raw_seed = limits
-        entry["ratio_limit"] = _safe_positive_float(raw_ratio)
-        entry["seeding_time_limit"] = _safe_positive_int(raw_seed)
+        entry["ratio_limit"] = safe_positive_float(raw_ratio)
+        entry["seeding_time_limit"] = safe_positive_int(raw_seed)
         if state.sync_torrent_json_fragments:
             state.sync_torrent_json_fragments[key] = encode_torrent_fragment_json(entry)
         updated_any = True

@@ -1,33 +1,22 @@
 import logging
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
 
 from app.api.downloads import build_downloads_router
 from app.api.indexers import (
     AuthError,
-    _format_single_line_text,
     ensure_jackett_auth_and_indexers,
+    format_single_line_text,
     load_detailed_indexers,
 )
 from app.api.indexers_http import build_indexers_http_response
+from app.api.routes_search import build_search_router
 from app.api.security import (
-    MultipleIndexerSearchRequest,
-    _validate_and_deduplicate_indexer_ids,
-    _validate_categories,
     _validate_indexer_id,
-    _validate_query,
-    _validate_structured_search_params,
     get_request_settings,
     require_api_auth,
-)
-from app.api.streaming import (
-    create_sse_response,
-    event_generator,
-    multiple_indexers_event_generator,
-    single_indexer_event_generator,
 )
 from app.config import Settings
 from app.services.cache import DetailedIndexer
@@ -133,7 +122,7 @@ async def _handle_test_indexer(
     except AuthError as exc:
         raise HTTPException(
             status_code=502,
-            detail=_format_single_line_text(str(exc), settings=settings) or "Failed to authenticate with Jackett",
+            detail=format_single_line_text(str(exc), settings=settings) or "Failed to authenticate with Jackett",
         ) from exc
 
     if validated_indexer_id not in configured_indexers:
@@ -161,7 +150,7 @@ async def _handle_test_indexer(
     elif should_record_failure:
         active_cb.record_failure(validated_indexer_id)
 
-    safe_error = _format_single_line_text(error_msg, settings=settings) if error_msg else None
+    safe_error = format_single_line_text(error_msg, settings=settings) if error_msg else None
     status_snapshot = active_cb.get_status(validated_indexer_id)
     return IndexerTestResponse(
         id=validated_indexer_id,
@@ -181,68 +170,6 @@ def build_router() -> APIRouter:
     @router.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok"}
-
-    @router.get("/search", dependencies=[Depends(require_api_auth)])
-    async def search(
-        http_request: Request,
-        query: str = "",
-        categories: list[str] | None = Query(default=None),
-        mode: Literal["search", "browse"] | None = None,
-        force: bool = False,
-        include_mirrors: bool = False,
-        search_type: str | None = None,
-        imdb_id: str | None = None,
-        tmdb_id: str | None = None,
-        tvdb_id: str | None = None,
-        season: str | None = None,
-        ep: str | None = None,
-        episode: str | None = None,
-        year: str | None = None,
-        artist: str | None = None,
-        album: str | None = None,
-        track: str | None = None,
-        label: str | None = None,
-        genre: str | None = None,
-        author: str | None = None,
-        title: str | None = None,
-        publisher: str | None = None,
-        settings: Settings = Depends(get_request_settings),
-    ) -> StreamingResponse:
-        structured = _validate_structured_search_params(
-            search_type=search_type,
-            imdb_id=imdb_id,
-            tmdb_id=tmdb_id,
-            tvdb_id=tvdb_id,
-            season=season,
-            ep=ep,
-            episode=episode,
-            year=year,
-            artist=artist,
-            album=album,
-            track=track,
-            label=label,
-            genre=genre,
-            author=author,
-            title=title,
-            publisher=publisher,
-        )
-        validated_categories = _validate_categories(categories)
-        validated_query = _validate_query(
-            query,
-            max_length=settings.MAX_QUERY_LENGTH,
-            allow_empty=structured.allows_empty_query or bool(validated_categories) or mode == "browse",
-        )
-        return create_sse_response(
-            event_generator(
-                validated_query,
-                categories=validated_categories,
-                force=force,
-                include_mirrors=include_mirrors,
-                structured=structured if structured.is_structured else None,
-                settings=settings,
-                circuit_breaker=_resolve_circuit_breaker(http_request),
-            )
-        )
 
     @router.get(
         "/indexers",
@@ -272,7 +199,7 @@ def build_router() -> APIRouter:
             )
         except HTTPException:
             raise
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.error(f"Error in indexers endpoint ({type(e).__name__})")
             raise HTTPException(status_code=500, detail="Internal server error occurred while fetching indexers") from e
 
@@ -288,139 +215,6 @@ def build_router() -> APIRouter:
     ) -> IndexerTestResponse:
         """Probe a single configured Jackett indexer and update its circuit breaker status."""
         return await _handle_test_indexer(indexer_id, request, settings)
-
-    @router.get("/search/{indexer_id}", dependencies=[Depends(require_api_auth)])
-    async def search_single_indexer(
-        indexer_id: str,
-        http_request: Request,
-        query: str = "",
-        categories: list[str] | None = Query(default=None),
-        mode: Literal["search", "browse"] | None = None,
-        force: bool = False,
-        search_type: str | None = None,
-        imdb_id: str | None = None,
-        tmdb_id: str | None = None,
-        tvdb_id: str | None = None,
-        season: str | None = None,
-        ep: str | None = None,
-        episode: str | None = None,
-        year: str | None = None,
-        artist: str | None = None,
-        album: str | None = None,
-        track: str | None = None,
-        label: str | None = None,
-        genre: str | None = None,
-        author: str | None = None,
-        title: str | None = None,
-        publisher: str | None = None,
-        settings: Settings = Depends(get_request_settings),
-    ) -> StreamingResponse:
-        """Search a specific indexer."""
-        validated_indexer_id = _validate_indexer_id(indexer_id)
-        structured = _validate_structured_search_params(
-            search_type=search_type,
-            imdb_id=imdb_id,
-            tmdb_id=tmdb_id,
-            tvdb_id=tvdb_id,
-            season=season,
-            ep=ep,
-            episode=episode,
-            year=year,
-            artist=artist,
-            album=album,
-            track=track,
-            label=label,
-            genre=genre,
-            author=author,
-            title=title,
-            publisher=publisher,
-        )
-        validated_categories = _validate_categories(categories)
-        validated_query = _validate_query(
-            query,
-            max_length=settings.MAX_QUERY_LENGTH,
-            allow_empty=structured.allows_empty_query or bool(validated_categories) or mode == "browse",
-        )
-        return create_sse_response(
-            single_indexer_event_generator(
-                validated_indexer_id,
-                validated_query,
-                categories=validated_categories,
-                force=force,
-                structured=structured if structured.is_structured else None,
-                settings=settings,
-                circuit_breaker=_resolve_circuit_breaker(http_request),
-            )
-        )
-
-    @router.post("/search/multiple", dependencies=[Depends(require_api_auth)])
-    async def search_multiple_indexers(
-        request: MultipleIndexerSearchRequest,
-        http_request: Request,
-        query: str = "",
-        categories: list[str] | None = Query(default=None),
-        mode: Literal["search", "browse"] | None = None,
-        force: bool = False,
-        include_mirrors: bool = False,
-        search_type: str | None = None,
-        imdb_id: str | None = None,
-        tmdb_id: str | None = None,
-        tvdb_id: str | None = None,
-        season: str | None = None,
-        ep: str | None = None,
-        episode: str | None = None,
-        year: str | None = None,
-        artist: str | None = None,
-        album: str | None = None,
-        track: str | None = None,
-        label: str | None = None,
-        genre: str | None = None,
-        author: str | None = None,
-        title: str | None = None,
-        publisher: str | None = None,
-        settings: Settings = Depends(get_request_settings),
-    ) -> StreamingResponse:
-        """Search multiple specific indexers."""
-        unique_indexer_ids = _validate_and_deduplicate_indexer_ids(
-            request.indexer_ids,
-            max_ids=settings.MAX_INDEXER_IDS,
-        )
-        structured = _validate_structured_search_params(
-            search_type=search_type,
-            imdb_id=imdb_id,
-            tmdb_id=tmdb_id,
-            tvdb_id=tvdb_id,
-            season=season,
-            ep=ep,
-            episode=episode,
-            year=year,
-            artist=artist,
-            album=album,
-            track=track,
-            label=label,
-            genre=genre,
-            author=author,
-            title=title,
-            publisher=publisher,
-        )
-        validated_categories = _validate_categories(categories)
-        validated_query = _validate_query(
-            query,
-            max_length=settings.MAX_QUERY_LENGTH,
-            allow_empty=structured.allows_empty_query or bool(validated_categories) or mode == "browse",
-        )
-        return create_sse_response(
-            multiple_indexers_event_generator(
-                unique_indexer_ids,
-                validated_query,
-                categories=validated_categories,
-                force=force,
-                include_mirrors=include_mirrors,
-                structured=structured if structured.is_structured else None,
-                settings=settings,
-                circuit_breaker=_resolve_circuit_breaker(http_request),
-            )
-        )
 
     @router.get("/")
     async def root() -> dict[str, Any]:
@@ -460,5 +254,6 @@ def build_router() -> APIRouter:
             },
         }
 
+    router.include_router(build_search_router())
     router.include_router(build_downloads_router())
     return router

@@ -11,10 +11,10 @@ import pytest
 
 from app.config import Settings
 from app.services.download_clients.http import (
-    _get_or_create_qb_session_state,
+    get_or_create_qb_session_state,
     reset_download_client_state,
 )
-from app.services.download_clients.schemas import DownloadItemRequest, DownloadSendRequest, _ConfiguredClient
+from app.services.download_clients.schemas import ConfiguredClient, DownloadItemRequest, DownloadSendRequest
 from app.services.download_clients.service import send_to_download_client
 from app.services.torrent_proxy import TorrentFetchResult, TorrentTimeoutError
 
@@ -93,8 +93,10 @@ async def test_transmission_uniform_limits_batches_single_multi_id_torrent_set(
     assert len(set_calls) == 1
     args = set_calls[0]["arguments"]
     assert sorted(args["ids"]) == list(range(100, 120))
-    assert args["seedRatioMode"] == 1 and args["seedRatioLimit"] == 2.0
-    assert args["downloadLimited"] is True and args["downloadLimit"] == 500
+    assert args["seedRatioMode"] == 1
+    assert args["seedRatioLimit"] == 2.0
+    assert args["downloadLimited"] is True
+    assert args["downloadLimit"] == 500
 
 
 @pytest.mark.asyncio
@@ -182,10 +184,12 @@ async def test_transmission_multi_id_torrent_set_partial_fallback(
     await mock_http.aclose()
 
     assert resp.queued == 3
-    assert resp.results[0].status == "queued" and resp.results[0].error is None
+    assert resp.results[0].status == "queued"
+    assert resp.results[0].error is None
     assert resp.results[1].status == "queued"
     assert resp.results[1].error == "Torrent queued, but Transmission rejected per-torrent limits"
-    assert resp.results[2].status == "queued" and resp.results[2].error is None
+    assert resp.results[2].status == "queued"
+    assert resp.results[2].error is None
     # 1 multi-ID call + 3 single-ID fallback calls
     assert len(set_calls) == 4
     assert sorted(set_calls[0]) == [1, 2, 3]
@@ -231,8 +235,10 @@ async def test_transmission_post_add_limit_missing_id_and_duplicate(
 
     assert resp.results[0].status == "queued"
     assert resp.results[0].error == "Torrent queued, but Transmission did not return an ID to apply per-torrent limits"
-    assert resp.results[1].status == "duplicate" and resp.results[1].error is None
-    assert resp.results[2].status == "queued" and resp.results[2].error is None
+    assert resp.results[1].status == "duplicate"
+    assert resp.results[1].error is None
+    assert resp.results[2].status == "queued"
+    assert resp.results[2].error is None
     assert len(set_calls) == 1
     assert set_calls[0]["ids"] == [3]
 
@@ -332,7 +338,7 @@ async def test_transmission_post_add_limit_warns_on_expired_deadline(
 # ---------------------------------------------------------------------------
 
 
-def _qb_cfg() -> _ConfiguredClient:
+def _qb_cfg() -> ConfiguredClient:
     from tests.conftest import make_qb_cfg
 
     return make_qb_cfg()
@@ -354,7 +360,7 @@ async def test_qb_warm_sync_fast_path_skips_torrents_info_and_marks_duplicates(
 
     duplicate_hashes = {torrents_by_url[f"http://jackett:9117/dl/{i}.torrent"][1] for i in (2, 7, 15)}
 
-    state, _ = _get_or_create_qb_session_state(_qb_cfg())
+    state, _ = get_or_create_qb_session_state(_qb_cfg())
     state.authenticated = True
     state.generation = 1
     state.sync_initialized = True
@@ -414,7 +420,7 @@ async def test_qb_stale_sync_or_generation_mismatch_falls_back_to_chunked_info(
             torrents_by_url[url] = _make_bencoded_torrent(f"{case}-{i}")
 
         stale_hash = torrents_by_url["http://jackett:9117/dl/0.torrent"][1]
-        state, _ = _get_or_create_qb_session_state(_qb_cfg())
+        state, _ = get_or_create_qb_session_state(_qb_cfg())
         state.authenticated = True
         state.generation = 2
         state.sync_initialized = True
@@ -426,23 +432,30 @@ async def test_qb_stale_sync_or_generation_mismatch_falls_back_to_chunked_info(
             state.sync_auth_generation = 1
             state.sync_updated_at = time.monotonic()
 
-        async def fake_fetch(url: str, **_kwargs: Any) -> TorrentFetchResult:
-            raw, _ = torrents_by_url[url]
+        async def fake_fetch(
+            url: str,
+            _torrents: dict[str, tuple[bytes, str]] = torrents_by_url,
+            **_kwargs: Any,
+        ) -> TorrentFetchResult:
+            raw, _ = _torrents[url]
             return TorrentFetchResult(torrent_bytes=raw, magnet_uri=None)
 
         monkeypatch.setattr("app.services.download_clients.qbittorrent.payload.fetch_jackett_torrent", fake_fetch)
 
         info_calls: list[list[str]] = []
 
-        def handler(request: httpx.Request) -> httpx.Response:
+        def handler(request: httpx.Request, _info_calls: list[list[str]] = info_calls) -> httpx.Response:
             if request.url.path == "/api/v2/torrents/info":
                 hashes = request.url.params.get("hashes", "").split("|")
-                info_calls.append(hashes)
+                _info_calls.append(hashes)
                 return httpx.Response(200, json=[])
             return httpx.Response(200, text="Ok.")
 
         mock_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: mock_http)
+        monkeypatch.setattr(
+            "app.services.download_clients.http.get_download_http_client",
+            lambda *_a, _c=mock_http, **_kw: _c,
+        )
 
         req = DownloadSendRequest(
             client_id="qbittorrent",

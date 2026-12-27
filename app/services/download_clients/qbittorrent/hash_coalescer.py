@@ -1,7 +1,7 @@
 import asyncio
 from typing import TYPE_CHECKING
 
-from app.services.download_clients.http import _remaining_budget
+from app.services.download_clients.http import remaining_budget
 from app.services.download_clients.qbittorrent.batch_helpers import (
     _QB_HASH_CHUNK_SIZE,
     _qb_fetch_existing_hashes_best_effort,
@@ -95,7 +95,7 @@ class _QbHashCheckCoalescer:
         hashes = list(batch.keys())
         try:
             self._run.checked_hashes.update(hashes)
-            check_timeout = _remaining_budget(self._run.deadline, self._run.settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
+            check_timeout = remaining_budget(self._run.deadline, self._run.settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
             if check_timeout is not None and not self._run.abort_event.is_set():
                 found = await _qb_fetch_existing_hashes_best_effort(
                     self._run.client,

@@ -48,7 +48,7 @@ def _validate_indexer_id(indexer_id: str) -> str:
     return stripped
 
 
-def _validate_query(
+def validate_query(
     query: str,
     *,
     max_length: int | None = None,
@@ -150,7 +150,7 @@ def _validate_structured_text_param(
     return stripped
 
 
-def _validate_structured_search_params(
+def validate_structured_search_params(
     *,
     search_type: str | None = None,
     imdb_id: str | None = None,
@@ -201,7 +201,7 @@ def _validate_structured_search_params(
     )
 
 
-def _validate_categories(raw_categories: list[str] | None) -> list[str] | None:
+def validate_categories(raw_categories: list[str] | None) -> list[str] | None:
     """
     Parse and validate optional Torznab numeric category IDs from comma-separated or repeated query params.
     Returns a deduplicated list of numeric strings, or None when empty/omitted.
@@ -231,7 +231,7 @@ def _validate_categories(raw_categories: list[str] | None) -> list[str] | None:
     return validated or None
 
 
-def _validate_and_deduplicate_indexer_ids(
+def validate_and_deduplicate_indexer_ids(
     raw_indexer_ids: list[str],
     *,
     max_ids: int | None = None,

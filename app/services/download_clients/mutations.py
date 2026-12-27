@@ -4,11 +4,11 @@ from app.config import Settings, get_settings
 from app.services.download_clients.config import _resolve_target_client
 from app.services.download_clients.http import _translate_download_client_errors
 from app.services.download_clients.qbittorrent import (
-    _qb_get_torrent_diagnostics,
-    _qb_list_torrent_files,
-    _qb_list_torrent_files_json,
-    _qb_set_torrent_file_priorities,
-    _qb_update_metadata,
+    qb_get_torrent_diagnostics,
+    qb_list_torrent_files,
+    qb_list_torrent_files_json,
+    qb_set_torrent_file_priorities,
+    qb_update_metadata,
 )
 from app.services.download_clients.schemas import (
     DownloadItemValidationError,
@@ -20,11 +20,11 @@ from app.services.download_clients.schemas import (
     DownloadTorrentMetadataResponse,
 )
 from app.services.download_clients.transmission import (
-    _transmission_get_torrent_diagnostics,
-    _transmission_list_torrent_files,
-    _transmission_list_torrent_files_json,
-    _transmission_set_torrent_file_priorities,
-    _transmission_update_metadata,
+    transmission_get_torrent_diagnostics,
+    transmission_list_torrent_files,
+    transmission_list_torrent_files_json,
+    transmission_set_torrent_file_priorities,
+    transmission_update_metadata,
 )
 from app.services.download_helpers import validate_save_path
 from app.services.utils import validate_infohash
@@ -68,9 +68,9 @@ async def list_download_torrent_files(
 
     async with _translate_download_client_errors(target.name, "Failed to list torrent files from", log=logger):
         if target.type == "qbittorrent":
-            files = await _qb_list_torrent_files(target, validated_hash, timeout)
+            files = await qb_list_torrent_files(target, validated_hash, timeout)
         else:
-            files = await _transmission_list_torrent_files(target, validated_hash, timeout)
+            files = await transmission_list_torrent_files(target, validated_hash, timeout)
         return DownloadTorrentFilesResponse(client_id=target.id, info_hash=validated_hash, files=files)
 
 
@@ -88,8 +88,8 @@ async def list_download_torrent_files_json(
 
     async with _translate_download_client_errors(target.name, "Failed to list torrent files from", log=logger):
         if target.type == "qbittorrent":
-            return await _qb_list_torrent_files_json(target, validated_hash, timeout)
-        return await _transmission_list_torrent_files_json(target, validated_hash, timeout)
+            return await qb_list_torrent_files_json(target, validated_hash, timeout)
+        return await transmission_list_torrent_files_json(target, validated_hash, timeout)
 
 
 async def get_download_torrent_diagnostics(
@@ -106,8 +106,8 @@ async def get_download_torrent_diagnostics(
 
     async with _translate_download_client_errors(target.name, "Failed to fetch torrent diagnostics from", log=logger):
         if target.type == "qbittorrent":
-            return await _qb_get_torrent_diagnostics(target, validated_hash, timeout)
-        return await _transmission_get_torrent_diagnostics(target, validated_hash, timeout)
+            return await qb_get_torrent_diagnostics(target, validated_hash, timeout)
+        return await transmission_get_torrent_diagnostics(target, validated_hash, timeout)
 
 
 async def update_download_torrent_files(
@@ -125,11 +125,11 @@ async def update_download_torrent_files(
         target.name, "Failed to update torrent file priorities on", log=logger
     ):
         if target.type == "qbittorrent":
-            await _qb_set_torrent_file_priorities(
+            await qb_set_torrent_file_priorities(
                 target, validated_hash, request.file_indices, request.priority, timeout
             )
         else:
-            await _transmission_set_torrent_file_priorities(
+            await transmission_set_torrent_file_priorities(
                 target, validated_hash, request.file_indices, request.priority, timeout
             )
         return DownloadTorrentFilesUpdateResponse(
@@ -193,7 +193,7 @@ async def update_download_torrent_metadata(
     timeout = current.DOWNLOAD_CLIENT_TIMEOUT_SECONDS
     async with _translate_download_client_errors(target.name, "Failed to update torrent metadata on", log=logger):
         if target.type == "qbittorrent":
-            await _qb_update_metadata(
+            await qb_update_metadata(
                 target,
                 validated_hashes,
                 category=category,
@@ -208,7 +208,7 @@ async def update_download_torrent_metadata(
                 concurrency=current.DOWNLOAD_BATCH_CONCURRENCY,
             )
         else:
-            await _transmission_update_metadata(
+            await transmission_update_metadata(
                 target,
                 validated_hashes,
                 add_tags=add_tags,

@@ -6,12 +6,12 @@ from typing import Any
 import httpx
 
 from app.config import Settings
-from app.services.download_clients.http import _decode_json_response, _remaining_budget
+from app.services.download_clients.http import decode_json_response, remaining_budget
 from app.services.download_clients.schemas import (
-    _TRANSPORT_ERRORS,
+    TRANSPORT_ERRORS,
+    ConfiguredClient,
     DownloadItemResult,
-    _ConfiguredClient,
-    _TransmissionSessionState,
+    TransmissionSessionState,
 )
 from app.services.download_clients.transmission.rpc import _transmission_rpc_call_shared
 
@@ -26,8 +26,8 @@ def _limit_args_group_key(limit_args: dict[str, Any]) -> tuple[tuple[str, type[A
 
 async def _apply_transmission_limits_rpc(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _TransmissionSessionState,
+    cfg: ConfiguredClient,
+    state: TransmissionSessionState,
     ids: list[int | str],
     limit_args: dict[str, Any],
     settings: Settings,
@@ -35,7 +35,7 @@ async def _apply_transmission_limits_rpc(
     *,
     abort_event: asyncio.Event | None = None,
 ) -> str | None:
-    limit_timeout = _remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
+    limit_timeout = remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
     if limit_timeout is None:
         return "Torrent queued, but applying per-torrent limits timed out"
     try:
@@ -49,11 +49,11 @@ async def _apply_transmission_limits_rpc(
         )
         if resp.status_code != 200:
             return f"Torrent queued, but applying per-torrent limits failed (HTTP {resp.status_code})"
-        body = _decode_json_response(resp, "Invalid torrent-set response from Transmission")
+        body = decode_json_response(resp, "Invalid torrent-set response from Transmission")
         if not isinstance(body, dict) or body.get("result") != "success":
             return "Torrent queued, but Transmission rejected per-torrent limits"
         return None
-    except _TRANSPORT_ERRORS as exc:
+    except TRANSPORT_ERRORS as exc:
         if abort_event is not None:
             abort_event.set()
         logger.warning("Transmission post-add limit application failed (%s)", type(exc).__name__)
@@ -65,8 +65,8 @@ async def _apply_transmission_limits_rpc(
 
 async def _apply_transmission_post_add_limits_best_effort(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _TransmissionSessionState,
+    cfg: ConfiguredClient,
+    state: TransmissionSessionState,
     added_id: int | str | None,
     limit_args: dict[str, Any],
     settings: Settings,
@@ -98,8 +98,8 @@ def _attach_queued_warning(
 
 async def _retry_transmission_limit_group_per_item(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _TransmissionSessionState,
+    cfg: ConfiguredClient,
+    state: TransmissionSessionState,
     group: list[_PendingLimitEntry],
     settings: Settings,
     deadline: float,
@@ -126,8 +126,8 @@ async def _retry_transmission_limit_group_per_item(
 
 async def _flush_transmission_limit_group(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _TransmissionSessionState,
+    cfg: ConfiguredClient,
+    state: TransmissionSessionState,
     group: list[_PendingLimitEntry],
     limit_args: dict[str, Any],
     settings: Settings,
@@ -169,8 +169,8 @@ async def _flush_transmission_limit_group(
 
 async def _flush_transmission_post_add_limits(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _TransmissionSessionState,
+    cfg: ConfiguredClient,
+    state: TransmissionSessionState,
     pending_limits: list[_PendingLimitEntry],
     settings: Settings,
     deadline: float,

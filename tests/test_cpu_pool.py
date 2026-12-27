@@ -32,6 +32,7 @@ def _kill_self_worker(_unused: int) -> int:
     return 0  # pragma: no cover
 
 
+@pytest.mark.process_pool
 @pytest.mark.asyncio
 async def test_cpu_pool_self_heals_after_live_worker_crash(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TORZNAB_XML_PARSE_WORKERS", "1")
@@ -43,8 +44,8 @@ async def test_cpu_pool_self_heals_after_live_worker_crash(monkeypatch: pytest.M
     assert await run_in_cpu_pool_with_fallback(_square_worker, 6) == 36
 
     # Crash the worker process directly with SIGKILL.
+    loop = asyncio.get_running_loop()
     with pytest.raises(BrokenProcessPool):
-        loop = asyncio.get_running_loop()
         await loop.run_in_executor(pool, _kill_self_worker, 1)
 
     # Next call hits BrokenProcessPool, shuts down the broken pool, enters cooldown,
@@ -174,6 +175,7 @@ def _sample_torznab_xml(title: str = "Recovered Release") -> bytes:
     )
 
 
+@pytest.mark.process_pool
 @pytest.mark.asyncio
 async def test_torznab_xml_offloaded_self_heals_after_live_worker_crash(
     monkeypatch: pytest.MonkeyPatch,
@@ -200,8 +202,8 @@ async def test_torznab_xml_offloaded_self_heals_after_live_worker_crash(
         assert [item["Title"] for item in initial] == ["Gen1"]
 
         # Crash the live worker with SIGKILL.
+        loop = asyncio.get_running_loop()
         with pytest.raises(BrokenProcessPool):
-            loop = asyncio.get_running_loop()
             await loop.run_in_executor(pool1, _kill_self_worker, 1)
 
         # First call detects the dead pool, enters cooldown, and falls back to thread.
@@ -234,6 +236,7 @@ async def test_torznab_xml_offloaded_self_heals_after_live_worker_crash(
         assert get_torznab_xml_pool() is None
 
 
+@pytest.mark.process_pool
 @pytest.mark.asyncio
 async def test_torznab_xml_offloaded_uses_generation_2_recovered_by_another_caller(
     monkeypatch: pytest.MonkeyPatch,
@@ -255,8 +258,8 @@ async def test_torznab_xml_offloaded_uses_generation_2_recovered_by_another_call
     assert pool1 is not None
 
     try:
+        loop = asyncio.get_running_loop()
         with pytest.raises(BrokenProcessPool):
-            loop = asyncio.get_running_loop()
             await loop.run_in_executor(pool1, _kill_self_worker, 1)
 
         # Trigger broken detection via another subsystem caller and wait for cooldown.
@@ -329,10 +332,12 @@ async def test_cpu_pool_spawn_failure_during_init_and_lifespan_falls_back_with_c
     close_cpu_pool()
 
     # Lifespan startup also survives PermissionError cleanly
-    with patch.object(cpu_pool_module, "_create_process_pool", side_effect=PermissionError("no /dev/shm")):
-        with TestClient(create_app(settings=settings)) as client:
-            resp = client.get("/health")
-            assert resp.status_code == 200
+    with (
+        patch.object(cpu_pool_module, "_create_process_pool", side_effect=PermissionError("no /dev/shm")),
+        TestClient(create_app(settings=settings)) as client,
+    ):
+        resp = client.get("/health")
+        assert resp.status_code == 200
     close_cpu_pool()
 
 

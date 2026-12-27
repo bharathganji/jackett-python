@@ -9,7 +9,7 @@ from app.services.auth import (
     IndexerExecutionBudget,
     IndexerQueueTimeoutError,
     JackettAuthError,
-    _post_with_auth_retry,
+    post_with_auth_retry,
 )
 from app.services.http_client import get_http_client, is_secure_url, sanitize_error_text
 from app.services.jackett_client.pool import (
@@ -87,7 +87,7 @@ async def test_jackett_indexer(
         try:
             active_client = client or get_http_client()
             if active_client is not None:
-                response = await _post_with_auth_retry(
+                response = await post_with_auth_retry(
                     active_client,
                     url,
                     params,
@@ -100,7 +100,7 @@ async def test_jackett_indexer(
                 )
             else:
                 async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, verify=True) as fallback_client:
-                    response = await _post_with_auth_retry(
+                    response = await post_with_auth_retry(
                         fallback_client,
                         url,
                         params,

@@ -2,20 +2,20 @@ import time
 from typing import Any
 
 from app.services.download_clients.http import (
-    _acquire_download_http_client,
-    _decode_json_response,
-    _get_transmission_session_state,
+    acquire_download_http_client,
+    decode_json_response,
+    get_transmission_session_state,
 )
 from app.services.download_clients.schemas import (
+    ConfiguredClient,
     DownloadClientUpstreamError,
     DownloadTorrentDiagnosticsResponse,
     DownloadTorrentTrackerItem,
-    _ConfiguredClient,
 )
 from app.services.download_clients.transmission.rpc import _transmission_rpc_call_shared
 from app.services.download_helpers import (
-    _safe_optional_str,
     safe_non_negative_int,
+    safe_optional_str,
     sanitize_tracker_url,
 )
 
@@ -59,7 +59,7 @@ def _normalize_tr_tracker_stats(raw_stats: object) -> list[DownloadTorrentTracke
                 url=url,
                 tier=safe_non_negative_int(entry.get("tier")),
                 status=_resolve_tr_tracker_status(entry),
-                message=_safe_optional_str(entry.get("lastAnnounceResult")),
+                message=safe_optional_str(entry.get("lastAnnounceResult")),
                 num_seeds=safe_non_negative_int(entry.get("seederCount")),
                 num_leeches=safe_non_negative_int(entry.get("leecherCount")),
                 num_peers=safe_non_negative_int(entry.get("lastAnnouncePeerCount")),
@@ -70,8 +70,8 @@ def _normalize_tr_tracker_stats(raw_stats: object) -> list[DownloadTorrentTracke
     return trackers
 
 
-async def _transmission_get_torrent_diagnostics(
-    cfg: _ConfiguredClient,
+async def transmission_get_torrent_diagnostics(
+    cfg: ConfiguredClient,
     info_hash: str,
     timeout: float,
 ) -> DownloadTorrentDiagnosticsResponse:
@@ -80,15 +80,15 @@ async def _transmission_get_torrent_diagnostics(
         "method": "torrent-get",
         "arguments": {"ids": [info_hash], "fields": _TR_DIAGNOSTICS_FIELDS},
     }
-    async with _acquire_download_http_client(timeout, client_type="transmission") as client:
-        state = _get_transmission_session_state(cfg)
+    async with acquire_download_http_client(timeout, client_type="transmission") as client:
+        state = get_transmission_session_state(cfg)
         response = await _transmission_rpc_call_shared(client, cfg, payload, state, timeout=timeout, deadline=deadline)
         if response.status_code != 200:
             raise DownloadClientUpstreamError(
                 f"Transmission returned HTTP {response.status_code} while fetching torrent diagnostics",
                 status_code=502,
             )
-        body = _decode_json_response(response, "Invalid torrent diagnostics response from Transmission")
+        body = decode_json_response(response, "Invalid torrent diagnostics response from Transmission")
         if not isinstance(body, dict) or body.get("result") != "success":
             raise DownloadClientUpstreamError("Transmission rejected torrent-get diagnostics request", status_code=502)
         torrents = body.get("arguments", {}).get("torrents")

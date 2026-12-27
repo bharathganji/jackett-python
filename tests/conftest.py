@@ -5,13 +5,16 @@ from typing import Any
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 
-from app.api import reset_refresh_cooldown
-from app.config import reset_settings_cache
+from app.api import app, reset_refresh_cooldown
+from app.api.indexers_http import reset_indexers_http_cache
+from app.config import Settings, reset_settings_cache
 from app.services import cache as cache_module
+from app.services.cache import state as cache_state
 from app.services.cpu_pool import close_cpu_pool
 from app.services.download_clients import reset_download_client_state
-from app.services.download_clients.schemas import _ConfiguredClient
+from app.services.download_clients.schemas import ConfiguredClient
 from app.services.jackett_client import (
     circuit_breaker,
     reset_auth_failure_cooldown,
@@ -23,7 +26,48 @@ from app.services.mcp_serializer import reset_inspect_token_store
 TEST_APP_AUTH_TOKEN = "test-app-auth-token"
 TEST_API_KEY = "test-jackett-api-key"
 TEST_JACKETT_URL = "https://jackett.test"
+AUTH_HEADERS = {"Authorization": f"Bearer {TEST_APP_AUTH_TOKEN}"}
 DEFAULT_SYNC_TIMEOUT = 5.0
+
+
+def make_settings(**overrides: Any) -> Settings:
+    """Build a standard Settings instance for hermetic unit tests."""
+    defaults: dict[str, Any] = {
+        "JACKETT_API_URL": TEST_JACKETT_URL,
+        "API_KEY": TEST_API_KEY,
+        "APP_AUTH_TOKEN": TEST_APP_AUTH_TOKEN,
+    }
+    defaults.update(overrides)
+    return Settings(**defaults)
+
+
+def parse_sse_response_text(body: str) -> list[tuple[str | None, str]]:
+    """Parse raw SSE response text into a list of (event_name, data_payload) tuples."""
+    events: list[tuple[str | None, str]] = []
+    for raw_block in body.split("\n\n"):
+        block = raw_block.strip()
+        if not block or block.startswith(":"):
+            continue
+        event_name: str | None = None
+        data_lines: list[str] = []
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                event_name = line[len("event:") :].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[len("data:") :].strip())
+        if data_lines:
+            events.append((event_name, "\n".join(data_lines)))
+    return events
+
+
+@pytest.fixture
+def client() -> Iterator[TestClient]:
+    """Context-managed TestClient so FastAPI lifespan startup and shutdown hooks execute."""
+    from app.services.download_clients import http as dc_http
+
+    with TestClient(app) as test_client:
+        dc_http._download_http_clients.clear()
+        yield test_client
 
 
 def mock_async_client(handler: Any) -> httpx.AsyncClient:
@@ -36,9 +80,9 @@ def make_qb_cfg(
     *,
     username: str = "admin",
     password: str = "secret",
-) -> _ConfiguredClient:
-    """Build a standard qBittorrent _ConfiguredClient test fixture."""
-    return _ConfiguredClient(
+) -> ConfiguredClient:
+    """Build a standard qBittorrent ConfiguredClient test fixture."""
+    return ConfiguredClient(
         id="qbittorrent",
         type="qbittorrent",
         name="qBittorrent",
@@ -60,9 +104,9 @@ def make_tr_cfg(
     *,
     username: str = "",
     password: str = "",
-) -> _ConfiguredClient:
-    """Build a standard Transmission _ConfiguredClient test fixture."""
-    return _ConfiguredClient(
+) -> ConfiguredClient:
+    """Build a standard Transmission ConfiguredClient test fixture."""
+    return ConfiguredClient(
         id="transmission",
         type="transmission",
         name="Transmission",
@@ -149,15 +193,17 @@ def hermetic_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Ite
     monkeypatch.setenv("TRANSMISSION_DEFAULT_PAUSED", "false")
     monkeypatch.setenv("DOWNLOAD_CLIENT_DEFAULT", "")
     monkeypatch.setenv("DOWNLOAD_ALLOWED_SAVE_PATHS", "")
+    monkeypatch.setenv("TORZNAB_XML_PARSE_WORKERS", "0")
     reset_settings_cache()
 
-    monkeypatch.setattr(cache_module, "CACHE_DIR", str(tmp_path / "cache_dir"))
+    monkeypatch.setattr(cache_state, "CACHE_DIR", str(tmp_path / "cache_dir"))
     cache_module.reset_cache_state(reset_disk_cache=True)
     circuit_breaker.reset()
     reset_indexer_semaphore()
     reset_indexer_test_locks()
     reset_auth_failure_cooldown()
     reset_refresh_cooldown()
+    reset_indexers_http_cache()
     reset_download_client_state()
     reset_inspect_token_store()
     close_cpu_pool()
@@ -171,6 +217,7 @@ def hermetic_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Ite
     reset_indexer_test_locks()
     reset_auth_failure_cooldown()
     reset_refresh_cooldown()
+    reset_indexers_http_cache()
     reset_download_client_state()
     reset_inspect_token_store()
     close_cpu_pool()

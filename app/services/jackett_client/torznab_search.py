@@ -7,7 +7,7 @@ from app.config import Settings, get_settings
 from app.services.auth import (
     IndexerExecutionBudget,
     JackettAuthError,
-    _get_with_auth_retry,
+    get_with_auth_retry,
 )
 from app.services.cpu_pool import run_in_cpu_pool_with_fallback
 from app.services.jackett_client.pool import _build_jackett_headers
@@ -74,7 +74,7 @@ async def _fetch_torznab_once(
     *,
     settings: Settings | None = None,
 ) -> list[dict[str, Any]]:
-    response = await _get_with_auth_retry(
+    response = await get_with_auth_retry(
         client,
         url,
         params,
@@ -110,7 +110,7 @@ async def _fetch_framed_torznab_once(
     *,
     settings: Settings | None = None,
 ) -> list[FramedSearchResult]:
-    response = await _get_with_auth_retry(
+    response = await get_with_auth_retry(
         client,
         url,
         params,

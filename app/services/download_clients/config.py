@@ -3,9 +3,9 @@ from urllib.parse import urlparse
 
 from app.config import Settings, get_settings
 from app.services.download_clients.schemas import (
+    ConfiguredClient,
     DownloadClientConfigError,
     DownloadClientInfo,
-    _ConfiguredClient,
 )
 from app.services.download_helpers import parse_allowed_save_paths
 from app.services.http_client import is_secure_url
@@ -27,10 +27,10 @@ def _resolve_transmission_rpc_url(raw_url: str) -> str:
     return stripped
 
 
-def get_configured_clients(settings: Settings | None = None) -> list[_ConfiguredClient]:
+def get_configured_clients(settings: Settings | None = None) -> list[ConfiguredClient]:
     """Build configured download client records exclusively from server environment settings."""
     current = settings or get_settings()
-    clients: list[_ConfiguredClient] = []
+    clients: list[ConfiguredClient] = []
     supports_save_path = bool(parse_allowed_save_paths(current.DOWNLOAD_ALLOWED_SAVE_PATHS))
 
     qb_url = sanitize_http_url(current.QBITTORRENT_URL)
@@ -41,7 +41,7 @@ def get_configured_clients(settings: Settings | None = None) -> list[_Configured
             )
         else:
             clients.append(
-                _ConfiguredClient(
+                ConfiguredClient(
                     id="qbittorrent",
                     type="qbittorrent",
                     name="qBittorrent",
@@ -66,7 +66,7 @@ def get_configured_clients(settings: Settings | None = None) -> list[_Configured
             )
         else:
             clients.append(
-                _ConfiguredClient(
+                ConfiguredClient(
                     id="transmission",
                     type="transmission",
                     name="Transmission",
@@ -87,7 +87,7 @@ def get_configured_clients(settings: Settings | None = None) -> list[_Configured
 
 
 def resolve_default_client_id(
-    clients: list[_ConfiguredClient],
+    clients: list[ConfiguredClient],
     settings: Settings | None = None,
 ) -> str | None:
     """Resolve the default client ID from DOWNLOAD_CLIENT_DEFAULT or first configured client."""
@@ -103,7 +103,7 @@ def resolve_default_client_id(
 def _resolve_target_client(
     requested_client_id: str | None,
     settings: Settings,
-) -> _ConfiguredClient:
+) -> ConfiguredClient:
     configured = get_configured_clients(settings)
     if not configured:
         raise DownloadClientConfigError("No download client is configured", status_code=503)
@@ -119,8 +119,8 @@ def _resolve_target_client(
     raise DownloadClientConfigError("Requested download client is not configured", status_code=400)
 
 
-def _client_info(
-    cfg: _ConfiguredClient,
+def client_info(
+    cfg: ConfiguredClient,
     *,
     reachable: bool,
     categories: list[str],

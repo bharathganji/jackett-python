@@ -69,3 +69,92 @@ def test_no_wall_clock_elapsed_assertions_in_tests() -> None:
                 violations.append(f"{rel}:{node.lineno}: forbidden wall-clock monotonic subtraction assertion")
 
     assert not violations, "Wall-clock timing assertions detected in tests/:\n" + "\n".join(violations)
+
+
+MAX_APP_MODULE_LINES = 350
+
+
+def test_all_app_modules_within_350_line_cap() -> None:
+    """Enforce a global <= 350-line cap across every Python module under app/."""
+    violations: list[str] = []
+    for py_file in sorted(APP_DIR.rglob("*.py")):
+        rel = py_file.relative_to(REPO_ROOT)
+        line_count = len(py_file.read_text(encoding="utf-8").splitlines())
+        if line_count > MAX_APP_MODULE_LINES:
+            violations.append(f"{rel}: {line_count} lines (limit {MAX_APP_MODULE_LINES})")
+
+    assert not violations, "Modules exceeding 350-line cap:\n" + "\n".join(violations)
+
+
+def _extract_dunder_all(tree: ast.Module) -> list[str] | None:
+    for stmt in tree.body:
+        targets: list[ast.expr] = []
+        value: ast.expr | None = None
+        if isinstance(stmt, ast.Assign):
+            targets = stmt.targets
+            value = stmt.value
+        elif isinstance(stmt, ast.AnnAssign):
+            targets = [stmt.target]
+            value = stmt.value
+        if value is None:
+            continue
+        if any(isinstance(t, ast.Name) and t.id == "__all__" for t in targets):
+            if isinstance(value, (ast.List, ast.Tuple)):
+                return [elt.value for elt in value.elts if isinstance(elt, ast.Constant) and isinstance(elt.value, str)]
+            return []
+    return None
+
+
+def test_package_all_exports_public_and_non_empty() -> None:
+    """Ensure no __all__ exports underscore-prefixed symbols and all app/api & app/services packages declare __all__."""
+    violations: list[str] = []
+    for py_file in sorted(APP_DIR.rglob("*.py")):
+        rel = py_file.relative_to(REPO_ROOT)
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(rel))
+        dunder_all = _extract_dunder_all(tree)
+        if dunder_all is not None:
+            private_exports = [name for name in dunder_all if name.startswith("_")]
+            if private_exports:
+                violations.append(f"{rel}: private symbols in __all__: {private_exports}")
+
+        # Every subpackage under app/api/ and app/services/ (plus app/api/__init__.py) must define a non-empty __all__
+        is_facade_pkg = (
+            py_file.name == "__init__.py"
+            and rel.parts[1] in {"api", "services"}
+            and (len(rel.parts) >= 4 or rel.parts == ("app", "api", "__init__.py"))
+        )
+        if is_facade_pkg and not dunder_all:
+            violations.append(f"{rel}: package __init__.py must define a non-empty __all__")
+
+    assert not violations, "Package __all__ export violations:\n" + "\n".join(violations)
+
+
+def _package_name_for_file(py_file: Path) -> str:
+    rel = py_file.relative_to(REPO_ROOT)
+    parts = list(rel.with_suffix("").parts)[:-1]
+    return ".".join(parts)
+
+
+def test_no_cross_package_private_imports_in_app() -> None:
+    """Disallow `from app... import _...` across package boundaries in production code."""
+    violations: list[str] = []
+    for py_file in sorted(APP_DIR.rglob("*.py")):
+        rel = py_file.relative_to(REPO_ROOT)
+        caller_pkg = _package_name_for_file(py_file)
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(rel))
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom) or not node.module or not node.module.startswith("app."):
+                continue
+            target_module = node.module
+            # Same-package imports (target is inside caller_pkg or equals caller_pkg) are allowed
+            if target_module == caller_pkg or target_module.startswith(f"{caller_pkg}."):
+                continue
+            # Also allow sibling imports within the same subpackage (e.g. caller is app.services.foo.a -> app.services.foo.b)
+            private_names = [alias.name for alias in node.names if alias.name.startswith("_")]
+            if private_names:
+                violations.append(
+                    f"{rel}:{node.lineno}: cross-package private import from {target_module}: {private_names}"
+                )
+
+    assert not violations, "Cross-package private imports detected in app/:\n" + "\n".join(violations)

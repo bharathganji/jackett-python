@@ -48,7 +48,7 @@ def reset_refresh_cooldown() -> None:
     reset_indexers_http_cache()
 
 
-def _format_single_line_text(text: str, *, settings: Settings | None = None) -> str:
+def format_single_line_text(text: str, *, settings: Settings | None = None) -> str:
     current_settings = settings or get_settings()
     return sanitize_error_text(
         text,
@@ -144,7 +144,7 @@ async def _fetch_upstream_detailed_indexers_with_stale_fallback(
     try:
         fresh = await get_detailed_configured_indexers(jackett_cookie, settings=settings)
         return fresh, False
-    except (HTTPException, Exception) as exc:  # noqa: BLE001
+    except (HTTPException, Exception) as exc:
         stale = await asyncio.to_thread(get_stale_detailed_indexers_from_cache)
         if stale is not None:
             logger.warning(f"Upstream indexer refresh failed ({type(exc).__name__}); serving stale cached indexers")
@@ -224,10 +224,10 @@ async def ensure_jackett_auth_and_indexers(
                 if isinstance(e.detail, str)
                 else json.dumps(e.detail, separators=(",", ":"), ensure_ascii=False)
             )
-            safe_detail = _format_single_line_text(raw_detail, settings=settings) or INDEXER_FETCH_ERROR
+            safe_detail = format_single_line_text(raw_detail, settings=settings) or INDEXER_FETCH_ERROR
             logger.error(f"Failed to fetch indexers: {safe_detail}")
             raise AuthError(safe_detail) from e
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.error(f"Unexpected error fetching indexers ({type(e).__name__})")
             raise AuthError(INDEXER_FETCH_ERROR) from e
 

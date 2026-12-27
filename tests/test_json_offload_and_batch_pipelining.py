@@ -30,11 +30,11 @@ from app.services.download_clients import (
 )
 from app.services.download_clients.http import _qb_sessions
 from app.services.download_clients.qbittorrent import (
-    _list_qb_torrents_with_telemetry,
-    _qb_perform_action,
+    list_qb_torrents_with_telemetry,
+    qb_perform_action,
 )
-from app.services.download_clients.qbittorrent.batch import _qb_fetch_existing_hashes_best_effort
-from app.services.download_clients.schemas import _ConfiguredClient, _QbSessionState
+from app.services.download_clients.qbittorrent.batch_helpers import _qb_fetch_existing_hashes_best_effort
+from app.services.download_clients.schemas import ConfiguredClient, QbSessionState
 from app.services.jackett_client.indexers import (
     _parse_indexers_json,
     fetch_indexers_data,
@@ -70,7 +70,7 @@ def _qb_cfg(
     url: str = "http://qbittorrent:8080",
     username: str = "admin",
     password: str = "secret",
-) -> _ConfiguredClient:
+) -> ConfiguredClient:
     from tests.conftest import make_qb_cfg
 
     return make_qb_cfg(url=url, username=username, password=password)
@@ -232,7 +232,7 @@ async def test_search_json_error_parity_and_broken_executor_does_not_trip_breake
 @pytest.mark.asyncio
 async def test_qb_fetch_existing_hashes_runs_chunks_concurrently_and_merges_partial() -> None:
     cfg = _qb_cfg()
-    state = _QbSessionState(authenticated=True, generation=1)
+    state = QbSessionState(authenticated=True, generation=1)
     hashes = [f"{i:040x}" for i in range(60)]  # 3 chunks of 25, 25, 10
 
     active = 0
@@ -491,16 +491,18 @@ async def test_qb_sync_singleflight_coalescing_and_per_caller_timeout() -> None:
         side_effect=lambda timeout: _mock_async_client(handler),
     ):
         # Caller 1 has a generous timeout, Caller 2 has a very short timeout, Caller 3 has generous timeout
-        t1 = asyncio.create_task(_list_qb_torrents_with_telemetry(cfg, timeout=5.0))
-        t2 = asyncio.create_task(_list_qb_torrents_with_telemetry(cfg, timeout=0.03))
-        t3 = asyncio.create_task(_list_qb_torrents_with_telemetry(cfg, timeout=5.0))
+        t1 = asyncio.create_task(list_qb_torrents_with_telemetry(cfg, timeout=5.0))
+        t2 = asyncio.create_task(list_qb_torrents_with_telemetry(cfg, timeout=0.03))
+        t3 = asyncio.create_task(list_qb_torrents_with_telemetry(cfg, timeout=5.0))
 
         res1, res2, res3 = await asyncio.gather(t1, t2, t3, return_exceptions=True)
 
     assert sync_calls == 1
     assert isinstance(res2, TimeoutError)
-    assert isinstance(res1, tuple) and len(res1[0]) == 1
-    assert isinstance(res3, tuple) and len(res3[0]) == 1
+    assert isinstance(res1, tuple)
+    assert len(res1[0]) == 1
+    assert isinstance(res3, tuple)
+    assert len(res3[0]) == 1
 
 
 @pytest.mark.asyncio
@@ -542,20 +544,21 @@ async def test_qb_sync_singleflight_last_waiter_timeout_does_not_poison_new_call
         "app.services.download_clients.http._create_download_http_client",
         side_effect=lambda timeout: _mock_async_client(handler),
     ):
-        t1 = asyncio.create_task(_list_qb_torrents_with_telemetry(cfg, timeout=0.04))
+        t1 = asyncio.create_task(list_qb_torrents_with_telemetry(cfg, timeout=0.04))
         await asyncio.wait_for(first_started.wait(), timeout=5.0)
         # Wait deterministically until t1 times out and begins cancelling the orphaned flight.
         await asyncio.wait_for(first_cancelling.wait(), timeout=5.0)
 
         # New healthy caller arrives while first flight is still tearing down.
-        t2 = asyncio.create_task(_list_qb_torrents_with_telemetry(cfg, timeout=5.0))
+        t2 = asyncio.create_task(list_qb_torrents_with_telemetry(cfg, timeout=5.0))
         await asyncio.wait_for(second_started.wait(), timeout=5.0)
         release_first_cancel.set()
 
         res1, res2 = await asyncio.wait_for(asyncio.gather(t1, t2, return_exceptions=True), timeout=5.0)
 
     assert isinstance(res1, TimeoutError)
-    assert isinstance(res2, tuple) and len(res2[0]) == 1
+    assert isinstance(res2, tuple)
+    assert len(res2[0]) == 1
     assert res2[0][0]["name"] == "Fresh"
     assert sync_calls == 2
 
@@ -600,13 +603,13 @@ async def test_qb_sync_singleflight_last_waiter_cancel_does_not_poison_new_calle
         "app.services.download_clients.http._create_download_http_client",
         side_effect=lambda timeout: _mock_async_client(handler),
     ):
-        t1 = asyncio.create_task(_list_qb_torrents_with_telemetry(cfg, timeout=5.0))
+        t1 = asyncio.create_task(list_qb_torrents_with_telemetry(cfg, timeout=5.0))
         await asyncio.wait_for(first_started.wait(), timeout=5.0)
         t1.cancel()
         # Wait deterministically until t1 enters teardown and starts cancelling the orphaned flight.
         await asyncio.wait_for(first_cancelling.wait(), timeout=5.0)
 
-        t2 = asyncio.create_task(_list_qb_torrents_with_telemetry(cfg, timeout=5.0))
+        t2 = asyncio.create_task(list_qb_torrents_with_telemetry(cfg, timeout=5.0))
         await asyncio.wait_for(second_started.wait(), timeout=5.0)
         release_first_cancel.set()
 
@@ -645,11 +648,11 @@ async def test_qb_sync_resets_on_reset_state_and_reauth() -> None:
         "app.services.download_clients.http._create_download_http_client",
         side_effect=lambda timeout: _mock_async_client(handler),
     ):
-        await _list_qb_torrents_with_telemetry(cfg, timeout=5.0)
+        await list_qb_torrents_with_telemetry(cfg, timeout=5.0)
         # Re-auth happens on call 2; next sync must reset to rid=0
-        await _list_qb_torrents_with_telemetry(cfg, timeout=5.0)
+        await list_qb_torrents_with_telemetry(cfg, timeout=5.0)
         reset_download_client_state()
-        await _list_qb_torrents_with_telemetry(cfg, timeout=5.0)
+        await list_qb_torrents_with_telemetry(cfg, timeout=5.0)
 
     assert rids_seen[0] == "0"
     assert rids_seen[-1] == "0"
@@ -686,7 +689,7 @@ async def test_qb_v5_action_endpoints_cached_and_bidirectional_fallback() -> Non
         # 20 warm v5 pause & resume calls -> 21 POSTs total, only 1 HTTP 404
         for i in range(20):
             action: TorrentAction = "pause" if i % 2 == 0 else "resume"
-            await _qb_perform_action(cfg, action, [valid_hash], False, timeout=5.0)
+            await qb_perform_action(cfg, action, [valid_hash], False, timeout=5.0)
 
         assert len(posts) == 21
         assert sum(1 for _, code in posts if code == 404) == 1
@@ -696,19 +699,19 @@ async def test_qb_v5_action_endpoints_cached_and_bidirectional_fallback() -> Non
         # Bidirectional fallback: server downgrades to v4
         mode = "v4"
         posts.clear()
-        await _qb_perform_action(cfg, "pause", [valid_hash], False, timeout=5.0)
+        await qb_perform_action(cfg, "pause", [valid_hash], False, timeout=5.0)
         assert posts == [("/api/v2/torrents/stop", 404), ("/api/v2/torrents/pause", 200)]
         assert state.use_v5_action_endpoints is False
 
         # Subsequent v4 call goes straight to /resume (1 POST, 0 404s)
         posts.clear()
-        await _qb_perform_action(cfg, "resume", [valid_hash], False, timeout=5.0)
+        await qb_perform_action(cfg, "resume", [valid_hash], False, timeout=5.0)
         assert posts == [("/api/v2/torrents/resume", 200)]
 
         # Double 404 raises error and does NOT flip cached preference
         mode = "broken"
         with pytest.raises(DownloadClientUpstreamError):
-            await _qb_perform_action(cfg, "pause", [valid_hash], False, timeout=5.0)
+            await qb_perform_action(cfg, "pause", [valid_hash], False, timeout=5.0)
         assert state.use_v5_action_endpoints is False
 
 
@@ -859,11 +862,13 @@ def test_cache_derived_indexer_ids_sync_and_peek_helpers() -> None:
     assert cache_module.peek_indexer_ids_from_memory() == frozenset({"idx1", "idx2"})
 
     # TTL expiry evicts derived set
-    with cache_module._cache_lock:
-        cache_module._indexer_memory_cache[cache_module.CACHE_KEY_DETAILED] = (sample, time.monotonic() - 1.0)
-        cache_module._indexer_memory_cache.pop(cache_module.CACHE_KEY, None)
+    from app.services.cache import state as cache_state
+
+    with cache_state.cache_lock:
+        cache_state.indexer_memory_cache[cache_module.CACHE_KEY_DETAILED] = (sample, time.monotonic() - 1.0)
+        cache_state.indexer_memory_cache.pop(cache_module.CACHE_KEY, None)
     assert cache_module.peek_indexer_ids_from_memory() is None
-    assert cache_module._indexer_ids_set == frozenset()
+    assert cache_state.indexer_ids_set == frozenset()
 
 
 @pytest.mark.asyncio
@@ -888,7 +893,7 @@ async def test_warm_cache_fast_paths_avoid_asyncio_to_thread() -> None:
         assert ids == frozenset({"idx1"})
         assert get_indexer_ids_from_cache() == frozenset({"idx1"})
 
-        with patch("app.api.streaming.stream_jackett_results_for_indexer", new_callable=AsyncMock):
+        with patch("app.api.streaming.queue.stream_jackett_results_for_indexer", new_callable=AsyncMock):
             async with managed_indexer_tasks(
                 ["idx1"],
                 "matrix",

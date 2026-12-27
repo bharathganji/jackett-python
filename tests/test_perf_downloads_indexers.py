@@ -23,25 +23,25 @@ from app.services.cache import (
     set_stale_fallback_indexers_in_memory,
 )
 from app.services.cpu_pool import close_cpu_pool, init_cpu_pool
-from app.services.download_clients.http import _get_qb_session_state, _get_transmission_session_state
+from app.services.download_clients.http import get_qb_session_state, get_transmission_session_state
 from app.services.download_clients.mutations import update_download_torrent_metadata
 from app.services.download_clients.qbittorrent.actions import (
-    _qb_update_metadata,
     _resolve_qb_partial_share_limit_groups,
+    qb_update_metadata,
 )
 from app.services.download_clients.schemas import (
     DownloadClientUpstreamError,
     DownloadTorrentMetadataRequest,
-    _QbSessionState,
-    _TransmissionSessionState,
-    _ValidatedItem,
+    QbSessionState,
+    TransmissionSessionState,
+    ValidatedItem,
 )
 from app.services.download_clients.sync_common import SYNC_JSON_OFFLOAD_MIN_BYTES
-from app.services.download_clients.transmission.actions import _transmission_update_metadata
-from app.services.download_clients.transmission.batch import _send_batch_transmission
+from app.services.download_clients.transmission.actions import transmission_update_metadata
+from app.services.download_clients.transmission.batch import send_batch_transmission
 from app.services.download_clients.transmission.probe import (
-    _probe_transmission,
-    _transmission_fetch_labels_best_effort,
+    probe_transmission,
+    transmission_fetch_labels_best_effort,
 )
 from app.services.download_clients.transmission.sync_state import (
     _apply_tr_delta,
@@ -97,7 +97,7 @@ def _make_tr_raw_torrent(tid: int, labels: list[str]) -> dict[str, Any]:
 @pytest.mark.asyncio
 async def test_transmission_labels_warm_sync_reuse_skips_torrent_get() -> None:
     cfg = make_tr_cfg()
-    state = _get_transmission_session_state(cfg)
+    state = get_transmission_session_state(cfg)
     state.session_id = "sid-1"
     state.rpc_version = 17
 
@@ -127,10 +127,10 @@ async def test_transmission_labels_warm_sync_reuse_skips_torrent_get() -> None:
         raise AssertionError(f"Unexpected RPC method: {method}")
 
     async with mock_async_client(handler) as client:
-        with patch("app.services.download_clients.transmission.probe._acquire_download_http_client") as mock_acquire:
+        with patch("app.services.download_clients.transmission.probe.acquire_download_http_client") as mock_acquire:
             mock_acquire.return_value.__aenter__ = AsyncMock(return_value=client)
             mock_acquire.return_value.__aexit__ = AsyncMock(return_value=None)
-            labels = await _transmission_fetch_labels_best_effort(cfg, state, 5.0)
+            labels = await transmission_fetch_labels_best_effort(cfg, state, 5.0)
             assert labels == ["anime", "hd", "movies"]
 
             # Delta sync updates cached labels on torrent add/removal
@@ -141,16 +141,16 @@ async def test_transmission_labels_warm_sync_reuse_skips_torrent_get() -> None:
                 {},
                 offload=False,
             )
-            labels_after_delta = await _transmission_fetch_labels_best_effort(cfg, state, 5.0)
+            labels_after_delta = await transmission_fetch_labels_best_effort(cfg, state, 5.0)
             assert labels_after_delta == ["anime", "hd", "z-tag"]
 
             # Warm sync_normalized_torrents reuse even when labels_cached_until was reset to 0.0
             state.labels_cached_until = 0.0
-            labels_from_sync = await _transmission_fetch_labels_best_effort(cfg, state, 5.0)
+            labels_from_sync = await transmission_fetch_labels_best_effort(cfg, state, 5.0)
             assert labels_from_sync == ["anime", "hd", "z-tag"]
 
-            # _probe_transmission skips warm_parallel torrent-get when fresh labels exist
-            info = await _probe_transmission(cfg, 5.0)
+            # probe_transmission skips warm_parallel torrent-get when fresh labels exist
+            info = await probe_transmission(cfg, 5.0)
 
     assert info.reachable is True
     assert info.available_tags == ["anime", "hd", "z-tag"]
@@ -160,7 +160,7 @@ async def test_transmission_labels_warm_sync_reuse_skips_torrent_get() -> None:
 @pytest.mark.asyncio
 async def test_transmission_labels_singleflight_coalesces_five_concurrent_callers() -> None:
     cfg = make_tr_cfg()
-    state = _TransmissionSessionState(session_id="sid-cold", rpc_version=17)
+    state = TransmissionSessionState(session_id="sid-cold", rpc_version=17)
     started = asyncio.Event()
     release = asyncio.Event()
     rpc_count = 0
@@ -181,10 +181,10 @@ async def test_transmission_labels_singleflight_coalesces_five_concurrent_caller
         )
 
     async with mock_async_client(handler) as client:
-        with patch("app.services.download_clients.transmission.probe._acquire_download_http_client") as mock_acquire:
+        with patch("app.services.download_clients.transmission.probe.acquire_download_http_client") as mock_acquire:
             mock_acquire.return_value.__aenter__ = AsyncMock(return_value=client)
             mock_acquire.return_value.__aexit__ = AsyncMock(return_value=None)
-            tasks = [asyncio.create_task(_transmission_fetch_labels_best_effort(cfg, state, 5.0)) for _ in range(5)]
+            tasks = [asyncio.create_task(transmission_fetch_labels_best_effort(cfg, state, 5.0)) for _ in range(5)]
             await wait_event(started)
             release.set()
             results = await asyncio.gather(*tasks)
@@ -198,7 +198,7 @@ async def test_transmission_labels_singleflight_coalesces_five_concurrent_caller
 @pytest.mark.asyncio
 async def test_transmission_labels_offloads_large_payload_to_thread(monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = make_tr_cfg()
-    state = _TransmissionSessionState(session_id="sid-large", rpc_version=17)
+    state = TransmissionSessionState(session_id="sid-large", rpc_version=17)
     large_torrents = [{"labels": [f"tag-{i:04d}"]} for i in range(3000)]
     payload_bytes = json.dumps({"result": "success", "arguments": {"torrents": large_torrents}}).encode("utf-8")
     assert len(payload_bytes) >= SYNC_JSON_OFFLOAD_MIN_BYTES
@@ -214,10 +214,10 @@ async def test_transmission_labels_offloads_large_payload_to_thread(monkeypatch:
     monkeypatch.setattr(asyncio, "to_thread", spy_to_thread)
 
     async with mock_async_client(lambda _req: httpx.Response(200, content=payload_bytes)) as client:
-        with patch("app.services.download_clients.transmission.probe._acquire_download_http_client") as mock_acquire:
+        with patch("app.services.download_clients.transmission.probe.acquire_download_http_client") as mock_acquire:
             mock_acquire.return_value.__aenter__ = AsyncMock(return_value=client)
             mock_acquire.return_value.__aexit__ = AsyncMock(return_value=None)
-            labels = await _transmission_fetch_labels_best_effort(cfg, state, 5.0)
+            labels = await transmission_fetch_labels_best_effort(cfg, state, 5.0)
 
     assert to_thread_calls == 1
     assert len(labels) == 3000
@@ -228,7 +228,7 @@ async def test_transmission_labels_offloads_large_payload_to_thread(monkeypatch:
 @pytest.mark.asyncio
 async def test_transmission_labels_invalidation_on_edit_and_batch_add() -> None:
     cfg = make_tr_cfg()
-    state = _get_transmission_session_state(cfg)
+    state = get_transmission_session_state(cfg)
     state.session_id = "sid-inv"
     state.rpc_version = 17
     await _apply_tr_full_snapshot(state, [_make_tr_raw_torrent(1, ["old-tag"])], {}, offload=False)
@@ -247,10 +247,10 @@ async def test_transmission_labels_invalidation_on_edit_and_batch_add() -> None:
         return httpx.Response(200, json={"result": "success", "arguments": {}})
 
     async with mock_async_client(edit_handler) as client:
-        with patch("app.services.download_clients.transmission.actions._acquire_download_http_client") as mock_acquire:
+        with patch("app.services.download_clients.transmission.actions.acquire_download_http_client") as mock_acquire:
             mock_acquire.return_value.__aenter__ = AsyncMock(return_value=client)
             mock_acquire.return_value.__aexit__ = AsyncMock(return_value=None)
-            await _transmission_update_metadata(
+            await transmission_update_metadata(
                 cfg,
                 ["a" * 40],
                 add_tags=["new-tag"],
@@ -272,7 +272,7 @@ async def test_transmission_labels_invalidation_on_edit_and_batch_add() -> None:
             json={"result": "success", "arguments": {"torrent-added": {"id": 2, "hashString": "b" * 40}}},
         )
 
-    item = _ValidatedItem(
+    item = ValidatedItem(
         index=0,
         id="1",
         title="Test",
@@ -281,10 +281,10 @@ async def test_transmission_labels_invalidation_on_edit_and_batch_add() -> None:
         download_url=None,
     )
     async with mock_async_client(batch_handler) as client:
-        with patch("app.services.download_clients.transmission.batch._acquire_download_http_client") as mock_acquire:
+        with patch("app.services.download_clients.transmission.batch.acquire_download_http_client") as mock_acquire:
             mock_acquire.return_value.__aenter__ = AsyncMock(return_value=client)
             mock_acquire.return_value.__aexit__ = AsyncMock(return_value=None)
-            await _send_batch_transmission(cfg, [item], ["batch-tag"], False, None, get_settings())
+            await send_batch_transmission(cfg, [item], ["batch-tag"], False, None, get_settings())
 
     assert state.labels_cached_until == 0.0
     assert state.sync_initialized is False
@@ -333,7 +333,7 @@ async def test_qb_metadata_bounds_write_concurrency_and_preserves_chained_order(
             active_posts -= 1
 
     async with mock_async_client(handler) as client:
-        state = _get_qb_session_state(cfg, client)
+        state = get_qb_session_state(cfg, client)
         state.authenticated = True
         state.sync_initialized = True
         state.sync_updated_at = time.monotonic()
@@ -341,7 +341,7 @@ async def test_qb_metadata_bounds_write_concurrency_and_preserves_chained_order(
             h: {"hash": h, "ratio_limit": 1.0, "seeding_time_limit": idx + 1} for idx, h in enumerate(hashes)
         }
 
-        with patch("app.services.download_clients.qbittorrent.actions._acquire_download_http_client") as mock_acquire:
+        with patch("app.services.download_clients.qbittorrent.actions.acquire_download_http_client") as mock_acquire:
             mock_acquire.return_value.__aenter__ = AsyncMock(return_value=client)
             mock_acquire.return_value.__aexit__ = AsyncMock(return_value=None)
             req = DownloadTorrentMetadataRequest(
@@ -368,7 +368,7 @@ async def test_qb_partial_share_limits_chunks_25_and_handles_invalid_cache_entri
 ) -> None:
     cfg = make_qb_cfg()
     hashes = [f"{i:040x}" for i in range(60)]
-    state = _QbSessionState(
+    state = QbSessionState(
         authenticated=True,
         sync_initialized=True,
         sync_updated_at=time.monotonic(),
@@ -443,19 +443,19 @@ async def test_qb_metadata_fail_fast_cancels_pending_writes() -> None:
         return httpx.Response(200, text="")
 
     async with mock_async_client(handler) as client:
-        state = _get_qb_session_state(cfg, client)
+        state = get_qb_session_state(cfg, client)
         state.authenticated = True
         state.sync_initialized = True
         state.sync_updated_at = time.monotonic()
         state.sync_raw_torrents = {
             h: {"hash": h, "ratio_limit": 1.0, "seeding_time_limit": idx + 1} for idx, h in enumerate(hashes)
         }
-        with patch("app.services.download_clients.qbittorrent.actions._acquire_download_http_client") as mock_acquire:
+        with patch("app.services.download_clients.qbittorrent.actions.acquire_download_http_client") as mock_acquire:
             mock_acquire.return_value.__aenter__ = AsyncMock(return_value=client)
             mock_acquire.return_value.__aexit__ = AsyncMock(return_value=None)
             with pytest.raises(DownloadClientUpstreamError) as exc_info:
                 await asyncio.wait_for(
-                    _qb_update_metadata(
+                    qb_update_metadata(
                         cfg,
                         hashes,
                         category=None,
@@ -492,16 +492,16 @@ async def test_qb_metadata_back_to_back_partial_edits_preserve_both_limits() -> 
         return httpx.Response(200, text="")
 
     async with mock_async_client(handler) as client:
-        state = _get_qb_session_state(cfg, client)
+        state = get_qb_session_state(cfg, client)
         state.authenticated = True
         state.sync_initialized = True
         state.sync_updated_at = time.monotonic()
         state.sync_raw_torrents = {h: {"hash": h, "ratio_limit": 1.0, "seeding_time_limit": 60}}
 
-        with patch("app.services.download_clients.qbittorrent.actions._acquire_download_http_client") as mock_acquire:
+        with patch("app.services.download_clients.qbittorrent.actions.acquire_download_http_client") as mock_acquire:
             mock_acquire.return_value.__aenter__ = AsyncMock(return_value=client)
             mock_acquire.return_value.__aexit__ = AsyncMock(return_value=None)
-            await _qb_update_metadata(
+            await qb_update_metadata(
                 cfg,
                 [h],
                 category=None,
@@ -511,7 +511,7 @@ async def test_qb_metadata_back_to_back_partial_edits_preserve_both_limits() -> 
                 ratio_limit=2.5,
                 timeout=5.0,
             )
-            await _qb_update_metadata(
+            await qb_update_metadata(
                 cfg,
                 [h],
                 category=None,
@@ -627,6 +627,7 @@ async def test_get_detailed_configured_indexers_dispatches_fused_worker_by_thres
         assert exc_obj.value.detail == INVALID_RESPONSE_FORMAT
 
 
+@pytest.mark.process_pool
 @pytest.mark.asyncio
 async def test_get_detailed_configured_indexers_process_pool_roundtrip(
     monkeypatch: pytest.MonkeyPatch,
@@ -676,7 +677,6 @@ def test_get_indexers_caches_json_and_gzip_with_etag_and_304(monkeypatch: pytest
     monkeypatch.setenv("GZIP_ENABLED", "true")
     monkeypatch.setenv("GZIP_MIN_BYTES", "100")
     reset_settings_cache()
-    reset_indexers_http_cache()
 
     indexers = _sample_detailed_indexers(10)
     set_detailed_configured_indexers_in_cache(indexers)
@@ -705,45 +705,46 @@ def test_get_indexers_caches_json_and_gzip_with_etag_and_304(monkeypatch: pytest
     ]
     assert indexers_ref == "#/components/schemas/IndexersResponse"
 
-    with TestClient(local_app) as client:
-        with (
-            patch.object(IndexerStatusItem, "model_validate", side_effect=spy_validate),
-            patch("app.api.indexers_http.gzip.compress", side_effect=spy_gzip),
-        ):
-            r1 = client.get("/indexers", headers={**AUTH_HEADERS, "Accept-Encoding": "gzip"})
-            assert r1.status_code == 200
-            etag = r1.headers.get("etag")
-            assert etag is not None and etag.startswith('"') and etag.endswith('"')
-            assert "Accept-Encoding" in r1.headers.get("vary", "")
-            assert r1.headers.get("content-encoding") == "gzip"
-            assert validate_calls == 10
-            assert gzip_calls == 1
+    with (
+        TestClient(local_app) as client,
+        patch.object(IndexerStatusItem, "model_validate", side_effect=spy_validate),
+        patch("app.api.indexers_http.gzip.compress", side_effect=spy_gzip),
+    ):
+        r1 = client.get("/indexers", headers={**AUTH_HEADERS, "Accept-Encoding": "gzip"})
+        assert r1.status_code == 200
+        etag = r1.headers.get("etag")
+        assert etag is not None
+        assert etag.startswith('"')
+        assert etag.endswith('"')
+        assert "Accept-Encoding" in r1.headers.get("vary", "")
+        assert r1.headers.get("content-encoding") == "gzip"
+        assert validate_calls == 10
+        assert gzip_calls == 1
 
-            # Second warm-cache request reuses cached JSON and cached gzip
-            r2 = client.get("/indexers", headers={**AUTH_HEADERS, "Accept-Encoding": "gzip"})
-            assert r2.status_code == 200
-            assert r2.headers.get("etag") == etag
-            assert r2.json() == r1.json()
-            assert validate_calls == 10
-            assert gzip_calls == 1
+        # Second warm-cache request reuses cached JSON and cached gzip
+        r2 = client.get("/indexers", headers={**AUTH_HEADERS, "Accept-Encoding": "gzip"})
+        assert r2.status_code == 200
+        assert r2.headers.get("etag") == etag
+        assert r2.json() == r1.json()
+        assert validate_calls == 10
+        assert gzip_calls == 1
 
-            # Conditional request with matching strong and weak ETag returns 304 with empty body
-            r3 = client.get("/indexers", headers={**AUTH_HEADERS, "If-None-Match": etag})
-            assert r3.status_code == 304
-            assert r3.content == b""
-            assert r3.headers.get("etag") == etag
-            assert "Accept-Encoding" in r3.headers.get("vary", "")
+        # Conditional request with matching strong and weak ETag returns 304 with empty body
+        r3 = client.get("/indexers", headers={**AUTH_HEADERS, "If-None-Match": etag})
+        assert r3.status_code == 304
+        assert r3.content == b""
+        assert r3.headers.get("etag") == etag
+        assert "Accept-Encoding" in r3.headers.get("vary", "")
 
-            r4 = client.get("/indexers", headers={**AUTH_HEADERS, "If-None-Match": f"W/{etag}"})
-            assert r4.status_code == 304
-            assert r4.content == b""
+        r4 = client.get("/indexers", headers={**AUTH_HEADERS, "If-None-Match": f"W/{etag}"})
+        assert r4.status_code == 304
+        assert r4.content == b""
 
 
 def test_get_indexers_circuit_breaker_invalidation_and_open_bypass(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CIRCUIT_BREAKER_FAILURE_THRESHOLD", "2")
     monkeypatch.setenv("CIRCUIT_BREAKER_COOLDOWN_SECONDS", "60")
     reset_settings_cache()
-    reset_indexers_http_cache()
 
     set_detailed_configured_indexers_in_cache(_sample_detailed_indexers(2))
     local_app = create_app()
@@ -786,7 +787,6 @@ def test_get_indexers_circuit_breaker_invalidation_and_open_bypass(monkeypatch: 
 
 
 def test_get_indexers_cache_invalidation_and_patched_loader_safety(monkeypatch: pytest.MonkeyPatch) -> None:
-    reset_indexers_http_cache()
     gen_start = get_detailed_indexers_cache_generation()
     set_detailed_configured_indexers_in_cache(_sample_detailed_indexers(2))
     assert get_detailed_indexers_cache_generation() > gen_start
@@ -822,7 +822,6 @@ def test_get_indexers_offloads_large_gzip_to_thread(monkeypatch: pytest.MonkeyPa
     monkeypatch.setenv("GZIP_ENABLED", "true")
     monkeypatch.setenv("GZIP_MIN_BYTES", "500")
     reset_settings_cache()
-    reset_indexers_http_cache()
 
     # Build > 65,536 bytes of JSON
     set_detailed_configured_indexers_in_cache(_sample_detailed_indexers(120))
@@ -851,7 +850,6 @@ def test_circuit_breaker_healthy_record_success_preserves_generation_and_http_ca
     monkeypatch.setenv("GZIP_ENABLED", "true")
     monkeypatch.setenv("GZIP_MIN_BYTES", "100")
     reset_settings_cache()
-    reset_indexers_http_cache()
 
     indexers = _sample_detailed_indexers(15)
     set_detailed_configured_indexers_in_cache(indexers)
@@ -929,7 +927,6 @@ def test_circuit_breaker_state_transitions_increment_generation_and_invalidate_s
     monkeypatch.setenv("CIRCUIT_BREAKER_FAILURE_THRESHOLD", "2")
     monkeypatch.setenv("CIRCUIT_BREAKER_COOLDOWN_SECONDS", "30")
     reset_settings_cache()
-    reset_indexers_http_cache()
 
     set_detailed_configured_indexers_in_cache(_sample_detailed_indexers(3))
     now_box = [500.0]
@@ -984,7 +981,6 @@ def test_open_circuit_polling_reuses_cached_base_payload_without_mutating(
     monkeypatch.setenv("CIRCUIT_BREAKER_FAILURE_THRESHOLD", "2")
     monkeypatch.setenv("CIRCUIT_BREAKER_COOLDOWN_SECONDS", "60")
     reset_settings_cache()
-    reset_indexers_http_cache()
 
     indexers = _sample_detailed_indexers(20)
     # Include a None optional field to verify exclude_none=True byte parity
@@ -1054,7 +1050,6 @@ def test_open_circuit_polling_reuses_cached_base_payload_without_mutating(
 
 
 def test_non_snapshot_fallback_does_not_pollute_base_cache_and_reset_clears_both_caches() -> None:
-    reset_indexers_http_cache()
     set_detailed_configured_indexers_in_cache(_sample_detailed_indexers(3))
 
     validate_calls = 0
@@ -1066,38 +1061,40 @@ def test_non_snapshot_fallback_does_not_pollute_base_cache_and_reset_clears_both
         return real_validate(obj, *args, **kwargs)
 
     local_app = create_app()
-    with TestClient(local_app) as client:
-        with patch.object(IndexerStatusItem, "model_validate", side_effect=spy_validate):
-            r1 = client.get("/indexers", headers=AUTH_HEADERS)
-            assert r1.status_code == 200
-            assert r1.json()["total"] == 3
-            assert validate_calls == 3
+    with (
+        TestClient(local_app) as client,
+        patch.object(IndexerStatusItem, "model_validate", side_effect=spy_validate),
+    ):
+        r1 = client.get("/indexers", headers=AUTH_HEADERS)
+        assert r1.status_code == 200
+        assert r1.json()["total"] == 3
+        assert validate_calls == 3
 
-            cached_base_before = indexers_http_module._cached_base_indexers_payload
-            assert cached_base_before is not None
-            assert len(cached_base_before.base_items) == 3
+        cached_base_before = indexers_http_module._cached_base_indexers_payload
+        assert cached_base_before is not None
+        assert len(cached_base_before.base_items) == 3
 
-            # Non-snapshot fallback uses direct validation without polluting the base cache
-            patched_list = _sample_detailed_indexers(4)
-            with patch("app.api.routes.load_detailed_indexers", new=AsyncMock(return_value=patched_list)):
-                r_patched = client.get("/indexers", headers=AUTH_HEADERS)
-            assert r_patched.status_code == 200
-            assert r_patched.json()["total"] == 4
-            assert validate_calls == 7
-            assert indexers_http_module._cached_base_indexers_payload is cached_base_before
+        # Non-snapshot fallback uses direct validation without polluting the base cache
+        patched_list = _sample_detailed_indexers(4)
+        with patch("app.api.routes.load_detailed_indexers", new=AsyncMock(return_value=patched_list)):
+            r_patched = client.get("/indexers", headers=AUTH_HEADERS)
+        assert r_patched.status_code == 200
+        assert r_patched.json()["total"] == 4
+        assert validate_calls == 7
+        assert indexers_http_module._cached_base_indexers_payload is cached_base_before
 
-            # Real snapshot request still hits both caches without re-validating
-            r_after_patched = client.get("/indexers", headers=AUTH_HEADERS)
-            assert r_after_patched.status_code == 200
-            assert r_after_patched.json()["total"] == 3
-            assert validate_calls == 7
+        # Real snapshot request still hits both caches without re-validating
+        r_after_patched = client.get("/indexers", headers=AUTH_HEADERS)
+        assert r_after_patched.status_code == 200
+        assert r_after_patched.json()["total"] == 3
+        assert validate_calls == 7
 
-            # reset_indexers_http_cache clears both HTTP snapshot and base payload caches
-            reset_indexers_http_cache()
-            assert indexers_http_module._cached_indexers_http_snapshot is None
-            assert indexers_http_module._cached_base_indexers_payload is None
+        # reset_indexers_http_cache clears both HTTP snapshot and base payload caches
+        reset_indexers_http_cache()
+        assert indexers_http_module._cached_indexers_http_snapshot is None
+        assert indexers_http_module._cached_base_indexers_payload is None
 
-            r_after_reset = client.get("/indexers", headers=AUTH_HEADERS)
-            assert r_after_reset.status_code == 200
-            assert r_after_reset.json()["total"] == 3
-            assert validate_calls == 10
+        r_after_reset = client.get("/indexers", headers=AUTH_HEADERS)
+        assert r_after_reset.status_code == 200
+        assert r_after_reset.json()["total"] == 3
+        assert validate_calls == 10

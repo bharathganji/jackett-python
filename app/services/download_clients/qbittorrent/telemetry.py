@@ -5,10 +5,10 @@ from typing import Any
 import httpx
 
 from app.services.download_clients.http import (
-    _acquire_download_http_client,
-    _get_or_create_qb_session_state,
-    _remaining_budget,
-    _run_primary_with_telemetry,
+    acquire_download_http_client,
+    get_or_create_qb_session_state,
+    remaining_budget,
+    run_primary_with_telemetry,
 )
 from app.services.download_clients.qbittorrent.auth import (
     _qb_ensure_authenticated,
@@ -24,9 +24,9 @@ from app.services.download_clients.qbittorrent.sync_state import (
     _parse_qb_fallback_torrents,
 )
 from app.services.download_clients.schemas import (
+    ConfiguredClient,
     DownloadClientUpstreamError,
-    _ConfiguredClient,
-    _QbSessionState,
+    QbSessionState,
 )
 from app.services.download_clients.sync_common import (
     CachedTorrentsPayload,
@@ -40,10 +40,9 @@ from app.services.download_helpers import (
 )
 
 __all__ = [
-    "_list_qb_torrents_json",
-    "_list_qb_torrents_payload",
-    "_list_qb_torrents_with_telemetry",
-    "_qb_seed_sync_for_free_space_best_effort",
+    "list_qb_torrents_json",
+    "list_qb_torrents_payload",
+    "list_qb_torrents_with_telemetry",
 ]
 
 
@@ -53,8 +52,8 @@ class _QbSyncUnavailableError(RuntimeError):
 
 async def _qb_fetch_transfer_info_best_effort(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
+    cfg: ConfiguredClient,
+    state: QbSessionState,
     timeout: float,
     *,
     deadline: float | None = None,
@@ -79,8 +78,8 @@ async def _qb_fetch_transfer_info_best_effort(
 
 async def _qb_fetch_speed_limit_mode_best_effort(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
+    cfg: ConfiguredClient,
+    state: QbSessionState,
     timeout: float,
     *,
     deadline: float | None = None,
@@ -103,8 +102,8 @@ async def _qb_fetch_speed_limit_mode_best_effort(
 
 async def _list_qb_torrents_fallback(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
+    cfg: ConfiguredClient,
+    state: QbSessionState,
     timeout: float,
     deadline: float,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -114,7 +113,7 @@ async def _list_qb_torrents_fallback(
     if preserved_free_space is not None:
         state.last_free_space_bytes = preserved_free_space
     state.reset_sync_cache()
-    response, telemetry_vals = await _run_primary_with_telemetry(
+    response, telemetry_vals = await run_primary_with_telemetry(
         _qb_get_authed(client, cfg, state, "/api/v2/torrents/info", timeout, deadline=deadline),
         [
             (_qb_fetch_transfer_info_best_effort(client, cfg, state, timeout, deadline=deadline), (None, None)),
@@ -138,8 +137,8 @@ async def _list_qb_torrents_fallback(
 
 async def _fetch_sync_once(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
+    cfg: ConfiguredClient,
+    state: QbSessionState,
     timeout: float,
     deadline: float,
 ) -> tuple[bool, bool]:
@@ -182,8 +181,8 @@ async def _fetch_sync_once(
 
 
 async def _execute_qb_sync_flight(
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
+    cfg: ConfiguredClient,
+    state: QbSessionState,
     timeout: float,
     *,
     clear_cookies: bool,
@@ -192,7 +191,7 @@ async def _execute_qb_sync_flight(
     deadline: float | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], bytes | None]:
     effective_deadline = deadline if deadline is not None else time.monotonic() + timeout
-    async with _acquire_download_http_client(timeout, client_type="qbittorrent") as client:
+    async with acquire_download_http_client(timeout, client_type="qbittorrent") as client:
         if clear_cookies:
             client.cookies.clear()
         if not await _qb_ensure_authenticated(client, cfg, state, timeout, deadline=effective_deadline):
@@ -224,14 +223,14 @@ async def _execute_qb_sync_flight(
 
 
 async def _run_qb_fallback_only(
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
+    cfg: ConfiguredClient,
+    state: QbSessionState,
     timeout: float,
     *,
     clear_cookies: bool,
     deadline: float,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], bytes | None]:
-    async with _acquire_download_http_client(timeout, client_type="qbittorrent") as client:
+    async with acquire_download_http_client(timeout, client_type="qbittorrent") as client:
         if clear_cookies:
             client.cookies.clear()
         if not await _qb_ensure_authenticated(client, cfg, state, timeout, deadline=deadline):
@@ -241,7 +240,7 @@ async def _run_qb_fallback_only(
 
 
 async def _run_qb_sync_singleflight(
-    cfg: _ConfiguredClient,
+    cfg: ConfiguredClient,
     timeout: float,
     *,
     encode_json: bool,
@@ -249,11 +248,11 @@ async def _run_qb_sync_singleflight(
     deadline: float | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], bytes | None]:
     effective_deadline = deadline if deadline is not None else time.monotonic() + timeout
-    wait_timeout = _remaining_budget(effective_deadline, timeout)
+    wait_timeout = remaining_budget(effective_deadline, timeout)
     if wait_timeout is None:
         raise TimeoutError("Download client request timed out")
 
-    state, switched = _get_or_create_qb_session_state(cfg)
+    state, switched = get_or_create_qb_session_state(cfg)
     try:
         return await run_sync_singleflight(
             state,
@@ -271,7 +270,7 @@ async def _run_qb_sync_singleflight(
     except _QbSyncUnavailableError:
         if not allow_fallback:
             raise
-        fallback_timeout = _remaining_budget(effective_deadline, timeout)
+        fallback_timeout = remaining_budget(effective_deadline, timeout)
         if fallback_timeout is None:
             raise TimeoutError("Download client request timed out") from None
         return await _run_qb_fallback_only(
@@ -280,8 +279,8 @@ async def _run_qb_sync_singleflight(
 
 
 async def _qb_seed_sync_for_free_space_best_effort(
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
+    cfg: ConfiguredClient,
+    state: QbSessionState,
     timeout: float,
     *,
     deadline: float | None = None,
@@ -302,16 +301,16 @@ async def _qb_seed_sync_for_free_space_best_effort(
         return None
 
 
-async def _list_qb_torrents_with_telemetry(
-    cfg: _ConfiguredClient,
+async def list_qb_torrents_with_telemetry(
+    cfg: ConfiguredClient,
     timeout: float,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     torrents, telemetry, _ = await _run_qb_sync_singleflight(cfg, timeout, encode_json=False)
     return torrents, telemetry
 
 
-async def _list_qb_torrents_json(
-    cfg: _ConfiguredClient,
+async def list_qb_torrents_json(
+    cfg: ConfiguredClient,
     timeout: float,
 ) -> bytes:
     torrents, telemetry, encoded = await _run_qb_sync_singleflight(cfg, timeout, encode_json=True)
@@ -325,13 +324,13 @@ async def _list_qb_torrents_json(
     )
 
 
-async def _list_qb_torrents_payload(
-    cfg: _ConfiguredClient,
+async def list_qb_torrents_payload(
+    cfg: ConfiguredClient,
     timeout: float,
     **http_kwargs: Any,
 ) -> CachedTorrentsPayload:
     flight_result = await _run_qb_sync_singleflight(cfg, timeout, encode_json=True)
-    state, _ = _get_or_create_qb_session_state(cfg)
+    state, _ = get_or_create_qb_session_state(cfg)
     return await finalize_torrents_http_payload(
         state, cfg.id, flight_result, encoder=_encode_torrents_response_json, **http_kwargs
     )

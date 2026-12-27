@@ -1,6 +1,5 @@
 import hashlib
 import json
-from collections.abc import Iterator
 from typing import Any
 from unittest.mock import patch
 
@@ -8,7 +7,6 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app.api import app
 from app.config import reset_settings_cache
 from app.services.download_helpers import (
     extract_magnet_infohash,
@@ -31,15 +29,6 @@ SAMPLE_B32_HASH_HEX = "0" * 40
 SAMPLE_MAGNET_B32 = "magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 
 
-@pytest.fixture
-def client() -> Iterator[TestClient]:
-    from app.services.download_clients import http as dc_http
-
-    with TestClient(app) as test_client:
-        dc_http._download_http_clients.clear()
-        yield test_client
-
-
 # ---------------------------------------------------------------------------
 # Save-path allowlist & infohash extraction unit tests
 # ---------------------------------------------------------------------------
@@ -57,7 +46,7 @@ def test_parse_and_validate_save_path_allowlist() -> None:
 
 
 @pytest.mark.parametrize(
-    "bad_path,allowlist",
+    ("bad_path", "allowlist"),
     [
         ("/downloads/movies", ""),  # allowlist not configured
         ("downloads/movies", "/downloads/movies"),  # relative path
@@ -69,7 +58,7 @@ def test_parse_and_validate_save_path_allowlist() -> None:
     ],
 )
 def test_validate_save_path_rejects_unsafe_paths(bad_path: str, allowlist: str) -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r".+"):
         validate_save_path(bad_path, allowlist)
 
 
@@ -630,8 +619,10 @@ def test_get_download_torrents_handles_malformed_json_nonfinite_progress_and_ope
     # Non-finite progress values (NaN / Inf) clamp to 0.0 instead of breaking strict JSON
     nan_item = normalize_qb_torrent({"hash": "a" * 40, "name": "nan", "progress": float("nan")})
     inf_item = normalize_qb_torrent({"hash": "b" * 40, "name": "inf", "progress": float("inf")})
-    assert nan_item is not None and nan_item["progress"] == 0.0
-    assert inf_item is not None and inf_item["progress"] == 0.0
+    assert nan_item is not None
+    assert nan_item["progress"] == 0.0
+    assert inf_item is not None
+    assert inf_item["progress"] == 0.0
 
     # OpenAPI schema still exposes DownloadTorrentsResponse
     openapi = client.get("/openapi.json").json()

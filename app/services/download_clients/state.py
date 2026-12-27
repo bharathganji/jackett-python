@@ -52,9 +52,9 @@ class DownloadTorrentDiagnosticsResponse(BaseModel):
 
 
 ClientType = Literal["qbittorrent", "transmission"]
-_ClientSessionKey = tuple[str, str, str]
-_TRANSPORT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.NetworkError)
-_TRANSMISSION_LABELS_MIN_RPC = 16
+ClientSessionKey = tuple[str, str, str]
+TRANSPORT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.NetworkError)
+TRANSMISSION_LABELS_MIN_RPC = 16
 
 
 def _validate_ratio_limit(value: object) -> object:
@@ -103,7 +103,7 @@ def _validate_non_negative_unique_indices(value: object) -> object:
     return value
 
 
-_TRANSMISSION_TORRENT_FIELDS = [
+TRANSMISSION_TORRENT_FIELDS = [
     "id",
     "hashString",
     "name",
@@ -134,7 +134,7 @@ _TRANSMISSION_TORRENT_FIELDS = [
 
 
 @dataclass(frozen=True)
-class _ConfiguredClient:
+class ConfiguredClient:
     id: str
     type: ClientType
     name: str
@@ -151,7 +151,7 @@ class _ConfiguredClient:
 
 
 @dataclass(frozen=True)
-class _ValidatedItem:
+class ValidatedItem:
     index: int
     id: str | None
     title: str | None
@@ -172,23 +172,23 @@ class _ValidatedItem:
 
 
 @dataclass
-class _SyncFlight:
+class SyncFlight:
     task: asyncio.Task[tuple[list[dict[str, Any]], dict[str, Any], bytes | None]]
     waiters: int = 0
 
 
 @dataclass
-class _LabelsFlight:
+class LabelsFlight:
     task: asyncio.Task[list[str]]
     waiters: int = 0
 
 
-_QbSyncFlight = _SyncFlight
-_TransmissionSyncFlight = _SyncFlight
+QbSyncFlight = SyncFlight
+TransmissionSyncFlight = SyncFlight
 
 
 @dataclass
-class _QbSessionState:
+class QbSessionState:
     authenticated: bool = False
     generation: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -208,7 +208,7 @@ class _QbSessionState:
     sync_cached_etag: str | None = None
     sync_cached_gzip: bytes | None = None
     sync_cached_gzip_level: int | None = None
-    sync_flight: _SyncFlight | None = None
+    sync_flight: SyncFlight | None = None
     last_free_space_bytes: int | None = None
 
     def invalidate_sync_response_cache(self) -> None:
@@ -231,7 +231,7 @@ class _QbSessionState:
 
 
 @dataclass
-class _TransmissionSessionState:
+class TransmissionSessionState:
     """Shared Transmission session ID state coordinated across probes and concurrent batch workers."""
 
     session_id: str | None = None
@@ -240,7 +240,7 @@ class _TransmissionSessionState:
     speed_limit_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     cached_labels: list[str] = field(default_factory=list)
     labels_cached_until: float = 0.0
-    labels_flight: _LabelsFlight | None = None
+    labels_flight: LabelsFlight | None = None
     sync_generation: int = 0
     sync_initialized: bool = False
     sync_session_id: str | None = None
@@ -256,7 +256,7 @@ class _TransmissionSessionState:
     sync_cached_etag: str | None = None
     sync_cached_gzip: bytes | None = None
     sync_cached_gzip_level: int | None = None
-    sync_flight: _SyncFlight | None = None
+    sync_flight: SyncFlight | None = None
     session_telemetry_alt_speed: bool | None = None
     session_telemetry_free_space: int | None = None
     session_telemetry_cached_until: float = 0.0

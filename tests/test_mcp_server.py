@@ -10,8 +10,9 @@ from starlette.testclient import TestClient
 
 from app.api import create_app
 from app.config import Settings
-from app.services import mcp_search as mcp_search_module
 from app.services.cache import DetailedIndexer, set_detailed_configured_indexers_in_cache
+from app.services.mcp_search import inspect as mcp_inspect_module
+from app.services.mcp_search import search as mcp_search_module
 from app.services.resilience import CircuitBreaker
 from tests.conftest import TEST_API_KEY, TEST_APP_AUTH_TOKEN, TEST_JACKETT_URL, bencode
 
@@ -200,7 +201,7 @@ def test_mcp_search_torrents_and_inspect_token_end_to_end(monkeypatch: pytest.Mo
             )
 
     monkeypatch.setattr(mcp_search_module, "ensure_jackett_auth_and_indexers", fake_ensure_auth)
-    monkeypatch.setattr("app.api.streaming.stream_jackett_results_for_indexer", fake_stream)
+    monkeypatch.setattr("app.api.streaming.queue.stream_jackett_results_for_indexer", fake_stream)
 
     torrent_bytes = _make_multifile_torrent_bytes(5)
     fetched_urls: list[str] = []
@@ -216,7 +217,7 @@ def test_mcp_search_torrents_and_inspect_token_end_to_end(monkeypatch: pytest.Mo
 
         return inspect_torrent_bytes(torrent_bytes)
 
-    monkeypatch.setattr(mcp_search_module, "inspect_jackett_torrent", fake_inspect_jackett)
+    monkeypatch.setattr(mcp_inspect_module, "inspect_jackett_torrent", fake_inspect_jackett)
 
     mcp_app = create_app(settings=settings, circuit_breaker_instance=CircuitBreaker(settings=settings))
     with TestClient(mcp_app, follow_redirects=False) as client:
@@ -249,7 +250,8 @@ def test_mcp_search_torrents_and_inspect_token_end_to_end(monkeypatch: pytest.Mo
         assert item["Details"] == "https://alpha.example/torrent/1"
         assert item.get("Poster") is None
         inspect_token = item["inspect_token"]
-        assert isinstance(inspect_token, str) and inspect_token.startswith("itok_")
+        assert isinstance(inspect_token, str)
+        assert inspect_token.startswith("itok_")
         assert all(force is False for _, _, force in fanout_calls)
 
         # 2. Repeated normalized query hits cache without second Jackett fanout

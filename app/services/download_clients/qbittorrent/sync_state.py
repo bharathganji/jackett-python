@@ -5,7 +5,7 @@ from typing import Any
 
 import httpx
 
-from app.services.download_clients.schemas import DownloadClientUpstreamError, _QbSessionState
+from app.services.download_clients.schemas import DownloadClientUpstreamError, QbSessionState
 from app.services.download_clients.sync_common import (
     JSON_ENCODE_OFFLOAD_MIN_ITEMS,
     SYNC_JSON_OFFLOAD_MIN_BYTES,
@@ -84,7 +84,7 @@ def _build_sync_fragments(normalized_map: dict[str, dict[str, Any]]) -> dict[str
 
 
 async def _apply_full_sync_snapshot(
-    state: _QbSessionState,
+    state: QbSessionState,
     payload: dict[str, Any],
     *,
     offload: bool,
@@ -143,7 +143,7 @@ def _build_delta_sync_updates(
 
 
 def _commit_delta_sync_updates(
-    state: _QbSessionState,
+    state: QbSessionState,
     merged_raw: dict[str, dict[str, Any]],
     normalized_updates: dict[str, dict[str, Any]],
     dropped_hashes: list[str],
@@ -160,7 +160,7 @@ def _commit_delta_sync_updates(
 
 
 async def _merge_delta_torrents(
-    state: _QbSessionState,
+    state: QbSessionState,
     raw_torrents: dict[str, Any],
     *,
     offload: bool = False,
@@ -185,7 +185,7 @@ async def _merge_delta_torrents(
     return changed
 
 
-def _remove_delta_torrents(state: _QbSessionState, torrents_removed: list[Any]) -> bool:
+def _remove_delta_torrents(state: QbSessionState, torrents_removed: list[Any]) -> bool:
     changed = False
     for removed_hash in torrents_removed:
         if isinstance(removed_hash, str):
@@ -198,7 +198,7 @@ def _remove_delta_torrents(state: _QbSessionState, torrents_removed: list[Any]) 
 
 
 async def _apply_incremental_sync_delta(
-    state: _QbSessionState,
+    state: QbSessionState,
     payload: dict[str, Any],
     *,
     offload: bool = False,
@@ -237,7 +237,7 @@ async def _apply_incremental_sync_delta(
 
 
 async def _ensure_cached_sync_json(
-    state: _QbSessionState,
+    state: QbSessionState,
     client_id: str,
     torrents: list[dict[str, Any]],
     telemetry: dict[str, Any],

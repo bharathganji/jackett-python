@@ -11,8 +11,8 @@ from app.services.auth import (
     IndexerExecutionBudget,
     IndexerQueueTimeoutError,
     JackettAuthError,
-    _get_with_auth_retry,
     get_jackett_cookie_cached,
+    get_with_auth_retry,
 )
 from app.services.cache import DetailedIndexer
 from app.services.cpu_pool import run_in_cpu_pool_with_fallback
@@ -79,7 +79,7 @@ async def _fetch_indexers_with_retries(
             raise httpx.TimeoutException("Timed out fetching indexers")
         attempt_timeout = min(timeout, remaining)
         try:
-            resp = await _get_with_auth_retry(
+            resp = await get_with_auth_retry(
                 active_client,
                 url,
                 params,
@@ -107,15 +107,6 @@ async def _fetch_indexers_with_retries(
                 f"Transient {_describe_transient_error(e)} fetching indexers, retrying ({attempt}/{max_retries})..."
             )
             await asyncio.sleep(delay)
-
-
-def _parse_indexers_response(response: httpx.Response) -> list[dict[str, Any]]:
-    try:
-        return _parse_indexers_json(response.content)
-    except ValueError as e:
-        cause = e.__cause__ if e.__cause__ is not None else e
-        logger.error(f"Failed to parse indexers JSON response ({type(cause).__name__})")
-        raise HTTPException(status_code=500, detail=INVALID_RESPONSE_FORMAT) from e
 
 
 async def _parse_indexers_response_offloaded(
@@ -204,7 +195,7 @@ async def _fetch_indexers_raw_response(
                 timeout=current_settings.INDEXER_TOTAL_TIMEOUT_SECONDS,
                 settings=settings,
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise _raise_indexers_http_error(exc) from exc
     if not resolved_cookie:
         raise HTTPException(status_code=400, detail="Jackett cookie is required")
@@ -232,7 +223,7 @@ async def _fetch_indexers_raw_response(
         return response, current_settings
     except HTTPException:
         raise
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise _raise_indexers_http_error(exc) from exc
 
 
@@ -252,7 +243,7 @@ async def fetch_indexers_data(
         return await _parse_indexers_response_offloaded(response, settings=current_settings)
     except HTTPException:
         raise
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise _raise_indexers_http_error(exc) from exc
 
 
@@ -290,7 +281,7 @@ async def get_detailed_configured_indexers(
             )
         except HTTPException:
             raise
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise _raise_indexers_http_error(exc) from exc
     else:
         indexers_data = await fetch_indexers_data(jackett_cookie, client=client, settings=settings)

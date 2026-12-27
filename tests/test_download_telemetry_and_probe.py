@@ -1,7 +1,6 @@
 import asyncio
 import json
 import time
-from collections.abc import Iterator
 from typing import Any
 from unittest.mock import patch
 from urllib.parse import parse_qs
@@ -10,20 +9,19 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app.api import app
 from app.config import get_settings, reset_settings_cache
 from app.services.download_clients import (
     DownloadClientUpstreamError,
     list_download_torrents,
     reset_download_client_state,
 )
-from app.services.download_clients.http import _get_transmission_session_state, _run_primary_with_telemetry
-from app.services.download_clients.qbittorrent import _list_qb_torrents_with_telemetry, _qb_set_speed_limit
-from app.services.download_clients.schemas import _ConfiguredClient, _ValidatedItem
+from app.services.download_clients.http import get_transmission_session_state, run_primary_with_telemetry
+from app.services.download_clients.qbittorrent import list_qb_torrents_with_telemetry, qb_set_speed_limit
+from app.services.download_clients.schemas import ConfiguredClient, ValidatedItem
 from app.services.download_clients.transmission import (
-    _probe_transmission,
-    _send_batch_transmission,
-    _transmission_set_speed_limit,
+    probe_transmission,
+    send_batch_transmission,
+    transmission_set_speed_limit,
 )
 from tests.conftest import TEST_APP_AUTH_TOKEN
 
@@ -32,19 +30,13 @@ MAGNET_1 = "magnet:?xt=urn:btih:1111111111111111111111111111111111111111"
 MAGNET_2 = "magnet:?xt=urn:btih:2222222222222222222222222222222222222222"
 
 
-@pytest.fixture
-def client() -> Iterator[TestClient]:
-    with TestClient(app) as test_client:
-        yield test_client
-
-
-def _make_tr_cfg(url: str = "https://tr.test/transmission/rpc") -> _ConfiguredClient:
+def _make_tr_cfg(url: str = "https://tr.test/transmission/rpc") -> ConfiguredClient:
     from tests.conftest import make_tr_cfg
 
     return make_tr_cfg(url=url)
 
 
-def _make_qb_cfg(url: str = "https://qb.test") -> _ConfiguredClient:
+def _make_qb_cfg(url: str = "https://qb.test") -> ConfiguredClient:
     from tests.conftest import make_qb_cfg
 
     return make_qb_cfg(url=url, username="", password="")
@@ -89,20 +81,20 @@ async def test_transmission_probe_projects_fields_caches_labels_and_invalidates_
 
     with (
         patch(
-            "app.services.download_clients.transmission.probe._acquire_download_http_client",
+            "app.services.download_clients.transmission.probe.acquire_download_http_client",
             side_effect=lambda timeout, client_type="transmission": httpx.AsyncClient(
                 transport=httpx.MockTransport(handler)
             ),
         ),
         patch(
-            "app.services.download_clients.transmission.batch._acquire_download_http_client",
+            "app.services.download_clients.transmission.batch.acquire_download_http_client",
             side_effect=lambda timeout, client_type="transmission": httpx.AsyncClient(
                 transport=httpx.MockTransport(handler)
             ),
         ),
     ):
         # First probe (cold): 409 handshake + projected session-get + torrent-get labels.
-        probe1 = await _probe_transmission(cfg, timeout=5.0)
+        probe1 = await probe_transmission(cfg, timeout=5.0)
         assert probe1.reachable is True
         assert probe1.default_save_path == "/downloads"
         assert probe1.available_tags == ["4k", "movies"]
@@ -113,26 +105,26 @@ async def test_transmission_probe_projects_fields_caches_labels_and_invalidates_
         # Second probe within 30s TTL: uses cached labels, 0 torrent-get calls!
         rpc_calls.clear()
         now = 1010.0
-        probe2 = await _probe_transmission(cfg, timeout=5.0)
+        probe2 = await probe_transmission(cfg, timeout=5.0)
         assert probe2.available_tags == ["4k", "movies"]
         assert len([c for c in rpc_calls if c["method"] == "torrent-get"]) == 0
         assert len([c for c in rpc_calls if c["method"] == "session-get"]) == 1
 
         # Sending a batch with non-empty labels invalidates the label cache.
-        await _send_batch_transmission(
+        await send_batch_transmission(
             cfg,
-            [_ValidatedItem(index=0, id="1", title="T1", magnet_uri=MAGNET_1, download_url=None, info_hash=None)],
+            [ValidatedItem(index=0, id="1", title="T1", magnet_uri=MAGNET_1, download_url=None, info_hash=None)],
             tags=["new-label"],
             paused=False,
             save_path=None,
             settings=get_settings(),
         )
-        state = _get_transmission_session_state(cfg)
+        state = get_transmission_session_state(cfg)
         assert state.labels_cached_until == 0.0
 
         # Next probe (warm session id) runs session-get + torrent-get in parallel.
         rpc_calls.clear()
-        probe3 = await _probe_transmission(cfg, timeout=5.0)
+        probe3 = await probe_transmission(cfg, timeout=5.0)
         assert probe3.available_tags == ["4k", "movies"]
         assert len([c for c in rpc_calls if c["method"] == "torrent-get"]) == 1
 
@@ -155,19 +147,19 @@ async def test_transmission_probe_discards_labels_when_rpc_below_16_and_never_ca
 
     cfg = _make_tr_cfg("https://tr-old.test/transmission/rpc")
     # Warm session_id so probe runs parallel path.
-    _get_transmission_session_state(cfg).session_id = "sid-warm"
+    get_transmission_session_state(cfg).session_id = "sid-warm"
 
     with patch(
-        "app.services.download_clients.transmission.probe._acquire_download_http_client",
+        "app.services.download_clients.transmission.probe.acquire_download_http_client",
         side_effect=lambda timeout, client_type="transmission": httpx.AsyncClient(
             transport=httpx.MockTransport(handler)
         ),
     ):
-        probe = await _probe_transmission(cfg, timeout=5.0)
+        probe = await probe_transmission(cfg, timeout=5.0)
 
     assert probe.reachable is True
     assert probe.available_tags == []
-    state = _get_transmission_session_state(cfg)
+    state = get_transmission_session_state(cfg)
     assert state.labels_cached_until == 0.0
 
 
@@ -218,12 +210,12 @@ async def test_qb_queue_uses_single_sync_maindata_snapshot_without_legacy_calls(
 
     cfg = _make_qb_cfg()
     with patch(
-        "app.services.download_clients.qbittorrent.telemetry._acquire_download_http_client",
+        "app.services.download_clients.qbittorrent.telemetry.acquire_download_http_client",
         side_effect=lambda timeout, client_type="qbittorrent": httpx.AsyncClient(
             transport=httpx.MockTransport(handler)
         ),
     ):
-        items, telemetry = await _list_qb_torrents_with_telemetry(cfg, timeout=5.0)
+        items, telemetry = await list_qb_torrents_with_telemetry(cfg, timeout=5.0)
 
     assert paths == ["/api/v2/sync/maindata"]
     assert len(items) == 1
@@ -262,12 +254,12 @@ async def test_qb_queue_falls_back_to_legacy_endpoints_when_sync_maindata_fails(
 
     cfg = _make_qb_cfg("https://qb-legacy.test")
     with patch(
-        "app.services.download_clients.qbittorrent.telemetry._acquire_download_http_client",
+        "app.services.download_clients.qbittorrent.telemetry.acquire_download_http_client",
         side_effect=lambda timeout, client_type="qbittorrent": httpx.AsyncClient(
             transport=httpx.MockTransport(handler)
         ),
     ):
-        items, telemetry = await _list_qb_torrents_with_telemetry(cfg, timeout=5.0)
+        items, telemetry = await list_qb_torrents_with_telemetry(cfg, timeout=5.0)
 
     # sync/maindata called only once, then fell back cleanly to legacy endpoints.
     assert paths.count("/api/v2/sync/maindata") == 1
@@ -300,7 +292,7 @@ async def test_run_primary_with_telemetry_cancels_siblings_on_primary_failure() 
             raise
 
     with pytest.raises(RuntimeError, match="primary boom"):
-        await _run_primary_with_telemetry(
+        await run_primary_with_telemetry(
             failing_primary(),
             [(slow_telemetry(), None)],
             deadline=time.monotonic() + 5.0,
@@ -325,7 +317,7 @@ async def test_run_primary_with_telemetry_bounds_tail_wait_and_returns_fallback(
             raise
 
     primary_res, telemetry_res = await asyncio.wait_for(
-        _run_primary_with_telemetry(
+        run_primary_with_telemetry(
             fast_primary(),
             [(hanging_telemetry(), "fallback")],
             deadline=time.monotonic() + 5.0,
@@ -347,9 +339,11 @@ async def test_download_queue_maps_timeout_error_to_504(monkeypatch: pytest.Monk
     async def slow_list(*args: Any, **kwargs: Any) -> Any:
         raise TimeoutError("Download client request timed out")
 
-    with patch("app.services.download_clients.service._list_qb_torrents_with_telemetry", side_effect=slow_list):
-        with pytest.raises(DownloadClientUpstreamError) as exc_info:
-            await list_download_torrents("qbittorrent")
+    with (
+        patch("app.services.download_clients.service.list_qb_torrents_with_telemetry", side_effect=slow_list),
+        pytest.raises(DownloadClientUpstreamError) as exc_info,
+    ):
+        await list_download_torrents("qbittorrent")
     assert exc_info.value.status_code == 504
 
 
@@ -380,14 +374,14 @@ async def test_qb_concurrent_alt_speed_enable_does_not_double_toggle() -> None:
     cfg = _make_qb_cfg("https://qb-lock.test")
 
     with patch(
-        "app.services.download_clients.qbittorrent.actions._acquire_download_http_client",
+        "app.services.download_clients.qbittorrent.actions.acquire_download_http_client",
         side_effect=lambda timeout, client_type="qbittorrent": httpx.AsyncClient(
             transport=httpx.MockTransport(handler)
         ),
     ):
         res1, res2 = await asyncio.gather(
-            _qb_set_speed_limit(cfg, True, timeout=5.0),
-            _qb_set_speed_limit(cfg, True, timeout=5.0),
+            qb_set_speed_limit(cfg, True, timeout=5.0),
+            qb_set_speed_limit(cfg, True, timeout=5.0),
         )
 
     assert alt_mode is True
@@ -426,14 +420,14 @@ async def test_transmission_speed_limit_lock_serializes_concurrent_updates_and_r
     cfg = _make_tr_cfg("https://tr-lock.test/transmission/rpc")
 
     with patch(
-        "app.services.download_clients.transmission.actions._acquire_download_http_client",
+        "app.services.download_clients.transmission.actions.acquire_download_http_client",
         side_effect=lambda timeout, client_type="transmission": httpx.AsyncClient(
             transport=httpx.MockTransport(handler)
         ),
     ):
         results = await asyncio.gather(
-            _transmission_set_speed_limit(cfg, True, timeout=5.0),
-            _transmission_set_speed_limit(cfg, True, timeout=5.0),
+            transmission_set_speed_limit(cfg, True, timeout=5.0),
+            transmission_set_speed_limit(cfg, True, timeout=5.0),
             return_exceptions=True,
         )
 
@@ -441,7 +435,7 @@ async def test_transmission_speed_limit_lock_serializes_concurrent_updates_and_r
     assert any(isinstance(r, Exception) for r in results)
     assert any(r is True for r in results)
     # Lock must be released after error so subsequent calls succeed.
-    assert not _get_transmission_session_state(cfg).speed_limit_lock.locked()
+    assert not get_transmission_session_state(cfg).speed_limit_lock.locked()
 
 
 # ---------------------------------------------------------------------------
@@ -471,7 +465,7 @@ def test_qb_per_item_batch_overrides_and_precedence(
         return httpx.Response(200, text="")
 
     with patch(
-        "app.services.download_clients.qbittorrent.batch._acquire_download_http_client",
+        "app.services.download_clients.qbittorrent.batch.acquire_download_http_client",
         side_effect=lambda timeout, client_type="qbittorrent": httpx.AsyncClient(
             transport=httpx.MockTransport(handler)
         ),
@@ -547,7 +541,7 @@ def test_transmission_per_item_batch_overrides_and_fail_fast_save_path(
         return httpx.Response(200, json={"result": "success", "arguments": {}})
 
     with patch(
-        "app.services.download_clients.transmission.batch._acquire_download_http_client",
+        "app.services.download_clients.transmission.batch.acquire_download_http_client",
         side_effect=lambda timeout, client_type="transmission": httpx.AsyncClient(
             transport=httpx.MockTransport(handler)
         ),
@@ -635,18 +629,18 @@ async def test_transmission_warm_probe_stays_reachable_when_labels_are_slow() ->
         return httpx.Response(200, json={"result": "success", "arguments": {}})
 
     cfg = _make_tr_cfg("https://tr-slow-labels.test/transmission/rpc")
-    state = _get_transmission_session_state(cfg)
+    state = get_transmission_session_state(cfg)
     state.session_id = "sid-warm"
     state.rpc_version = 17
     state.labels_cached_until = 0.0
 
     with patch(
-        "app.services.download_clients.transmission.probe._acquire_download_http_client",
+        "app.services.download_clients.transmission.probe.acquire_download_http_client",
         side_effect=lambda timeout, client_type="transmission": httpx.AsyncClient(
             transport=httpx.MockTransport(handler)
         ),
     ):
-        info = await asyncio.wait_for(_probe_transmission(cfg, timeout=0.15), timeout=5.0)
+        info = await asyncio.wait_for(probe_transmission(cfg, timeout=0.15), timeout=5.0)
 
     assert info.reachable is True
     assert info.default_save_path == "/downloads"
@@ -676,18 +670,18 @@ async def test_transmission_warm_probe_cancels_label_task_when_session_get_fails
         return httpx.Response(200, json={"result": "success", "arguments": {}})
 
     cfg = _make_tr_cfg("https://tr-fail-session.test/transmission/rpc")
-    state = _get_transmission_session_state(cfg)
+    state = get_transmission_session_state(cfg)
     state.session_id = "sid-warm"
     state.rpc_version = 17
     state.labels_cached_until = 0.0
 
     with patch(
-        "app.services.download_clients.transmission.probe._acquire_download_http_client",
+        "app.services.download_clients.transmission.probe.acquire_download_http_client",
         side_effect=lambda timeout, client_type="transmission": httpx.AsyncClient(
             transport=httpx.MockTransport(handler)
         ),
     ):
-        info = await _probe_transmission(cfg, timeout=1.0)
+        info = await probe_transmission(cfg, timeout=1.0)
 
     assert info.reachable is False
     assert label_cancelled.is_set()
@@ -720,18 +714,18 @@ async def test_transmission_batch_enforces_deadline_across_lock_waits_and_409_ro
 
     cfg = _make_tr_cfg("https://tr-deadline.test/transmission/rpc")
     items = [
-        _ValidatedItem(index=0, id="i0", title="T0", magnet_uri=MAGNET_1, download_url=None, info_hash=None),
-        _ValidatedItem(index=1, id="i1", title="T1", magnet_uri=MAGNET_2, download_url=None, info_hash=None),
+        ValidatedItem(index=0, id="i0", title="T0", magnet_uri=MAGNET_1, download_url=None, info_hash=None),
+        ValidatedItem(index=1, id="i1", title="T1", magnet_uri=MAGNET_2, download_url=None, info_hash=None),
     ]
 
     with patch(
-        "app.services.download_clients.transmission.batch._acquire_download_http_client",
+        "app.services.download_clients.transmission.batch.acquire_download_http_client",
         side_effect=lambda timeout, client_type="transmission": httpx.AsyncClient(
             transport=httpx.MockTransport(handler)
         ),
     ):
         results = await asyncio.wait_for(
-            _send_batch_transmission(
+            send_batch_transmission(
                 cfg,
                 items,
                 tags=[],
@@ -751,7 +745,7 @@ async def test_transmission_batch_enforces_deadline_across_lock_waits_and_409_ro
 
 @pytest.mark.asyncio
 async def test_transmission_409_guards_headerless_same_id_and_allows_concurrent_rotation() -> None:
-    from app.services.download_clients.schemas import _TransmissionSessionState
+    from app.services.download_clients.schemas import TransmissionSessionState
     from app.services.download_clients.transmission.rpc import (
         _transmission_rpc_call,
         _transmission_rpc_call_shared,
@@ -767,7 +761,7 @@ async def test_transmission_409_guards_headerless_same_id_and_allows_concurrent_
         headerless_calls.append(request.headers.get("X-Transmission-Session-Id"))
         return httpx.Response(409)
 
-    state = _TransmissionSessionState(session_id="stale-sid")
+    state = TransmissionSessionState(session_id="stale-sid")
     async with httpx.AsyncClient(transport=httpx.MockTransport(headerless_handler)) as client:
         resp = await _transmission_rpc_call_shared(client, cfg, payload, state, timeout=2.0)
     assert resp.status_code == 409
@@ -780,7 +774,7 @@ async def test_transmission_409_guards_headerless_same_id_and_allows_concurrent_
         same_id_calls.append(request.headers.get("X-Transmission-Session-Id"))
         return httpx.Response(409, headers={"X-Transmission-Session-Id": "stale-sid"})
 
-    state_same = _TransmissionSessionState(session_id="stale-sid")
+    state_same = TransmissionSessionState(session_id="stale-sid")
     async with httpx.AsyncClient(transport=httpx.MockTransport(same_id_handler)) as client:
         resp_shared = await _transmission_rpc_call_shared(client, cfg, payload, state_same, timeout=2.0)
         resp_direct, sid_after = await _transmission_rpc_call(client, cfg, payload, "stale-sid", timeout=2.0)
@@ -791,7 +785,7 @@ async def test_transmission_409_guards_headerless_same_id_and_allows_concurrent_
 
     # 3. Concurrent rotation by another coroutine to a different ID still retries once.
     concurrent_calls: list[str | None] = []
-    state_concurrent = _TransmissionSessionState(session_id="sid-old")
+    state_concurrent = TransmissionSessionState(session_id="sid-old")
 
     def concurrent_handler(request: httpx.Request) -> httpx.Response:
         sid = request.headers.get("X-Transmission-Session-Id")

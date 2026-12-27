@@ -4,14 +4,14 @@ from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from typing import Any
 
-from app.services.download_clients.config import _client_info
+from app.services.download_clients.config import client_info
 from app.services.download_clients.schemas import (
+    ConfiguredClient,
     DownloadClientInfo,
     DownloadClientsResponse,
-    _ConfiguredClient,
 )
 
-_ClientProbeKey = tuple[tuple[_ConfiguredClient, ...], str | None]
+_ClientProbeKey = tuple[tuple[ConfiguredClient, ...], str | None]
 
 
 @dataclass
@@ -86,7 +86,7 @@ def _store_cached_client_probe(
 
 async def _run_client_probe_singleflight(
     cache_key: _ClientProbeKey,
-    configured: list[_ConfiguredClient],
+    configured: list[ConfiguredClient],
     default_client_id: str | None,
     coro_factory: Callable[[], Coroutine[Any, Any, DownloadClientsResponse]],
     wait_timeout: float,
@@ -105,7 +105,7 @@ async def _run_client_probe_singleflight(
                 return result.model_copy(deep=True)
         except TimeoutError:
             return DownloadClientsResponse(
-                clients=[_client_info(cfg, reachable=False, categories=[]) for cfg in configured],
+                clients=[client_info(cfg, reachable=False, categories=[]) for cfg in configured],
                 default_client_id=default_client_id,
             )
     finally:
@@ -119,10 +119,10 @@ async def _run_client_probe_singleflight(
 
 
 async def _probe_download_clients_cached(
-    configured: list[_ConfiguredClient],
+    configured: list[ConfiguredClient],
     default_client_id: str | None,
     *,
-    probe_client: Callable[[_ConfiguredClient, float], Coroutine[Any, Any, DownloadClientInfo]],
+    probe_client: Callable[[ConfiguredClient, float], Coroutine[Any, Any, DownloadClientInfo]],
     timeout: float,
     ttl: float,
 ) -> DownloadClientsResponse:

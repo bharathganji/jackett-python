@@ -1,12 +1,10 @@
 import json
-from collections.abc import Iterator
 from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app.api import app
 from app.services import cache as cache_module
 from app.services.jackett_client import circuit_breaker, get_detailed_configured_indexers
 from app.services.torznab import (
@@ -60,12 +58,6 @@ SAMPLE_TORZNAB_RSS = b"""<?xml version="1.0" encoding="UTF-8"?>
   </channel>
 </rss>
 """
-
-
-@pytest.fixture
-def client() -> Iterator[TestClient]:
-    with TestClient(app) as test_client:
-        yield test_client
 
 
 def _parse_sse_response_text(text: str) -> list[tuple[str | None, str]]:
@@ -279,7 +271,7 @@ def test_search_id_only_movie_streams_torznab_results_and_normalizes_imdb_id(cli
 
     with (
         patch(
-            "app.api.streaming.ensure_jackett_auth_and_indexers",
+            "app.api.streaming.generators.ensure_jackett_auth_and_indexers",
             new_callable=AsyncMock,
             return_value=("cookie", {"movie_idx"}),
         ),
@@ -351,7 +343,7 @@ def test_search_tv_uses_torznab_and_falls_back_to_json_for_unsupported_indexers(
 
     with (
         patch(
-            "app.api.streaming.ensure_jackett_auth_and_indexers",
+            "app.api.streaming.generators.ensure_jackett_auth_and_indexers",
             new_callable=AsyncMock,
             return_value=("cookie", {"tv_idx", "text_only_idx", "err_idx"}),
         ),
@@ -385,7 +377,7 @@ def test_single_indexer_structured_search_and_circuit_breaker(client: TestClient
     mock_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     with (
         patch(
-            "app.api.streaming.ensure_jackett_auth_and_indexers",
+            "app.api.streaming.generators.ensure_jackett_auth_and_indexers",
             new_callable=AsyncMock,
             return_value=("cookie", {"bad_xml_idx"}),
         ),
@@ -489,7 +481,7 @@ def test_search_route_rejects_utf16le_dtd_torznab_payload(client: TestClient) ->
 
     with (
         patch(
-            "app.api.streaming.ensure_jackett_auth_and_indexers",
+            "app.api.streaming.generators.ensure_jackett_auth_and_indexers",
             new_callable=AsyncMock,
             return_value=("cookie", {"utf16_idx"}),
         ),
@@ -598,7 +590,7 @@ def test_imdb_normalization_and_search_route_validation(client: TestClient) -> N
     )
     with (
         patch(
-            "app.api.streaming.ensure_jackett_auth_and_indexers",
+            "app.api.streaming.generators.ensure_jackett_auth_and_indexers",
             new_callable=AsyncMock,
             return_value=("cookie", {"movie_idx"}),
         ),
@@ -1062,7 +1054,7 @@ def test_search_music_and_book_routes_dispatch_torznab_and_negative_cache_fallba
 
     with (
         patch(
-            "app.api.streaming.ensure_jackett_auth_and_indexers",
+            "app.api.streaming.generators.ensure_jackett_auth_and_indexers",
             new_callable=AsyncMock,
             return_value=("cookie", {"music_idx", "music_501_idx", "book_idx"}),
         ),

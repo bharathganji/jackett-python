@@ -7,15 +7,15 @@ from collections.abc import Iterable
 import httpx
 
 from app.config import Settings
-from app.services.download_clients.http import _remaining_budget
+from app.services.download_clients.http import remaining_budget
 from app.services.download_clients.qbittorrent.actions import _qb_post_pause_or_resume
 from app.services.download_clients.qbittorrent.auth import _qb_get_authed, _qb_post_authed
 from app.services.download_clients.qbittorrent.payload import _PreparedQbItem
 from app.services.download_clients.schemas import (
+    ConfiguredClient,
     DownloadItemResult,
-    _ConfiguredClient,
-    _QbSessionState,
-    _ValidatedItem,
+    QbSessionState,
+    ValidatedItem,
 )
 
 logger = logging.getLogger(__name__)
@@ -27,8 +27,8 @@ _QB_ROLLBACK_DELETE_TIMEOUT_SECONDS = 3.0
 
 async def _qb_fetch_hash_chunk_best_effort(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
+    cfg: ConfiguredClient,
+    state: QbSessionState,
     timeout: float,
     chunk: list[str],
     semaphore: asyncio.Semaphore,
@@ -37,7 +37,7 @@ async def _qb_fetch_hash_chunk_best_effort(
     found: set[str] = set()
     try:
         async with semaphore:
-            step_timeout = _remaining_budget(deadline, timeout) if deadline is not None else timeout
+            step_timeout = remaining_budget(deadline, timeout) if deadline is not None else timeout
             if step_timeout is None:
                 return found
             response = await _qb_get_authed(
@@ -64,8 +64,8 @@ async def _qb_fetch_hash_chunk_best_effort(
 
 async def _qb_fetch_existing_hashes_best_effort(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
+    cfg: ConfiguredClient,
+    state: QbSessionState,
     timeout: float,
     hashes: Iterable[str],
     *,
@@ -110,11 +110,11 @@ def _mark_duplicates_and_claim(
 
 
 def _partition_upfront_qb_items(
-    items: list[_ValidatedItem],
+    items: list[ValidatedItem],
     existing_hashes: set[str],
-) -> tuple[dict[int, _PreparedQbItem], list[_ValidatedItem]]:
+) -> tuple[dict[int, _PreparedQbItem], list[ValidatedItem]]:
     prepared_by_index: dict[int, _PreparedQbItem] = {}
-    to_prepare: list[_ValidatedItem] = []
+    to_prepare: list[ValidatedItem] = []
     for item in items:
         if item.info_hash and item.info_hash in existing_hashes:
             prepared_by_index[item.index] = _PreparedQbItem(
@@ -128,8 +128,8 @@ def _partition_upfront_qb_items(
 
 
 def _partition_ready_and_fetch_items(
-    to_prepare: list[_ValidatedItem],
-) -> tuple[list[_ValidatedItem], list[_ValidatedItem], list[_ValidatedItem]]:
+    to_prepare: list[ValidatedItem],
+) -> tuple[list[ValidatedItem], list[ValidatedItem], list[ValidatedItem]]:
     """
     Split to_prepare into:
     - ready_magnets: magnet_uri items safe to submit immediately
@@ -137,9 +137,9 @@ def _partition_ready_and_fetch_items(
     - deferred_magnets: magnet_uri items whose upfront info_hash appears on an earlier fetch item
     """
     earlier_fetch_hashes: set[str] = set()
-    ready_magnets: list[_ValidatedItem] = []
-    fetch_items: list[_ValidatedItem] = []
-    deferred_magnets: list[_ValidatedItem] = []
+    ready_magnets: list[ValidatedItem] = []
+    fetch_items: list[ValidatedItem] = []
+    deferred_magnets: list[ValidatedItem] = []
 
     for item in to_prepare:
         if item.magnet_uri is None:
@@ -189,8 +189,8 @@ def _record_ready_results(
 
 async def _qb_rollback_added_torrent(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
+    cfg: ConfiguredClient,
+    state: QbSessionState,
     info_hash: str,
 ) -> bool:
     """Best-effort delete of a newly added torrent with deleteFiles=false after a post-add failure."""
@@ -214,8 +214,8 @@ async def _qb_rollback_added_torrent(
 
 async def _qb_resume_after_file_selection(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
+    cfg: ConfiguredClient,
+    state: QbSessionState,
     hashes_param: str,
     settings: Settings,
     deadline: float,
@@ -223,7 +223,7 @@ async def _qb_resume_after_file_selection(
     semaphore: asyncio.Semaphore | None = None,
 ) -> str | None:
     async def _do_resume() -> str | None:
-        resume_timeout = _remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
+        resume_timeout = remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
         if resume_timeout is None:
             return "Batch download deadline exceeded"
         try:
@@ -244,15 +244,15 @@ async def _qb_resume_after_file_selection(
 
 async def _qb_post_file_prio_once(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
+    cfg: ConfiguredClient,
+    state: QbSessionState,
     payload: dict[str, str],
     settings: Settings,
     deadline: float,
     semaphore: asyncio.Semaphore | None,
 ) -> tuple[int | None, str | None]:
     async def _call() -> tuple[int | None, str | None]:
-        prio_timeout = _remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
+        prio_timeout = remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
         if prio_timeout is None:
             return None, "Batch download deadline exceeded"
         try:
@@ -271,8 +271,8 @@ async def _qb_post_file_prio_once(
 
 async def _qb_apply_unwanted_files_after_add(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
+    cfg: ConfiguredClient,
+    state: QbSessionState,
     info_hash: str,
     unwanted_indices: tuple[int, ...],
     requested_paused: bool,
@@ -308,8 +308,8 @@ async def _qb_apply_unwanted_files_after_add(
 
 async def _qb_handle_post_add_file_selection(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
+    cfg: ConfiguredClient,
+    state: QbSessionState,
     info_hash: str,
     unwanted_indices: tuple[int, ...],
     requested_paused: bool,

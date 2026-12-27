@@ -14,16 +14,16 @@ from app.services.download_clients.probe_cache import (
     _reset_client_probe_cache,
 )
 from app.services.download_clients.schemas import (
+    ClientSessionKey,
     ClientType,
+    ConfiguredClient,
     DownloadClientConfigError,
     DownloadClientUpstreamError,
     DownloadItemResult,
     DownloadItemValidationError,
-    _ClientSessionKey,
-    _ConfiguredClient,
-    _QbSessionState,
-    _TransmissionSessionState,
-    _ValidatedItem,
+    QbSessionState,
+    TransmissionSessionState,
+    ValidatedItem,
 )
 from app.services.http_client import install_pool_orphan_guard
 
@@ -31,8 +31,8 @@ logger = logging.getLogger(__name__)
 
 _CLIENT_TYPES: tuple[ClientType, ...] = ("qbittorrent", "transmission")
 _download_http_clients: dict[ClientType, httpx.AsyncClient] = {}
-_qb_sessions: dict[_ClientSessionKey, _QbSessionState] = {}
-_transmission_sessions: dict[_ClientSessionKey, _TransmissionSessionState] = {}
+_qb_sessions: dict[ClientSessionKey, QbSessionState] = {}
+_transmission_sessions: dict[ClientSessionKey, TransmissionSessionState] = {}
 
 
 def _create_download_http_client(timeout: float) -> httpx.AsyncClient:
@@ -89,7 +89,7 @@ async def close_download_http_client() -> None:
         + _collect_and_clear_sync_flights(_transmission_sessions)
         + _collect_and_clear_client_probe_flights()
     )
-    await _cancel_and_await_tasks(sync_tasks)
+    await cancel_and_await_tasks(sync_tasks)
     clients_to_close = list(_download_http_clients.values())
     _download_http_clients.clear()
     for client in clients_to_close:
@@ -114,7 +114,7 @@ def reset_download_client_state() -> None:
 
 
 @asynccontextmanager
-async def _acquire_download_http_client(
+async def acquire_download_http_client(
     timeout: float,
     client_type: ClientType = "qbittorrent",
 ) -> AsyncIterator[httpx.AsyncClient]:
@@ -131,11 +131,11 @@ async def _acquire_download_http_client(
         yield temp_client
 
 
-def _session_key(cfg: _ConfiguredClient) -> _ClientSessionKey:
+def _session_key(cfg: ConfiguredClient) -> ClientSessionKey:
     return (cfg.url, cfg.username, cfg.password)
 
 
-def _get_or_create_qb_session_state(cfg: _ConfiguredClient) -> tuple[_QbSessionState, bool]:
+def get_or_create_qb_session_state(cfg: ConfiguredClient) -> tuple[QbSessionState, bool]:
     key = _session_key(cfg)
     state = _qb_sessions.get(key)
     if state is None:
@@ -144,20 +144,20 @@ def _get_or_create_qb_session_state(cfg: _ConfiguredClient) -> tuple[_QbSessionS
             for task in _collect_and_clear_sync_flights(_qb_sessions):
                 task.cancel()
             _qb_sessions.clear()
-        state = _QbSessionState()
+        state = QbSessionState()
         _qb_sessions[key] = state
         return state, switched
     return state, False
 
 
-def _get_qb_session_state(cfg: _ConfiguredClient, client: httpx.AsyncClient) -> _QbSessionState:
-    state, switched = _get_or_create_qb_session_state(cfg)
+def get_qb_session_state(cfg: ConfiguredClient, client: httpx.AsyncClient) -> QbSessionState:
+    state, switched = get_or_create_qb_session_state(cfg)
     if switched:
         client.cookies.clear()
     return state
 
 
-def _get_transmission_session_state(cfg: _ConfiguredClient) -> _TransmissionSessionState:
+def get_transmission_session_state(cfg: ConfiguredClient) -> TransmissionSessionState:
     key = _session_key(cfg)
     state = _transmission_sessions.get(key)
     if state is None:
@@ -165,16 +165,16 @@ def _get_transmission_session_state(cfg: _ConfiguredClient) -> _TransmissionSess
             for task in _collect_and_clear_sync_flights(_transmission_sessions):
                 task.cancel()
             _transmission_sessions.clear()
-        state = _TransmissionSessionState()
+        state = TransmissionSessionState()
         _transmission_sessions[key] = state
     return state
 
 
-def _failed_item(item: _ValidatedItem, error: str) -> DownloadItemResult:
+def failed_item(item: ValidatedItem, error: str) -> DownloadItemResult:
     return DownloadItemResult(index=item.index, id=item.id, title=item.title, status="failed", error=error)
 
 
-def _decode_json_response(response: httpx.Response, error_message: str) -> Any:
+def decode_json_response(response: httpx.Response, error_message: str) -> Any:
     """Decode an HTTP JSON response or raise DownloadClientUpstreamError(502) on malformed payloads."""
     try:
         return response.json()
@@ -196,7 +196,7 @@ async def _translate_download_client_errors(
         raise
     except (httpx.TimeoutException, TimeoutError) as exc:
         raise DownloadClientUpstreamError(f"Timeout connecting to {client_name}", status_code=504) from exc
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log.warning("%s %s (%s)", failure_log_prefix, client_name, type(exc).__name__)
         raise DownloadClientUpstreamError(f"Failed to connect to {client_name}", status_code=502) from exc
 
@@ -204,23 +204,23 @@ async def _translate_download_client_errors(
 _TELEMETRY_TAIL_WAIT_SECONDS = 1.5
 
 
-def _remaining_budget(deadline: float, cap: float) -> float | None:
+def remaining_budget(deadline: float, cap: float) -> float | None:
     remaining = deadline - time.monotonic()
     if remaining <= 0.0:
         return None
     return min(cap, remaining)
 
 
-def _require_budget(deadline: float, cap: float, message: str = "Download client request timed out") -> float:
-    remaining = _remaining_budget(deadline, cap)
+def require_budget(deadline: float, cap: float, message: str = "Download client request timed out") -> float:
+    remaining = remaining_budget(deadline, cap)
     if remaining is None:
         raise TimeoutError(message)
     return remaining
 
 
 @asynccontextmanager
-async def _acquire_lock_with_deadline(lock: asyncio.Lock, deadline: float, cap: float) -> AsyncIterator[None]:
-    remaining = _require_budget(deadline, cap)
+async def acquire_lock_with_deadline(lock: asyncio.Lock, deadline: float, cap: float) -> AsyncIterator[None]:
+    remaining = require_budget(deadline, cap)
     async with asyncio.timeout(remaining):
         await lock.acquire()
     try:
@@ -229,7 +229,7 @@ async def _acquire_lock_with_deadline(lock: asyncio.Lock, deadline: float, cap: 
         lock.release()
 
 
-async def _cancel_and_await_tasks(tasks: list[asyncio.Task[Any]]) -> None:
+async def cancel_and_await_tasks(tasks: list[asyncio.Task[Any]]) -> None:
     pending = [t for t in tasks if not t.done()]
     for task in pending:
         task.cancel()
@@ -237,12 +237,12 @@ async def _cancel_and_await_tasks(tasks: list[asyncio.Task[Any]]) -> None:
         await asyncio.gather(*pending, return_exceptions=True)
 
 
-async def _run_primary_with_telemetry[TPrimary](
+async def run_primary_with_telemetry[TPrimary](
     primary_coro: Coroutine[Any, Any, TPrimary],
     telemetry_specs: list[tuple[Coroutine[Any, Any, Any], Any]],
     *,
     deadline: float,
-    tail_wait_cap: float = _TELEMETRY_TAIL_WAIT_SECONDS,
+    tail_wait_cap: float | None = None,
 ) -> tuple[TPrimary, list[Any]]:
     """
     Run a primary coroutine alongside best-effort telemetry coroutines under a shared deadline.
@@ -250,6 +250,7 @@ async def _run_primary_with_telemetry[TPrimary](
     (preventing orphaned tasks after HTTP client close), and bounds wait time for optional
     telemetry once the primary coroutine finishes.
     """
+    effective_tail_wait = _TELEMETRY_TAIL_WAIT_SECONDS if tail_wait_cap is None else tail_wait_cap
     primary_task: asyncio.Task[TPrimary] = asyncio.create_task(primary_coro)
     telemetry_tasks: list[asyncio.Task[Any]] = [asyncio.create_task(coro) for coro, _ in telemetry_specs]
     all_tasks: list[asyncio.Task[Any]] = [primary_task, *telemetry_tasks]
@@ -261,15 +262,15 @@ async def _run_primary_with_telemetry[TPrimary](
         async with asyncio.timeout(remaining):
             primary_result = await primary_task
     except BaseException:
-        await _cancel_and_await_tasks(all_tasks)
+        await cancel_and_await_tasks(all_tasks)
         raise
 
     pending_telemetry = [t for t in telemetry_tasks if not t.done()]
     if pending_telemetry:
-        tail_budget = min(max(0.0, deadline - time.monotonic()), tail_wait_cap)
+        tail_budget = min(max(0.0, deadline - time.monotonic()), effective_tail_wait)
         if tail_budget > 0.0:
             await asyncio.wait(pending_telemetry, timeout=tail_budget)
-        await _cancel_and_await_tasks(telemetry_tasks)
+        await cancel_and_await_tasks(telemetry_tasks)
 
     telemetry_results: list[Any] = []
     for task, (_, fallback) in zip(telemetry_tasks, telemetry_specs, strict=True):

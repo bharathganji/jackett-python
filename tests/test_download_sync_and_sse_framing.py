@@ -19,18 +19,18 @@ from app.services.download_clients import (
     reset_download_client_state,
     update_download_torrent_metadata,
 )
-from app.services.download_clients.config import _client_info
+from app.services.download_clients.config import client_info
 from app.services.download_clients.http import (
-    _get_qb_session_state,
-    _get_transmission_session_state,
+    get_qb_session_state,
+    get_transmission_session_state,
 )
 from app.services.download_clients.qbittorrent.metadata_helpers import _update_cached_qb_share_limits
 from app.services.download_clients.qbittorrent.sync_state import _apply_incremental_sync_delta
 from app.services.download_clients.schemas import (
+    ConfiguredClient,
     DownloadClientUpstreamError,
     DownloadTorrentMetadataRequest,
-    _ConfiguredClient,
-    _TransmissionSessionState,
+    TransmissionSessionState,
 )
 from app.services.download_clients.sync_common import (
     ETAG_OFFLOAD_MIN_BYTES,
@@ -41,15 +41,15 @@ from app.services.download_clients.sync_common import (
 from app.services.download_clients.transmission import probe as tr_probe_mod
 from app.services.download_clients.transmission import sync_state as tr_sync_mod
 from app.services.download_clients.transmission.actions import (
-    _transmission_perform_action,
-    _transmission_update_metadata,
+    transmission_perform_action,
+    transmission_update_metadata,
 )
-from app.services.download_clients.transmission.batch import _send_batch_transmission
+from app.services.download_clients.transmission.batch import send_batch_transmission
 from app.services.download_clients.transmission.probe import (
     _get_fresh_transmission_labels,
-    _transmission_fetch_labels_best_effort,
+    transmission_fetch_labels_best_effort,
 )
-from app.services.download_clients.transmission.telemetry import _list_transmission_torrents_json
+from app.services.download_clients.transmission.telemetry import list_transmission_torrents_json
 from app.services.jackett_client import stream as stream_mod
 from app.services.resilience import CircuitBreaker
 from app.services.utils import ResultDeduplicator, frame_search_results, trimmed_result
@@ -59,8 +59,8 @@ def _mock_client(handler: Any) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
 
-def _qb_cfg() -> _ConfiguredClient:
-    return _ConfiguredClient(
+def _qb_cfg() -> ConfiguredClient:
+    return ConfiguredClient(
         id="qbittorrent",
         type="qbittorrent",
         name="qBittorrent",
@@ -77,8 +77,8 @@ def _qb_cfg() -> _ConfiguredClient:
     )
 
 
-def _tr_cfg() -> _ConfiguredClient:
-    return _ConfiguredClient(
+def _tr_cfg() -> ConfiguredClient:
+    return ConfiguredClient(
         id="transmission",
         type="transmission",
         name="Transmission",
@@ -103,7 +103,7 @@ def _tr_cfg() -> _ConfiguredClient:
 @pytest.mark.asyncio
 async def test_transmission_labels_singleflight_isolates_caller_deadline_and_client() -> None:
     cfg = _tr_cfg()
-    state = _TransmissionSessionState(session_id="sid-1")
+    state = TransmissionSessionState(session_id="sid-1")
     rpc_started = asyncio.Event()
     release_rpc = asyncio.Event()
     rpc_calls = 0
@@ -126,9 +126,9 @@ async def test_transmission_labels_singleflight_isolates_caller_deadline_and_cli
     ):
         # Caller A has a very short deadline (0.04s); caller B has a generous deadline (5.0s).
         now = time.monotonic()
-        task_a = asyncio.create_task(_transmission_fetch_labels_best_effort(cfg, state, 0.04, deadline=now + 0.04))
+        task_a = asyncio.create_task(transmission_fetch_labels_best_effort(cfg, state, 0.04, deadline=now + 0.04))
         await rpc_started.wait()
-        task_b = asyncio.create_task(_transmission_fetch_labels_best_effort(cfg, state, 5.0, deadline=now + 5.0))
+        task_b = asyncio.create_task(transmission_fetch_labels_best_effort(cfg, state, 5.0, deadline=now + 5.0))
 
         # Caller A times out and returns [], but the shared flight keeps its own client & deadline.
         res_a = await task_a
@@ -149,7 +149,7 @@ async def test_transmission_labels_singleflight_isolates_caller_deadline_and_cli
 @pytest.mark.asyncio
 async def test_transmission_sync_generation_rejects_stale_delta_on_concurrent_action() -> None:
     cfg = _tr_cfg()
-    state = _get_transmission_session_state(cfg)
+    state = get_transmission_session_state(cfg)
     state.session_id = "sid-1"
 
     h1, h2, h3 = "1" * 40, "2" * 40, "3" * 40
@@ -195,17 +195,17 @@ async def test_transmission_sync_generation_rejects_stale_delta_on_concurrent_ac
         side_effect=lambda timeout: _mock_client(handler),
     ):
         # Poll 1: full snapshot initializes sync cache.
-        raw1 = await _list_transmission_torrents_json(cfg, 5.0)
+        raw1 = await list_transmission_torrents_json(cfg, 5.0)
         assert len(json.loads(raw1)["torrents"]) == 3
         assert full_calls == 1
 
         # Poll 2: starts delta RPC and suspends.
-        poll2 = asyncio.create_task(_list_transmission_torrents_json(cfg, 5.0))
+        poll2 = asyncio.create_task(list_transmission_torrents_json(cfg, 5.0))
         await delta_entered.wait()
 
         # Concurrent pause resets sync cache and bumps sync_generation.
         gen_before = state.sync_generation
-        await _transmission_perform_action(cfg, "pause", [h1], False, 5.0)
+        await transmission_perform_action(cfg, "pause", [h1], False, 5.0)
         assert state.sync_generation == gen_before + 1
 
         allow_delta_return.set()
@@ -222,7 +222,7 @@ async def test_transmission_sync_generation_rejects_stale_delta_on_concurrent_ac
 @pytest.mark.asyncio
 async def test_transmission_sync_generation_guards_reset_during_decode_and_metadata_and_batch() -> None:
     cfg = _tr_cfg()
-    state = _get_transmission_session_state(cfg)
+    state = get_transmission_session_state(cfg)
     state.session_id = "sid-1"
     state.rpc_version = 16
     h1, h2 = "a" * 40, "b" * 40
@@ -270,15 +270,15 @@ async def test_transmission_sync_generation_guards_reset_during_decode_and_metad
         ),
         patch("app.services.download_clients.transmission.telemetry._decode_tr_sync_body", _decode_with_mid_reset),
     ):
-        await _list_transmission_torrents_json(cfg, 5.0)
+        await list_transmission_torrents_json(cfg, 5.0)
         assert full_calls == 1
-        raw2 = await _list_transmission_torrents_json(cfg, 5.0)
+        raw2 = await list_transmission_torrents_json(cfg, 5.0)
         assert len(json.loads(raw2)["torrents"]) == 2
         assert full_calls == 2
 
-        # Verify _transmission_update_metadata and _send_batch_transmission bump sync_generation too.
+        # Verify transmission_update_metadata and send_batch_transmission bump sync_generation too.
         g1 = state.sync_generation
-        await _transmission_update_metadata(
+        await transmission_update_metadata(
             cfg,
             [h1],
             add_tags=["l1"],
@@ -289,9 +289,9 @@ async def test_transmission_sync_generation_guards_reset_during_decode_and_metad
         assert state.sync_generation > g1
 
         g2 = state.sync_generation
-        from app.services.download_clients.schemas import _ValidatedItem
+        from app.services.download_clients.schemas import ValidatedItem
 
-        item = _ValidatedItem(
+        item = ValidatedItem(
             index=0,
             id="i1",
             title="One",
@@ -304,7 +304,7 @@ async def test_transmission_sync_generation_guards_reset_during_decode_and_metad
             save_path=None,
             unwanted_file_indices=None,
         )
-        await _send_batch_transmission(cfg, [item], [], False, None, Settings(JACKETT_API_URL="http://j:9117"))
+        await send_batch_transmission(cfg, [item], [], False, None, Settings(JACKETT_API_URL="http://j:9117"))
         assert state.sync_generation > g2
 
 
@@ -385,7 +385,7 @@ async def test_qb_share_limits_sync_normalized_and_fragments_and_reset_on_partia
 
         # 2. Direct write-through with case-insensitive hash + sentinel -1 -> None in normalized & fragments.
         cfg = _qb_cfg()
-        state = _get_qb_session_state(cfg, _mock_client(handler))
+        state = get_qb_session_state(cfg, _mock_client(handler))
         _update_cached_qb_share_limits(
             state,
             [h1_upper],
@@ -497,14 +497,16 @@ async def test_worker_framed_sse_byte_parity_and_zero_main_loop_framing(monkeypa
         )
 
         # Fail if process_results_queue calls trimmed_result or format_sse_result_bytes on framed_result_batch!
+        from app.api.streaming import formatting as streaming_formatting_mod
+
         with (
             patch.object(
-                streaming_mod,
+                streaming_formatting_mod,
                 "trimmed_result",
                 side_effect=AssertionError("trimmed_result must not run on main loop for framed_result_batch"),
             ),
             patch.object(
-                streaming_mod,
+                streaming_formatting_mod,
                 "format_sse_result_bytes",
                 side_effect=AssertionError("format_sse_result_bytes must not run on main loop for framed_result_batch"),
             ),
@@ -676,7 +678,7 @@ async def test_fragment_assembly_byte_etag_gzip_parity_and_async_etag_offload(
             if res.gzip_bytes is not None:
                 assert gzip.decompress(res.gzip_bytes) == expected_json
 
-            state = _get_transmission_session_state(_tr_cfg())
+            state = get_transmission_session_state(_tr_cfg())
             assert _get_fresh_transmission_labels(state) == expected_labels
 
         # Incremental label tracking never needed _derive_sorted_labels_from_normalized!
@@ -699,14 +701,14 @@ async def test_list_download_clients_ttl_cache_singleflight_and_lifecycle(monkey
     release_probe = asyncio.Event()
     reachable_flag = {"ok": True}
 
-    async def _fake_probe_qb(cfg: _ConfiguredClient, timeout: float) -> Any:
+    async def _fake_probe_qb(cfg: ConfiguredClient, timeout: float) -> Any:
         nonlocal probe_calls
         probe_calls += 1
         probe_started.set()
         await release_probe.wait()
-        return _client_info(cfg, reachable=reachable_flag["ok"], categories=["movies"])
+        return client_info(cfg, reachable=reachable_flag["ok"], categories=["movies"])
 
-    with patch("app.services.download_clients.service._probe_qbittorrent", _fake_probe_qb):
+    with patch("app.services.download_clients.service.probe_qbittorrent", _fake_probe_qb):
         # 1. Concurrent cold calls coalesce into 1 shared probe.
         tasks = [asyncio.create_task(list_download_clients()) for _ in range(5)]
         await probe_started.wait()
@@ -751,7 +753,7 @@ async def test_list_download_clients_ttl_cache_singleflight_and_lifecycle(monkey
         release_probe.clear()
         flight_cancelled = asyncio.Event()
 
-        async def _slow_probe_qb(cfg: _ConfiguredClient, timeout: float) -> Any:
+        async def _slow_probe_qb(cfg: ConfiguredClient, timeout: float) -> Any:
             nonlocal probe_calls
             probe_calls += 1
             probe_started.set()
@@ -760,9 +762,9 @@ async def test_list_download_clients_ttl_cache_singleflight_and_lifecycle(monkey
             except asyncio.CancelledError:
                 flight_cancelled.set()
                 raise
-            return _client_info(cfg, reachable=True, categories=["tv"])
+            return client_info(cfg, reachable=True, categories=["tv"])
 
-        with patch("app.services.download_clients.service._probe_qbittorrent", _slow_probe_qb):
+        with patch("app.services.download_clients.service.probe_qbittorrent", _slow_probe_qb):
             short_settings = Settings(
                 QBITTORRENT_URL="http://qb-alt:8080",
                 DOWNLOAD_CLIENT_TIMEOUT_SECONDS=0.04,
@@ -799,4 +801,4 @@ async def test_list_download_clients_ttl_cache_singleflight_and_lifecycle(monkey
 
     # Silence unused import check for utils_mod / tr_probe_mod if needed
     assert hasattr(utils_mod, "format_sse_result_bytes")
-    assert hasattr(tr_probe_mod, "_transmission_fetch_labels_best_effort")
+    assert hasattr(tr_probe_mod, "transmission_fetch_labels_best_effort")
