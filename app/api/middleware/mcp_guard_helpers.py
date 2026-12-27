@@ -45,19 +45,60 @@ def extract_host_without_port(host_value: str) -> str:
     return lowered.split(":", 1)[0]
 
 
+def _parse_port(raw_port: str) -> int | None:
+    if not raw_port or not raw_port.isascii() or not raw_port.isdigit():
+        return None
+    port = int(raw_port)
+    return port if 1 <= port <= 65535 else None
+
+
+def _parse_host_and_port(host_value: str) -> tuple[str, int | None] | None:
+    lowered = host_value.strip().lower()
+    if not lowered or "@" in lowered or any(ch.isspace() for ch in lowered):
+        return None
+    if lowered.startswith("["):
+        end_bracket = lowered.find("]")
+        if end_bracket <= 1:
+            return None
+        host_part = lowered[: end_bracket + 1]
+        rest = lowered[end_bracket + 1 :]
+        if not rest:
+            return host_part, None
+        if not rest.startswith(":"):
+            return None
+        port = _parse_port(rest[1:])
+        return (host_part, port) if port is not None else None
+    if "]" in lowered:
+        return None
+    if ":" in lowered:
+        host_part, port_str = lowered.split(":", 1)
+        if not host_part or ":" in port_str:
+            return None
+        port = _parse_port(port_str)
+        return (host_part, port) if port is not None else None
+    return lowered, None
+
+
 def host_matches_pattern(host_value: str, pattern: str) -> bool:
     cleaned_pattern = pattern.strip().lower()
     if not cleaned_pattern:
         return False
+    parsed_host = _parse_host_and_port(host_value)
+    if parsed_host is None:
+        return False
+    host_part, port = parsed_host
     if cleaned_pattern == "*":
-        return bool(host_value.strip())
-    lowered_host = host_value.strip().lower()
+        return True
     if cleaned_pattern.endswith(":*"):
         expected_host = cleaned_pattern[:-2]
-        return extract_host_without_port(lowered_host) == expected_host
-    if ":" in cleaned_pattern and not (cleaned_pattern.startswith("[") and cleaned_pattern.endswith("]")):
-        return lowered_host == cleaned_pattern
-    return lowered_host == cleaned_pattern or extract_host_without_port(lowered_host) == cleaned_pattern
+        return host_part == expected_host
+    parsed_pattern = _parse_host_and_port(cleaned_pattern)
+    if parsed_pattern is None:
+        return False
+    pat_host, pat_port = parsed_pattern
+    if pat_port is not None:
+        return host_part == pat_host and port == pat_port
+    return host_part == pat_host
 
 
 def origin_matches_pattern(origin_value: str, pattern: str) -> bool:
@@ -69,9 +110,16 @@ def origin_matches_pattern(origin_value: str, pattern: str) -> bool:
         return True
     if cleaned_pattern.endswith(":*"):
         prefix = cleaned_pattern[:-2]
-        parsed_pat = urlsplit(prefix)
-        parsed_org = urlsplit(cleaned_origin)
+        try:
+            parsed_pat = urlsplit(prefix)
+            parsed_org = urlsplit(cleaned_origin)
+        except ValueError:
+            return False
         if not parsed_pat.scheme or not parsed_pat.hostname:
+            return False
+        if parsed_org.username is not None or parsed_org.password is not None or "@" in parsed_org.netloc:
+            return False
+        if _parse_host_and_port(parsed_org.netloc) is None:
             return False
         return (
             parsed_org.scheme == parsed_pat.scheme

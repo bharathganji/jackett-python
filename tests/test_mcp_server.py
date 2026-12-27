@@ -285,7 +285,25 @@ def test_mcp_search_torrents_and_inspect_token_end_to_end(monkeypatch: pytest.Mo
         assert inspect_data["total_files"] == 5
         assert len(inspect_data["files"]) == 3
         assert inspect_data["truncated"] is True
+        assert inspect_data["extensions_truncated"] is False
+        assert inspect_data["cached"] is False
         assert inspect_data["trackers"] == ["https://tracker.example"]
+        assert len(fetched_urls) == 1
+
+        # 3b. Repeated inspect_token call hits TTL cache with zero second upstream fetch
+        inspect_cached_resp = client.post(
+            "/mcp",
+            headers=MCP_HEADERS,
+            json=_rpc(
+                "tools/call",
+                {"name": "inspect_torrent", "arguments": {"inspect_token": inspect_token}},
+                req_id=120,
+            ),
+        )
+        assert inspect_cached_resp.status_code == 200
+        inspect_cached_data = inspect_cached_resp.json()["result"]["structuredContent"]
+        assert inspect_cached_data["cached"] is True
+        assert inspect_cached_data["extensions_truncated"] is False
         assert len(fetched_urls) == 1
 
         # 4. Inspect torrent using magnet_uri
@@ -434,3 +452,57 @@ def test_mcp_search_torrents_schema_and_music_book_metadata_parity(monkeypatch: 
         assert captured_structured[0].search_type == "music"
         assert captured_structured[0].artist == "Pink Floyd"
         assert captured_structured[0].album == "Dark Side of the Moon"
+
+
+def test_mcp_inspect_torrent_caps_extensions_end_to_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.services.mcp_serializer import issue_inspect_token
+    from app.services.torrent_proxy.inspect import inspect_torrent_bytes
+
+    settings = Settings(
+        JACKETT_API_URL=TEST_JACKETT_URL,
+        API_KEY=TEST_API_KEY,
+        APP_AUTH_TOKEN=TEST_APP_AUTH_TOKEN,
+        MCP_INSPECT_MAX_EXTENSIONS=2,
+    )
+    multi_ext_torrent = bencode(
+        {
+            "announce": "https://tracker.example/announce",
+            "info": {
+                "name": "MultiExt.Release",
+                "piece length": 262144,
+                "pieces": b"\x00" * 20,
+                "files": [
+                    {"length": 5000, "path": ["video.mkv"]},
+                    {"length": 3000, "path": ["audio.flac"]},
+                    {"length": 1000, "path": ["subs.srt"]},
+                    {"length": 200, "path": ["info.nfo"]},
+                ],
+            },
+        }
+    )
+
+    async def fake_inspect_jackett(
+        url: str,
+        *,
+        settings: Settings | None = None,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> dict[str, Any]:
+        return inspect_torrent_bytes(multi_ext_torrent)
+
+    monkeypatch.setattr(mcp_inspect_module, "inspect_jackett_torrent", fake_inspect_jackett)
+
+    mcp_app = create_app(settings=settings, circuit_breaker_instance=CircuitBreaker(settings=settings))
+    with TestClient(mcp_app, follow_redirects=False) as client:
+        token = issue_inspect_token(f"{TEST_JACKETT_URL}/dl/alpha/?id=multi-ext", settings=settings)
+        assert token is not None
+        resp = client.post(
+            "/mcp",
+            headers=MCP_HEADERS,
+            json=_rpc("tools/call", {"name": "inspect_torrent", "arguments": {"inspect_token": token}}, req_id=30),
+        )
+        assert resp.status_code == 200
+        data = resp.json()["result"]["structuredContent"]
+        assert data["extensions_truncated"] is True
+        assert len(data["extensions"]) == 2
+        assert [ext["extension"] for ext in data["extensions"]] == [".mkv", ".flac"]
+        assert data["cached"] is False

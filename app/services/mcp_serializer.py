@@ -5,20 +5,26 @@ import threading
 import time
 from collections import OrderedDict
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from app.config import Settings, get_settings
 from app.services.http_client import sanitize_error_text
+from app.services.mcp_url_policy import (
+    is_internal_or_secret_url as is_internal_or_secret_url,
+)
+from app.services.mcp_url_policy import (
+    sanitize_public_http_url as _sanitize_public_http_url,
+)
+from app.services.mcp_url_policy import (
+    sanitize_public_magnet_uri as _sanitize_public_magnet_uri,
+)
 from app.services.torrent_proxy.validation import (
     TorrentUrlValidationError,
-    extract_origin,
     validate_jackett_torrent_url,
 )
 from app.services.torznab import normalize_imdb_id
 from app.services.utils import (
     MAX_DESCRIPTION_LENGTH,
     sanitize_http_url,
-    sanitize_magnet_uri,
     sanitize_string_list,
     validate_infohash,
 )
@@ -27,22 +33,6 @@ _TOKEN_PREFIX = "itok_"
 _token_lock = threading.Lock()
 # Bounded LRU + TTL store: opaque_token -> (validated_internal_dl_url, expires_at_monotonic)
 _inspect_token_store: OrderedDict[str, tuple[str, float]] = OrderedDict()
-
-_SECRET_QUERY_PARAMS: frozenset[str] = frozenset(
-    {
-        "passkey",
-        "authkey",
-        "torrent_pass",
-        "rsskey",
-        "token",
-        "auth",
-        "key",
-        "secret",
-        "apikey",
-        "jackett_apikey",
-    }
-)
-_MAGNET_STRIPPED_PARAMS: frozenset[str] = frozenset({"tr", "xs", "as"})
 
 _MCP_PASSTHROUGH_FIELDS: tuple[tuple[str, str], ...] = (
     ("Title", "Title"),
@@ -151,61 +141,8 @@ def is_inspect_token_live(token: str, *, now: float | None = None) -> bool:
         return True
 
 
-def _has_secret_query_param(url: str) -> bool:
-    parsed = urlsplit(url)
-    if not parsed.query:
-        return False
-    return any(key.lower() in _SECRET_QUERY_PARAMS for key, _ in parse_qsl(parsed.query, keep_blank_values=True))
-
-
-def is_internal_or_secret_url(url: str, jackett_api_url: str) -> bool:
-    """
-    Return True if url contains secret query params, fails origin validation (e.g. embedded
-    credentials or invalid ports), or matches the JACKETT_API_URL origin.
-    """
-    if _has_secret_query_param(url):
-        return True
-
-    try:
-        candidate_origin = extract_origin(url)
-    except TorrentUrlValidationError:
-        return True
-
-    stripped_base = jackett_api_url.strip()
-    if not stripped_base:
-        return False
-
-    try:
-        expected_origin = extract_origin(stripped_base)
-    except TorrentUrlValidationError:
-        return False
-    return candidate_origin == expected_origin
-
-
-def _sanitize_public_http_url(raw_url: Any, jackett_api_url: str) -> str | None:
-    sanitized = sanitize_http_url(raw_url)
-    if sanitized is None:
-        return None
-    if is_internal_or_secret_url(sanitized, jackett_api_url):
-        return None
-    return sanitized
-
-
-def _sanitize_public_magnet_uri(raw_magnet: Any) -> str | None:
-    """Strip tracker (tr) and external-source (xs/as) params from a magnet URI; require xt."""
-    sanitized = sanitize_magnet_uri(raw_magnet)
-    if sanitized is None:
-        return None
-    parsed = urlsplit(sanitized)
-    filtered_params = [
-        (key, value)
-        for key, value in parse_qsl(parsed.query, keep_blank_values=True)
-        if key.lower() not in _MAGNET_STRIPPED_PARAMS
-    ]
-    if not any(key.lower() == "xt" and value.strip() for key, value in filtered_params):
-        return None
-    encoded_query = urlencode(filtered_params, safe=":")
-    return f"magnet:?{encoded_query}"
+def _extra_internal_urls(settings: Settings) -> tuple[str, ...]:
+    return (settings.QBITTORRENT_URL, settings.TRANSMISSION_URL)
 
 
 def _sanitize_public_description(raw_description: Any, settings: Settings) -> str | None:
@@ -238,6 +175,7 @@ def extract_candidate_dl_url(raw_result: dict[str, Any]) -> str | None:
 def _resolve_public_links(
     raw_result: dict[str, Any],
     jackett_api_url: str,
+    extra_internal_urls: tuple[str, ...] = (),
 ) -> tuple[str | None, str | None]:
     """Return (public_magnet_uri, public_link) with zero internal URLs, API keys, or tracker passkeys."""
     sanitized_magnet = _sanitize_public_magnet_uri(raw_result.get("MagnetUri"))
@@ -254,7 +192,7 @@ def _resolve_public_links(
     if magnet_from_link is not None:
         return magnet_from_link, magnet_from_link
 
-    safe_http_link = _sanitize_public_http_url(raw_link, jackett_api_url)
+    safe_http_link = _sanitize_public_http_url(raw_link, jackett_api_url, extra_internal_urls=extra_internal_urls)
     return None, safe_http_link
 
 
@@ -267,10 +205,11 @@ def _assign_public_optional_fields(
     include_inspect_token: bool = True,
 ) -> None:
     jackett_api_url = settings.JACKETT_API_URL
+    extra_urls = _extra_internal_urls(settings)
     optional_values: tuple[tuple[str, Any], ...] = (
-        ("Details", _sanitize_public_http_url(raw_result.get("Details"), jackett_api_url)),
-        ("Poster", _sanitize_public_http_url(raw_result.get("Poster"), jackett_api_url)),
-        ("Comments", _sanitize_public_http_url(raw_result.get("Comments"), jackett_api_url)),
+        ("Details", _sanitize_public_http_url(raw_result.get("Details"), jackett_api_url, extra_urls)),
+        ("Poster", _sanitize_public_http_url(raw_result.get("Poster"), jackett_api_url, extra_urls)),
+        ("Comments", _sanitize_public_http_url(raw_result.get("Comments"), jackett_api_url, extra_urls)),
         ("Genres", sanitize_string_list(raw_result.get("Genres"))),
         ("Tags", sanitize_string_list(raw_result.get("Tags"))),
         ("Imdb", normalize_imdb_id(raw_result.get("Imdb")) if raw_result.get("Imdb") is not None else None),
@@ -317,7 +256,11 @@ def serialize_mcp_result(
     if leechers is not None:
         serialized["Leechers"] = leechers
 
-    public_magnet, public_link = _resolve_public_links(raw_result, current.JACKETT_API_URL)
+    public_magnet, public_link = _resolve_public_links(
+        raw_result,
+        current.JACKETT_API_URL,
+        extra_internal_urls=_extra_internal_urls(current),
+    )
     if public_magnet is not None:
         serialized["MagnetUri"] = public_magnet
     if public_link is not None:

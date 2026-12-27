@@ -602,3 +602,402 @@ async def test_mcp_search_allows_empty_query_for_music_and_book_filters(
 
     book_out = await mcp_search_torrents(search_type="book", author="Frank Herbert", settings=settings)
     assert book_out.completed_indexers == ["alpha"]
+
+
+def test_public_mcp_serializer_magnet_strict_allowlist_strips_non_allowlisted_params() -> None:
+    settings = Settings(JACKETT_API_URL=TEST_JACKETT_URL, API_KEY=TEST_API_KEY)
+    infohash = "f" * 40
+    raw = {
+        "Title": "Allowlist Magnet",
+        "MagnetUri": (
+            f"magnet:?xt=urn:btih:{infohash}&dn=Fedora+ISO&xl=2048000"
+            "&ws=https%3A%2F%2Fpriv.tracker%2Fseed%3Fpasskey%3Dleak1"
+            "&mt=https%3A%2F%2Fpriv.tracker%2Fmanifest.json"
+            "&x.pe=192.168.1.50:6881"
+            "&tr.0=https%3A%2F%2Fpriv.tracker%2Fannounce%3Fpasskey%3Dleak2"
+            "&xs.0=https%3A%2F%2Fpriv.tracker%2Ft.torrent"
+            "&as.0=https%3A%2F%2Fpriv.tracker%2Falt.torrent"
+            "&ws.0=https%3A%2F%2Fpriv.tracker%2Fwebseed"
+            "&kt=secret+keywords"
+        ),
+    }
+    item = serialize_mcp_result(raw, indexer_id="priv", settings=settings, include_inspect_token=False)
+    assert item["MagnetUri"] == f"magnet:?xt=urn:btih:{infohash}&dn=Fedora+ISO&xl=2048000"
+    assert item["Link"] == item["MagnetUri"]
+    for forbidden in ("ws=", "mt=", "x.pe=", "tr.0=", "xs.0=", "as.0=", "ws.0=", "kt=", "leak1", "leak2"):
+        assert forbidden not in item["MagnetUri"].lower()
+
+    # Blank xt is rejected
+    raw_blank_xt = {"Title": "Blank XT", "MagnetUri": "magnet:?xt=%20%20&dn=NoHash&xl=123"}
+    blank_item = serialize_mcp_result(raw_blank_xt, indexer_id="priv", settings=settings, include_inspect_token=False)
+    assert "MagnetUri" not in blank_item
+    assert "Link" not in blank_item
+
+
+@pytest.mark.parametrize(
+    "blocked_url",
+    [
+        "http://127.0.0.1:9117/dl/test",
+        "http://10.0.0.5:8080/api",
+        "http://172.16.0.10/torrent",
+        "http://192.168.1.25/details",
+        "http://169.254.169.254/latest/meta-data",
+        "http://100.64.0.1/internal",
+        "http://[::1]:9117/dl",
+        "http://[fc00::1]/dl",
+        "http://[fe80::1]/dl",
+        "http://[::ffff:127.0.0.1]/dl",
+        "http://[::ffff:192.168.1.10]/dl",
+        "http://localhost/details",
+        "http://localhost./details",
+        "http://sub.localhost/details",
+        "http://nas.local/details",
+        "http://jackett.internal/details",
+        "http://tracker.lan/details",
+        "http://box.home.arpa/details",
+        "http://jackett:9117/details",
+        "https://tracker.example/dl/0123456789abcdef0123456789abcdef/file.torrent",
+        "https://tracker.example/dl/%30123456789abcdef0123456789abcdef/file.torrent",
+        "https://tracker.example/passkey/mysecret/torrent",
+        "https://tracker.example/dl/authkey/12345",
+        "https://tracker.example/dl/torrent_pass=abc/file",
+    ],
+)
+def test_is_internal_or_secret_url_blocks_non_public_hosts_and_secret_paths(blocked_url: str) -> None:
+    assert is_internal_or_secret_url(blocked_url, "") is True
+
+
+def test_is_internal_or_secret_url_allows_public_cdn_hex_posters_and_blocks_download_clients() -> None:
+    # Public CDN poster with 32-hex filename + extension must NOT trigger false positive
+    poster_url = "https://cdn.example/posters/0123456789abcdef0123456789abcdef.jpg"
+    assert is_internal_or_secret_url(poster_url, TEST_JACKETT_URL) is False
+    assert is_internal_or_secret_url("https://8.8.8.8/info", TEST_JACKETT_URL) is False
+
+    # Configured QBITTORRENT_URL and TRANSMISSION_URL origins are blocked, malformed ones safely ignored
+    qb_url = "https://qb.public-domain.example:8443"
+    tr_url = "https://tr.public-domain.example/transmission/rpc"
+    assert (
+        is_internal_or_secret_url(
+            "https://qb.public-domain.example:8443/api/v2/torrents",
+            TEST_JACKETT_URL,
+            extra_internal_urls=(qb_url, tr_url, "not-a-valid-url", ""),
+        )
+        is True
+    )
+    assert (
+        is_internal_or_secret_url(
+            "https://tr.public-domain.example/other",
+            TEST_JACKETT_URL,
+            extra_internal_urls=(qb_url, tr_url, "not-a-valid-url", ""),
+        )
+        is True
+    )
+
+    settings = Settings(
+        JACKETT_API_URL=TEST_JACKETT_URL,
+        API_KEY=TEST_API_KEY,
+        QBITTORRENT_URL=qb_url,
+        TRANSMISSION_URL=tr_url,
+    )
+    raw = {
+        "Title": "Client Leak Test",
+        "Link": f"{qb_url}/torrents/1",
+        "Details": f"{tr_url}?id=1",
+        "Poster": poster_url,
+        "Comments": "http://192.168.1.5/comments",
+    }
+    serialized = serialize_mcp_result(raw, indexer_id="pub", settings=settings, include_inspect_token=False)
+    assert "Link" not in serialized
+    assert "Details" not in serialized
+    assert "Comments" not in serialized
+    assert serialized["Poster"] == poster_url
+
+    cleaned_indexer = mcp_inspect_module._sanitize_indexer_item(
+        {"id": "pub", "site_link": f"{qb_url}/"},
+        settings,
+    )
+    assert cleaned_indexer["site_link"] == ""
+
+
+async def test_mcp_inspect_cache_hit_ttl_lru_and_skip_on_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.services.torrent_proxy.validation import TorrentFetchError
+
+    settings = Settings(
+        JACKETT_API_URL=TEST_JACKETT_URL,
+        API_KEY=TEST_API_KEY,
+        MCP_INSPECT_CACHE_TTL_SECONDS=60.0,
+        MCP_INSPECT_CACHE_MAX_ENTRIES=2,
+        MCP_INSPECT_MAX_EXTENSIONS=2,
+    )
+    tok1 = issue_inspect_token(f"{TEST_JACKETT_URL}/dl/idx/?id=1", settings=settings)
+    tok2 = issue_inspect_token(f"{TEST_JACKETT_URL}/dl/idx/?id=2", settings=settings)
+    tok3 = issue_inspect_token(f"{TEST_JACKETT_URL}/dl/idx/?id=3", settings=settings)
+    tok_err = issue_inspect_token(f"{TEST_JACKETT_URL}/dl/idx/?id=err", settings=settings)
+    assert tok1 is not None
+    assert tok2 is not None
+    assert tok3 is not None
+    assert tok_err is not None
+
+    calls: list[str] = []
+    fail_once = True
+
+    async def fake_inspect_jackett(
+        url: str, *, settings: Settings | None = None, http_client: Any = None
+    ) -> dict[str, Any]:
+        nonlocal fail_once
+        calls.append(url)
+        if "id=err" in url and fail_once:
+            fail_once = False
+            raise TorrentFetchError("upstream transient failure")
+        return {
+            "source": "torrent",
+            "name": f"Torrent {url.rsplit('=', 1)[-1]}",
+            "total_size": 300,
+            "total_files": 3,
+            "truncated": False,
+            "files": [
+                {"index": 0, "path": "a.mkv", "size": 150},
+                {"index": 1, "path": "b.srt", "size": 100},
+                {"index": 2, "path": "c.nfo", "size": 50},
+            ],
+            "extensions": [
+                {"extension": ".mkv", "count": 1, "size": 150},
+                {"extension": ".srt", "count": 1, "size": 100},
+                {"extension": ".nfo", "count": 1, "size": 50},
+            ],
+            "suspicious_files": [],
+            "is_private": False,
+            "trackers": [],
+            "info_hash": "a" * 40,
+        }
+
+    monkeypatch.setattr(mcp_inspect_module, "inspect_jackett_torrent", fake_inspect_jackett)
+
+    # 1. Cold fetch populates cache and caps extensions to 2
+    first = await mcp_inspect_torrent(inspect_token=tok1, settings=settings)
+    assert first.cached is False
+    assert first.extensions_truncated is True
+    assert [ext.extension for ext in first.extensions] == [".mkv", ".srt"]
+    assert len(calls) == 1
+
+    # 2. Repeated call hits cache without upstream fetch
+    second = await mcp_inspect_torrent(inspect_token=tok1, settings=settings)
+    assert second.cached is True
+    assert second.extensions_truncated is True
+    assert len(calls) == 1
+
+    # 3. Skip caching on error -> retry succeeds on second attempt
+    with pytest.raises(RuntimeError, match="upstream transient failure"):
+        await mcp_inspect_torrent(inspect_token=tok_err, settings=settings)
+    assert len(calls) == 2
+    recovered = await mcp_inspect_torrent(inspect_token=tok_err, settings=settings)
+    assert recovered.cached is False
+    assert len(calls) == 3
+
+    # 4. LRU eviction with max_entries=2 (cache currently holds tok1, tok_err; touch tok1 then insert tok2)
+    assert (await mcp_inspect_torrent(inspect_token=tok1, settings=settings)).cached is True
+    await mcp_inspect_torrent(inspect_token=tok2, settings=settings)
+    # tok_err was evicted as LRU; tok1 still cached
+    assert (await mcp_inspect_torrent(inspect_token=tok1, settings=settings)).cached is True
+    assert len(calls) == 4
+    await mcp_inspect_torrent(inspect_token=tok3, settings=settings)
+    # tok2 was evicted as LRU
+    assert (await mcp_inspect_torrent(inspect_token=tok2, settings=settings)).cached is False
+    assert len(calls) == 6
+
+    # 5. TTL expiry via helper
+    now = 500.0
+    mcp_inspect_module._set_cached_inspect_result("itok_ttl", first, settings=settings, now=now)
+    assert mcp_inspect_module._get_cached_inspect_result("itok_ttl", settings=settings, now=now + 59.9) is not None
+    assert mcp_inspect_module._get_cached_inspect_result("itok_ttl", settings=settings, now=now + 60.0) is None
+
+    # 6. Cache disabled when TTL=0 or max_entries=0
+    disabled_settings = Settings(
+        JACKETT_API_URL=TEST_JACKETT_URL,
+        API_KEY=TEST_API_KEY,
+        MCP_INSPECT_CACHE_TTL_SECONDS=0.0,
+    )
+    assert mcp_inspect_module._get_cached_inspect_result(tok1, settings=disabled_settings) is None
+
+
+async def test_mcp_inspect_single_flight_coalescing_and_global_semaphore(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(
+        JACKETT_API_URL=TEST_JACKETT_URL,
+        API_KEY=TEST_API_KEY,
+        MCP_INSPECT_CACHE_TTL_SECONDS=60.0,
+        MCP_INSPECT_MAX_CONCURRENT_FETCHES=2,
+    )
+    tok_shared = issue_inspect_token(f"{TEST_JACKETT_URL}/dl/idx/?id=shared", settings=settings)
+    tok_a = issue_inspect_token(f"{TEST_JACKETT_URL}/dl/idx/?id=a", settings=settings)
+    tok_b = issue_inspect_token(f"{TEST_JACKETT_URL}/dl/idx/?id=b", settings=settings)
+    tok_c = issue_inspect_token(f"{TEST_JACKETT_URL}/dl/idx/?id=c", settings=settings)
+    assert tok_shared is not None
+    assert tok_a is not None
+    assert tok_b is not None
+    assert tok_c is not None
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    shared_calls = 0
+
+    async def fake_shared_inspect(
+        url: str, *, settings: Settings | None = None, http_client: Any = None
+    ) -> dict[str, Any]:
+        nonlocal shared_calls
+        shared_calls += 1
+        started.set()
+        await wait_event(release)
+        return {
+            "source": "torrent",
+            "name": "Coalesced Torrent",
+            "total_size": 100,
+            "total_files": 1,
+            "truncated": False,
+            "files": [{"index": 0, "path": "a.txt", "size": 100}],
+            "extensions": [{"extension": ".txt", "count": 1, "size": 100}],
+            "suspicious_files": [],
+            "is_private": False,
+            "trackers": [],
+            "info_hash": "b" * 40,
+        }
+
+    monkeypatch.setattr(mcp_inspect_module, "inspect_jackett_torrent", fake_shared_inspect)
+
+    # 1. Single-flight coalescing + waiter cancellation leaves other waiter intact
+    t1 = asyncio.create_task(mcp_inspect_torrent(inspect_token=tok_shared, settings=settings))
+    await wait_event(started)
+    t2 = asyncio.create_task(mcp_inspect_torrent(inspect_token=tok_shared, settings=settings))
+    await asyncio.sleep(0)
+
+    t1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t1
+
+    release.set()
+    res2 = await t2
+    assert shared_calls == 1
+    assert res2.name == "Coalesced Torrent"
+    assert res2.cached is False
+    assert not mcp_inspect_module._in_flight_inspects
+
+    # 2. Global semaphore caps concurrent upstream fetches across distinct tokens to 2
+    mcp_inspect_module.reset_mcp_inspect_state()
+    active = 0
+    max_active = 0
+    two_running = asyncio.Event()
+    sem_release = asyncio.Event()
+
+    async def fake_sem_inspect(
+        url: str, *, settings: Settings | None = None, http_client: Any = None
+    ) -> dict[str, Any]:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        if active == 2:
+            two_running.set()
+        await wait_event(sem_release)
+        active -= 1
+        return {
+            "source": "torrent",
+            "name": "Sem Torrent",
+            "total_size": 10,
+            "total_files": 1,
+            "truncated": False,
+            "files": [{"index": 0, "path": "x.bin", "size": 10}],
+            "extensions": [{"extension": ".bin", "count": 1, "size": 10}],
+            "suspicious_files": [],
+            "is_private": False,
+            "trackers": [],
+            "info_hash": "c" * 40,
+        }
+
+    monkeypatch.setattr(mcp_inspect_module, "inspect_jackett_torrent", fake_sem_inspect)
+
+    tasks = [
+        asyncio.create_task(mcp_inspect_torrent(inspect_token=tok, settings=settings)) for tok in (tok_a, tok_b, tok_c)
+    ]
+    await wait_event(two_running)
+    await asyncio.sleep(0.01)
+    assert active == 2
+    assert max_active == 2
+
+    # magnet_uri inspection must NOT block on the upstream fetch semaphore and must remain uncached
+    magnet_res = await mcp_inspect_torrent(
+        magnet_uri=f"magnet:?xt=urn:btih:{'d' * 40}&dn=QuickMagnet",
+        settings=settings,
+    )
+    assert magnet_res.source == "magnet"
+    assert magnet_res.cached is False
+    assert magnet_res.extensions_truncated is False
+
+    sem_release.set()
+    results = await asyncio.gather(*tasks)
+    assert len(results) == 3
+    assert max_active == 2
+
+
+async def test_lifespan_shutdown_cancels_in_flight_mcp_searches_and_inspects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.api import create_app
+
+    settings = Settings(
+        JACKETT_API_URL=TEST_JACKETT_URL,
+        API_KEY=TEST_API_KEY,
+        APP_AUTH_TOKEN=TEST_APP_AUTH_TOKEN,
+        MCP_SEARCH_CACHE_TTL_SECONDS=0.0,
+    )
+    search_started = asyncio.Event()
+    search_cancelled = asyncio.Event()
+    inspect_started = asyncio.Event()
+    inspect_cancelled = asyncio.Event()
+
+    async def fake_ensure_auth(*, settings: Settings | None = None) -> tuple[str, frozenset[str]]:
+        search_started.set()
+        try:
+            await asyncio.sleep(60.0)
+        except asyncio.CancelledError:
+            search_cancelled.set()
+            raise
+        return "cookie", frozenset({"alpha"})
+
+    async def fake_slow_inspect(
+        url: str, *, settings: Settings | None = None, http_client: Any = None
+    ) -> dict[str, Any]:
+        inspect_started.set()
+        try:
+            await asyncio.sleep(60.0)
+        except asyncio.CancelledError:
+            inspect_cancelled.set()
+            raise
+        return {}
+
+    monkeypatch.setattr(mcp_search_module, "ensure_jackett_auth_and_indexers", fake_ensure_auth)
+    monkeypatch.setattr(mcp_inspect_module, "inspect_jackett_torrent", fake_slow_inspect)
+
+    app = create_app(settings=settings, circuit_breaker_instance=CircuitBreaker(settings=settings))
+    tok = issue_inspect_token(f"{TEST_JACKETT_URL}/dl/idx/?id=shutdown", settings=settings)
+    assert tok is not None
+
+    async with app.router.lifespan_context(app):
+        search_waiter = asyncio.create_task(mcp_search_torrents(query="shutdown test", settings=settings))
+        inspect_waiter = asyncio.create_task(mcp_inspect_torrent(inspect_token=tok, settings=settings))
+        await wait_event(search_started)
+        await wait_event(inspect_started)
+        # Cancel outer waiters so detached shielded tasks remain in-flight
+        search_waiter.cancel()
+        inspect_waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await search_waiter
+        with pytest.raises(asyncio.CancelledError):
+            await inspect_waiter
+        assert mcp_search_module._in_flight_searches
+        assert mcp_inspect_module._in_flight_inspects
+
+    # Exiting lifespan must have cancelled and awaited both detached tasks
+    assert search_cancelled.is_set()
+    assert inspect_cancelled.is_set()
+    assert not mcp_search_module._in_flight_searches
+    assert not mcp_inspect_module._in_flight_inspects

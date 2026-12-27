@@ -161,13 +161,16 @@ class McpAbuseProtectionMiddleware:
             self._buckets.popitem(last=False)
 
     def _acquire_concurrency(self, client_ip: str) -> bool:
-        current = self._inflight.get(client_ip, 0)
+        current = self._inflight.get(client_ip)
+        if current is None:
+            if len(self._inflight) >= self._max_ip_entries:
+                return False
+            self._inflight[client_ip] = 1
+            return True
         if current >= self._max_concurrent:
             return False
         self._inflight[client_ip] = current + 1
         self._inflight.move_to_end(client_ip)
-        while len(self._inflight) > self._max_ip_entries:
-            self._inflight.popitem(last=False)
         return True
 
     def _release_concurrency(self, client_ip: str) -> None:

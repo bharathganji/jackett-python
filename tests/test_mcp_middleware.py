@@ -547,3 +547,116 @@ def test_mcp_guard_helpers_ip_and_proxy_edge_cases() -> None:
         ],
     }
     assert extract_client_ip(dup_cf_scope, networks) == "127.0.0.1"
+
+
+@pytest.mark.parametrize(
+    ("host_value", "pattern"),
+    [
+        ("localhost:evil.com", "localhost"),
+        ("localhost:evil.com", "localhost:*"),
+        ("[::1]evil.com", "[::1]"),
+        ("[::1]evil.com", "[::1]:*"),
+        ("localhost:0", "localhost:*"),
+        ("localhost:70000", "localhost:*"),
+        ("localhost:", "localhost:*"),
+        ("evil@localhost:8000", "localhost:*"),
+        ("localhost 8000", "localhost:*"),
+        ("[::1]:0", "[::1]:*"),
+        ("[::1]:70000", "[::1]:*"),
+        ("[]", "*"),
+        ("bad]host", "*"),
+        ("localhost:8000:9000", "localhost:*"),
+    ],
+)
+def test_host_matches_pattern_rejects_malformed_ports_and_userinfo(host_value: str, pattern: str) -> None:
+    assert host_matches_pattern(host_value, pattern) is False
+
+
+@pytest.mark.parametrize(
+    ("origin_value", "pattern"),
+    [
+        ("http://evil@localhost:6274", "http://localhost:*"),
+        ("http://@localhost:6274", "http://localhost:*"),
+        ("http://localhost:notaport", "http://localhost:*"),
+        ("http://localhost:", "http://localhost:*"),
+        ("http://localhost:0", "http://localhost:*"),
+        ("http://localhost:70000", "http://localhost:*"),
+        ("http://[::1]evil:6274", "http://[::1]:*"),
+    ],
+)
+def test_origin_matches_pattern_rejects_userinfo_and_invalid_ports(origin_value: str, pattern: str) -> None:
+    assert origin_matches_pattern(origin_value, pattern) is False
+
+
+def test_host_and_origin_matches_pattern_accepts_valid_inputs() -> None:
+    assert host_matches_pattern("localhost", "localhost") is True
+    assert host_matches_pattern("localhost:9889", "localhost") is True
+    assert host_matches_pattern("127.0.0.1:9889", "127.0.0.1") is True
+    assert host_matches_pattern("[::1]", "[::1]") is True
+    assert host_matches_pattern("[::1]:8000", "[::1]") is True
+    assert host_matches_pattern("mcp.example.com:443", "mcp.example.com:443") is True
+    assert host_matches_pattern("mcp.example.com:8443", "mcp.example.com:443") is False
+    assert origin_matches_pattern("http://localhost:6274", "http://localhost:*") is True
+    assert origin_matches_pattern("http://localhost", "http://localhost:*") is True
+    assert origin_matches_pattern("http://[::1]:6274", "http://[::1]:*") is True
+
+
+async def test_mcp_abuse_middleware_fails_closed_when_inflight_table_is_full() -> None:
+    ip1_started = AsyncBarrier(2)
+    ip2_started = AsyncBarrier(2)
+    ip1_second_started = AsyncBarrier(2)
+    release = asyncio.Event()
+
+    async def slow_app(scope: Scope, receive: Receive, send: Send) -> None:
+        path = str(scope.get("path", ""))
+        if path == "/mcp/ip1-first":
+            await ip1_started.wait()
+        elif path == "/mcp/ip2":
+            await ip2_started.wait()
+        elif path == "/mcp/ip1-second":
+            await ip1_second_started.wait()
+        await release.wait()
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-length", b"2")]})
+        await send({"type": "http.response.body", "body": b"ok", "more_body": False})
+
+    wrapped = McpAbuseProtectionMiddleware(
+        slow_app,
+        rate_limit_rps=100.0,
+        rate_limit_burst=100,
+        max_concurrent_per_ip=2,
+        ip_tracker_max_entries=2,
+        clock=lambda: 100.0,
+    )
+
+    async def make_request(ip: str, path: str) -> httpx.Response:
+        transport = httpx.ASGITransport(app=wrapped, client=(ip, 1234))
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+            return await client.post(path, content=b"x")
+
+    task_ip1 = asyncio.create_task(make_request("198.51.100.1", "/mcp/ip1-first"))
+    await ip1_started.wait()
+    task_ip2 = asyncio.create_task(make_request("198.51.100.2", "/mcp/ip2"))
+    await ip2_started.wait()
+
+    # Table is full (2/2): untracked IP3 must fail closed with HTTP 503 + Retry-After: 1
+    resp_ip3 = await make_request("198.51.100.3", "/mcp/ip3")
+    assert resp_ip3.status_code == 503
+    assert resp_ip3.headers["retry-after"] == "1"
+    # Active tracked IP counts must remain intact (not evicted)
+    assert wrapped._inflight["198.51.100.1"] == 1
+    assert wrapped._inflight["198.51.100.2"] == 1
+
+    # Already-tracked IP1 with current < max_concurrent_per_ip (1 < 2) must still succeed
+    task_ip1_second = asyncio.create_task(make_request("198.51.100.1", "/mcp/ip1-second"))
+    await ip1_second_started.wait()
+    assert wrapped._inflight["198.51.100.1"] == 2
+
+    # 3rd concurrent request from IP1 exceeds max_concurrent_per_ip=2 -> 503
+    resp_ip1_third = await make_request("198.51.100.1", "/mcp/ip1-third")
+    assert resp_ip1_third.status_code == 503
+
+    release.set()
+    assert (await task_ip1).status_code == 200
+    assert (await task_ip2).status_code == 200
+    assert (await task_ip1_second).status_code == 200
+    assert not wrapped._inflight
