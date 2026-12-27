@@ -321,7 +321,15 @@ async def _qb_update_metadata(
             share_limit_groups=share_limit_groups,
             semaphore=semaphore,
         )
-        await _dispatch_qb_metadata_coros(coros)
+        has_share_limit_updates = share_limit_groups is not None or (
+            ratio_limit is not None and seeding_time_limit is not None
+        )
+        try:
+            await _dispatch_qb_metadata_coros(coros)
+        except BaseException:
+            if has_share_limit_updates:
+                state.reset_sync_cache()
+            raise
         _update_cached_qb_share_limits(
             state,
             hashes,

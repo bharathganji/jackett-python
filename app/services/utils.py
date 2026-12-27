@@ -1,7 +1,13 @@
+import json
+import logging
 import re
 from typing import Any
 
 from app.services.torznab import normalize_imdb_id
+
+logger = logging.getLogger(__name__)
+
+FramedSearchResult = tuple[str | None, bytes]
 
 MAX_DESCRIPTION_LENGTH = 1024
 
@@ -193,6 +199,44 @@ def trimmed_result(result: dict[str, Any]) -> dict[str, Any]:
     return trimmed
 
 
+def format_sse_result_bytes(result_data: dict[str, Any]) -> bytes:
+    """
+    Frame a compact JSON result payload directly as UTF-8 SSE bytes without line-splitting.
+    Compact json.dumps output contains zero raw CR or LF bytes, preserving SSE frame safety.
+    """
+    encoded = json.dumps(result_data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return b"data: " + encoded + b"\n\n"
+
+
+def normalize_result_infohash(result: dict[str, Any]) -> str | None:
+    """Return the normalized lowercase InfoHash for deduplication, or None if absent/blank."""
+    infohash = result.get("InfoHash")
+    if isinstance(infohash, str):
+        normalized = infohash.strip().lower()
+        if normalized:
+            return normalized
+    return None
+
+
+def frame_search_results(raw_results: list[Any], indexer_id: str) -> list[FramedSearchResult]:
+    """
+    Validate, trim, and frame raw parsed search results into (normalized_infohash, sse_bytes) tuples.
+    Isolates and logs malformed entries per item so valid sibling results are preserved.
+    """
+    framed: list[FramedSearchResult] = []
+    for raw_data in raw_results:
+        try:
+            if not isinstance(raw_data, dict):
+                raise TypeError(f"Expected dict result item, got {type(raw_data).__name__}")
+            normalized_infohash = normalize_result_infohash(raw_data)
+            result_data = trimmed_result(raw_data)
+            result_data["IndexerId"] = indexer_id
+            framed.append((normalized_infohash, format_sse_result_bytes(result_data)))
+        except Exception as item_err:  # noqa: BLE001
+            logger.warning("Skipping malformed result from indexer %r (%s)", indexer_id, type(item_err).__name__)
+    return framed
+
+
 class ResultDeduplicator:
     """
     Helper class to deduplicate search results based on InfoHash (case-insensitive).
@@ -201,19 +245,24 @@ class ResultDeduplicator:
     def __init__(self) -> None:
         self.seen_infohashes: set[str] = set()
 
+    def is_duplicate_infohash(self, normalized_infohash: str | None) -> bool:
+        """
+        Check if a pre-normalized lowercase InfoHash is a duplicate.
+        Returns True if duplicate, False if unique or absent.
+        """
+        if not normalized_infohash:
+            return False
+        if normalized_infohash in self.seen_infohashes:
+            return True
+        self.seen_infohashes.add(normalized_infohash)
+        return False
+
     def is_duplicate(self, result: dict[str, Any]) -> bool:
         """
         Check if a result is a duplicate based on InfoHash.
         Returns True if duplicate, False if unique.
         """
-        infohash = result.get("InfoHash")
-        if isinstance(infohash, str):
-            normalized = infohash.strip().lower()
-            if normalized:
-                if normalized in self.seen_infohashes:
-                    return True
-                self.seen_infohashes.add(normalized)
-        return False
+        return self.is_duplicate_infohash(normalize_result_infohash(result))
 
     def reset(self) -> None:
         """Reset the deduplicator for a new search."""

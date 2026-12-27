@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import json
 import logging
 import time
 from typing import Any
@@ -11,7 +12,9 @@ from app.services.download_clients.http import (
     _require_budget,
 )
 from app.services.download_clients.schemas import (
+    _TRANSMISSION_TORRENT_FIELDS,
     DownloadClientConfigError,
+    DownloadClientUpstreamError,
     _ConfiguredClient,
     _TransmissionSessionState,
 )
@@ -179,3 +182,29 @@ async def _transmission_rpc_call_shared(
         timeout=timeout,
         deadline=deadline,
     )
+
+
+def _build_tr_torrent_get_payload(*, recently_active: bool) -> dict[str, Any]:
+    arguments: dict[str, Any] = {"fields": _TRANSMISSION_TORRENT_FIELDS}
+    if recently_active:
+        arguments["ids"] = "recently-active"
+    return {"method": "torrent-get", "arguments": arguments}
+
+
+def _raise_for_bad_tr_response(response: httpx.Response, body: dict[str, Any] | None) -> dict[str, Any]:
+    if response.status_code != 200:
+        raise DownloadClientUpstreamError(
+            f"Transmission returned HTTP {response.status_code} while listing torrents",
+            status_code=502,
+        )
+    if body is None:
+        try:
+            parsed = json.loads(response.content)
+        except (json.JSONDecodeError, ValueError, TypeError) as exc:
+            raise DownloadClientUpstreamError(
+                "Invalid torrent list response from Transmission", status_code=502
+            ) from exc
+        if not isinstance(parsed, dict) or parsed.get("result") != "success":
+            raise DownloadClientUpstreamError("Transmission rejected torrent-get request", status_code=502)
+        return parsed
+    return body

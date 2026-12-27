@@ -55,6 +55,7 @@ class Settings(BaseSettings):
     DOWNLOAD_CLIENT_DEFAULT: str = ""
     DOWNLOAD_ALLOWED_SAVE_PATHS: str = ""
     DOWNLOAD_CLIENT_TIMEOUT_SECONDS: float = Field(default=15.0, gt=0.0)
+    DOWNLOAD_CLIENTS_CACHE_TTL_SECONDS: float = Field(default=15.0, ge=0.0)
     DOWNLOAD_BATCH_CONCURRENCY: int = Field(default=5, ge=1)
     DOWNLOAD_BATCH_DEADLINE_SECONDS: float = Field(default=60.0, gt=0.0)
     TORRENT_PROXY_TIMEOUT_SECONDS: float = Field(default=15.0, gt=0.0)

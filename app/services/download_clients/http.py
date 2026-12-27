@@ -9,6 +9,10 @@ from typing import Any
 import httpx
 
 from app.config import Settings, get_settings
+from app.services.download_clients.probe_cache import (
+    _collect_and_clear_client_probe_flights,
+    _reset_client_probe_cache,
+)
 from app.services.download_clients.schemas import (
     ClientType,
     DownloadClientConfigError,
@@ -79,8 +83,12 @@ def _collect_and_clear_sync_flights(sessions: Mapping[Any, Any]) -> list[asyncio
 
 
 async def close_download_http_client() -> None:
-    """Cancel active sync flights, then close all pooled download httpx.AsyncClient instances and cached sessions."""
-    sync_tasks = _collect_and_clear_sync_flights(_qb_sessions) + _collect_and_clear_sync_flights(_transmission_sessions)
+    """Cancel active sync and probe flights, then close all pooled download httpx.AsyncClient instances and cached sessions."""
+    sync_tasks = (
+        _collect_and_clear_sync_flights(_qb_sessions)
+        + _collect_and_clear_sync_flights(_transmission_sessions)
+        + _collect_and_clear_client_probe_flights()
+    )
     await _cancel_and_await_tasks(sync_tasks)
     clients_to_close = list(_download_http_clients.values())
     _download_http_clients.clear()
@@ -102,6 +110,7 @@ def reset_download_client_state() -> None:
     """Clear cached qBittorrent and Transmission session state (for tests and credential resets)."""
     _qb_sessions.clear()
     _transmission_sessions.clear()
+    _reset_client_probe_cache()
 
 
 @asynccontextmanager

@@ -2,7 +2,7 @@ import asyncio
 import gzip
 import hashlib
 import json
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -13,6 +13,7 @@ SYNC_NORMALIZE_OFFLOAD_MIN_ITEMS = 200
 JSON_ENCODE_OFFLOAD_MIN_ITEMS = 100
 FILES_JSON_OFFLOAD_MIN_BYTES = 65536
 GZIP_OFFLOAD_MIN_BYTES = 65536
+ETAG_OFFLOAD_MIN_BYTES = 65536
 
 SyncFlightResult = tuple[list[dict[str, Any]], dict[str, Any], bytes | None]
 TorrentsJsonEncoder = Callable[[str, list[dict[str, Any]], dict[str, Any]], bytes]
@@ -45,6 +46,17 @@ def compute_strong_etag(payload: bytes) -> str:
     return f'"{digest}"'
 
 
+async def compute_strong_etag_async(
+    payload: bytes,
+    *,
+    offload_min_bytes: int = ETAG_OFFLOAD_MIN_BYTES,
+) -> str:
+    """Compute a quoted strong ETag, offloading large payloads to a worker thread."""
+    if len(payload) >= offload_min_bytes:
+        return await asyncio.to_thread(compute_strong_etag, payload)
+    return compute_strong_etag(payload)
+
+
 def _strip_weak_etag_prefix(etag: str) -> str:
     return etag[2:] if etag.startswith("W/") else etag
 
@@ -66,6 +78,42 @@ def if_none_match_matches(header_value: str | None, current_etag: str) -> bool:
         if candidate == "*" or _strip_weak_etag_prefix(candidate) == target:
             return True
     return False
+
+
+def encode_torrent_fragment_json(torrent: dict[str, Any]) -> bytes:
+    """Serialize a single normalized torrent dictionary into compact UTF-8 JSON bytes."""
+    return json.dumps(torrent, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def assemble_torrents_response_json_from_fragments(
+    client_id: str,
+    normalized_torrents: Mapping[str, dict[str, Any]],
+    fragments: Mapping[str, bytes],
+    telemetry: dict[str, Any],
+) -> bytes | None:
+    """
+    Assemble a torrents response JSON payload from per-hash cached JSON fragments.
+    Returns None if any fragment is missing or telemetry overrides top-level keys,
+    signaling the caller to fall back to full JSON serialization.
+    """
+    if "client_id" in telemetry or "torrents" in telemetry:
+        return None
+    ordered: list[bytes] = []
+    for torrent_hash in normalized_torrents:
+        fragment = fragments.get(torrent_hash)
+        if fragment is None:
+            return None
+        ordered.append(fragment)
+
+    client_id_json = json.dumps(client_id, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    prefix = b'{"client_id":' + client_id_json + b',"torrents":['
+    body = b",".join(ordered)
+    if telemetry:
+        telemetry_json = json.dumps(telemetry, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        tail = b"]," + telemetry_json[1:]
+    else:
+        tail = b"]}"
+    return prefix + body + tail
 
 
 def encode_torrents_response_json(
@@ -118,23 +166,42 @@ async def ensure_cached_sync_json(
     telemetry: dict[str, Any],
     *,
     encoder: TorrentsJsonEncoder = encode_torrents_response_json,
+    normalized_torrents: Mapping[str, dict[str, Any]] | None = None,
+    fragments: Mapping[str, bytes] | None = None,
+    can_store: Callable[[], bool] | None = None,
 ) -> bytes:
-    """Return cached sync JSON bytes when unchanged, encoding (with offload) on cache miss."""
-    if state.sync_cached_json is not None and state.sync_cached_client_id == client_id:
+    """Return cached sync JSON bytes when unchanged, assembling from fragments or encoding on cache miss."""
+    cached_json = state.sync_cached_json
+    if cached_json is not None and state.sync_cached_client_id == client_id:
         if state.sync_cached_etag is None:
-            state.sync_cached_etag = compute_strong_etag(state.sync_cached_json)
-        return state.sync_cached_json
-    encoded = await encode_torrents_json_fallback(
-        client_id,
-        torrents,
-        telemetry,
-        encoder=encoder,
-    )
-    state.sync_cached_client_id = client_id
-    state.sync_cached_json = encoded
-    state.sync_cached_etag = compute_strong_etag(encoded)
-    state.sync_cached_gzip = None
-    state.sync_cached_gzip_level = None
+            etag = await compute_strong_etag_async(cached_json)
+            if state.sync_cached_json is cached_json and (can_store is None or can_store()):
+                state.sync_cached_etag = etag
+        return cached_json
+
+    encoded: bytes | None = None
+    if normalized_torrents is not None and fragments is not None and len(normalized_torrents) == len(torrents):
+        encoded = assemble_torrents_response_json_from_fragments(
+            client_id,
+            normalized_torrents,
+            fragments,
+            telemetry,
+        )
+    if encoded is None:
+        encoded = await encode_torrents_json_fallback(
+            client_id,
+            torrents,
+            telemetry,
+            encoder=encoder,
+        )
+
+    etag = await compute_strong_etag_async(encoded)
+    if can_store is None or can_store():
+        state.sync_cached_client_id = client_id
+        state.sync_cached_json = encoded
+        state.sync_cached_etag = etag
+        state.sync_cached_gzip = None
+        state.sync_cached_gzip_level = None
     return encoded
 
 
@@ -181,7 +248,7 @@ async def build_torrents_http_payload(
     if state.sync_cached_json is json_bytes and state.sync_cached_etag is not None:
         etag = state.sync_cached_etag
     else:
-        etag = compute_strong_etag(json_bytes)
+        etag = await compute_strong_etag_async(json_bytes)
         if state.sync_cached_json is json_bytes:
             state.sync_cached_etag = etag
 

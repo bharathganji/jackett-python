@@ -18,7 +18,8 @@ from app.services.download_clients.schemas import (
     _ConfiguredClient,
     _QbSessionState,
 )
-from app.services.download_clients.sync_common import decode_json_bytes
+from app.services.download_clients.sync_common import decode_json_bytes, encode_torrent_fragment_json
+from app.services.download_helpers import _safe_positive_float, _safe_positive_int
 
 _QB_METADATA_HASH_CHUNK_SIZE = 25
 _QB_SYNC_SHARE_LIMIT_FRESH_SECONDS = 30.0
@@ -245,6 +246,19 @@ def _build_share_limit_updates_by_hash(
     return updates
 
 
+def _lookup_share_limits_for_entry(
+    key: str,
+    entry: Any,
+    hash_field: str,
+    updates_by_lower: dict[str, tuple[float, int]],
+) -> tuple[float, int] | None:
+    if not isinstance(entry, dict):
+        return None
+    raw_hash = entry.get(hash_field)
+    lookup_key = raw_hash.strip().lower() if isinstance(raw_hash, str) and raw_hash.strip() else key.strip().lower()
+    return updates_by_lower.get(lookup_key) or updates_by_lower.get(key.strip().lower())
+
+
 def _update_cached_qb_share_limits(
     state: _QbSessionState,
     hashes: list[str],
@@ -253,7 +267,7 @@ def _update_cached_qb_share_limits(
     seeding_time_limit: int | None,
     share_limit_groups: list[tuple[str, float, int]] | None,
 ) -> None:
-    if not state.sync_raw_torrents:
+    if not state.sync_raw_torrents and not state.sync_normalized_torrents:
         return
     updates_by_lower = _build_share_limit_updates_by_hash(
         hashes,
@@ -266,14 +280,20 @@ def _update_cached_qb_share_limits(
 
     updated_any = False
     for key, entry in state.sync_raw_torrents.items():
-        if not isinstance(entry, dict):
-            continue
-        raw_hash = entry.get("hash")
-        lookup_key = raw_hash.strip().lower() if isinstance(raw_hash, str) and raw_hash.strip() else key.strip().lower()
-        limits = updates_by_lower.get(lookup_key) or updates_by_lower.get(key.strip().lower())
+        limits = _lookup_share_limits_for_entry(key, entry, "hash", updates_by_lower)
+        if limits is not None:
+            entry["ratio_limit"], entry["seeding_time_limit"] = limits
+            updated_any = True
+
+    for key, entry in state.sync_normalized_torrents.items():
+        limits = _lookup_share_limits_for_entry(key, entry, "info_hash", updates_by_lower)
         if limits is None:
             continue
-        entry["ratio_limit"], entry["seeding_time_limit"] = limits
+        raw_ratio, raw_seed = limits
+        entry["ratio_limit"] = _safe_positive_float(raw_ratio)
+        entry["seeding_time_limit"] = _safe_positive_int(raw_seed)
+        if state.sync_torrent_json_fragments:
+            state.sync_torrent_json_fragments[key] = encode_torrent_fragment_json(entry)
         updated_any = True
 
     if updated_any:

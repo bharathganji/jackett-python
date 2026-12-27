@@ -143,7 +143,7 @@ async def _handle_test_indexer(
         )
 
     try:
-        ok, latency_ms, error_msg = await test_jackett_indexer(
+        probe_result = await test_jackett_indexer(
             validated_indexer_id,
             jackett_cookie,
             settings=settings,
@@ -153,10 +153,12 @@ async def _handle_test_indexer(
             status_code=502,
             detail="Authentication failed with Jackett API",
         ) from exc
+    ok, latency_ms, error_msg = probe_result
+    should_record_failure = bool(getattr(probe_result, "should_record_circuit_failure", not ok))
     active_cb = _resolve_circuit_breaker(request)
     if ok:
         active_cb.record_success(validated_indexer_id)
-    else:
+    elif should_record_failure:
         active_cb.record_failure(validated_indexer_id)
 
     safe_error = _format_single_line_text(error_msg, settings=settings) if error_msg else None

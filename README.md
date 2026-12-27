@@ -86,6 +86,7 @@ Optional tuning environment variables (with defaults):
 | `DOWNLOAD_CLIENT_DEFAULT` | `""` | Preferred default client ID (`qbittorrent` or `transmission`) |
 | `DOWNLOAD_ALLOWED_SAVE_PATHS` | `""` | Comma-separated allowlist of absolute POSIX directories permitted for custom `save_path` |
 | `DOWNLOAD_CLIENT_TIMEOUT_SECONDS` | `15.0` | Per-request timeout for download client probes and submissions |
+| `DOWNLOAD_CLIENTS_CACHE_TTL_SECONDS` | `15.0` | TTL in seconds for caching reachable `GET /downloads/clients` probe results (`0` disables caching) |
 | `DOWNLOAD_BATCH_CONCURRENCY` | `5` | Maximum concurrent item submissions in `POST /downloads/send` |
 | `DOWNLOAD_BATCH_DEADLINE_SECONDS` | `60.0` | Total monotonic deadline for a `POST /downloads/send` batch |
 | `TORRENT_PROXY_TIMEOUT_SECONDS` | `15.0` | Total monotonic timeout for proxied Jackett `.torrent` fetches |

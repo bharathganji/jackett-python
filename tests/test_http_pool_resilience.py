@@ -186,3 +186,111 @@ async def test_pool_timeout_does_not_trip_circuit_breaker(monkeypatch: pytest.Mo
     event = await result_queue.get()
     assert event["type"] == "indexer_error"
     assert "pool" in event["data"]["error"].lower()
+
+
+@pytest.mark.asyncio
+async def test_indexer_probe_pool_timeout_exempt_from_circuit_breaker(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.api import create_app
+    from app.api import routes as routes_mod
+    from app.services.jackett_client.probe import IndexerProbeResult, test_jackett_indexer
+
+    settings = Settings(
+        JACKETT_API_URL="http://localhost:9117",
+        API_KEY="secret-api-key",
+        APP_AUTH_TOKEN="test-auth-token",
+        CIRCUIT_BREAKER_FAILURE_THRESHOLD=2,
+        CIRCUIT_BREAKER_COOLDOWN_SECONDS=60.0,
+    )
+
+    class _PoolTimeoutTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            raise httpx.PoolTimeout("connection pool exhausted for secret-api-key")
+
+    async with httpx.AsyncClient(transport=_PoolTimeoutTransport()) as pool_client:
+        probe_res = await test_jackett_indexer("knaben", "cookie-val", client=pool_client, settings=settings)
+
+    assert isinstance(probe_res, IndexerProbeResult)
+    ok, latency_ms, err = probe_res
+    assert ok is False
+    assert latency_ms >= 0
+    assert err is not None and "pool" in err.lower()
+    assert "secret-api-key" not in err
+    assert probe_res.should_record_circuit_failure is False
+
+    # Verify POST /indexers/{indexer_id}/test leaves closed AND half_open circuits untouched on PoolTimeout,
+    # while ReadTimeout still records a failure.
+    from app.config import reset_settings_cache
+
+    monkeypatch.setenv("APP_AUTH_TOKEN", "test-auth-token")
+    monkeypatch.setenv("CIRCUIT_BREAKER_FAILURE_THRESHOLD", "2")
+    monkeypatch.setenv("CIRCUIT_BREAKER_COOLDOWN_SECONDS", "60.0")
+    reset_settings_cache()
+
+    cb = CircuitBreaker(settings=settings)
+    test_app = create_app()
+
+    async def _mock_auth_and_indexers(*_a: Any, **_kw: Any) -> tuple[str, set[str]]:
+        return "cookie-val", {"knaben", "other"}
+
+    monkeypatch.setattr(routes_mod, "ensure_jackett_auth_and_indexers", _mock_auth_and_indexers)
+
+    async def _mock_pool_timeout(*_a: Any, **_kw: Any) -> IndexerProbeResult:
+        return IndexerProbeResult(
+            False,
+            5,
+            "Local HTTP connection pool exhausted while testing upstream indexer",
+            should_record_circuit_failure=False,
+        )
+
+    async def _mock_read_timeout(*_a: Any, **_kw: Any) -> IndexerProbeResult:
+        return IndexerProbeResult(
+            False,
+            12,
+            "Timeout testing upstream indexer",
+            should_record_circuit_failure=True,
+        )
+
+    auth_headers = {"Authorization": "Bearer test-auth-token"}
+    with TestClient(test_app) as client:
+        test_app.state.app_state.circuit_breaker = cb
+        monkeypatch.setattr(routes_mod, "test_jackett_indexer", _mock_pool_timeout)
+        for _ in range(3):
+            resp = client.post("/indexers/knaben/test", headers=auth_headers)
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["status"] == "error"
+            assert "pool" in body["error"].lower()
+            assert body["circuit_state"] == "closed"
+            assert cb.get_status("knaben")["consecutive_failures"] == 0
+
+        # Force circuit into half_open and confirm PoolTimeout does NOT reopen it.
+        cb.record_failure("knaben")
+        cb.record_failure("knaben")
+        assert cb.get_state("knaben") == "open"
+        opened_at = cb._states["knaben"].opened_at
+        assert opened_at is not None
+        cb._states["knaben"].opened_at = opened_at - 120.0
+        assert cb.get_state("knaben") == "half_open"
+
+        resp_ho = client.post("/indexers/knaben/test", headers=auth_headers)
+        assert resp_ho.status_code == 200
+        assert resp_ho.json()["status"] == "error"
+        assert cb.get_state("knaben") == "half_open"
+
+        # Now ReadTimeout DOES record a failure and reopens the half_open circuit.
+        monkeypatch.setattr(routes_mod, "test_jackett_indexer", _mock_read_timeout)
+        resp_rt = client.post("/indexers/knaben/test", headers=auth_headers)
+        assert resp_rt.status_code == 200
+        assert resp_rt.json()["status"] == "error"
+        assert cb.get_state("knaben") == "open"
+
+        # Plain 3-tuple mock still records failure by default (backwards compatibility).
+        async def _mock_plain_tuple(*_a: Any, **_kw: Any) -> tuple[bool, int, str]:
+            return (False, 7, "Upstream 500")
+
+        monkeypatch.setattr(routes_mod, "test_jackett_indexer", _mock_plain_tuple)
+        resp_plain = client.post("/indexers/other/test", headers=auth_headers)
+        assert resp_plain.status_code == 200
+        assert cb.get_status("other")["consecutive_failures"] == 1

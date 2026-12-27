@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from collections.abc import Sequence
 from concurrent.futures import BrokenExecutor
 from typing import Any
 
@@ -17,6 +18,7 @@ from app.services.jackett_client.search import (
 from app.services.resilience import CircuitBreaker
 from app.services.resilience import circuit_breaker as default_circuit_breaker
 from app.services.torznab import IndexerSearchCapabilities, StructuredSearchParams
+from app.services.utils import FramedSearchResult
 
 logger = logging.getLogger(__name__)
 
@@ -42,23 +44,41 @@ async def _enqueue_message(
         logger.error(f"Failed to put {message_type} in queue for {indexer_id!r}: {type(queue_error).__name__}")
 
 
+def _is_framed_result(item: Any) -> bool:
+    return (
+        isinstance(item, tuple)
+        and len(item) == 2
+        and isinstance(item[1], bytes)
+        and (item[0] is None or isinstance(item[0], str))
+    )
+
+
 async def _enqueue_result_batches(
     result_queue: asyncio.Queue[dict[str, Any]],
     indexer_id: str,
-    results: list[dict[str, Any]],
+    results: Sequence[dict[str, Any] | FramedSearchResult],
 ) -> None:
-    batch: list[dict[str, Any]] = []
+    framed_batch: list[FramedSearchResult] = []
+    raw_batch: list[dict[str, Any]] = []
     for result in results:
+        if _is_framed_result(result):
+            framed_batch.append(result)  # type: ignore[arg-type]
+            if len(framed_batch) >= DEFAULT_RESULT_BATCH_SIZE:
+                await _enqueue_message(result_queue, indexer_id, "framed_result_batch", framed_batch)
+                framed_batch = []
+            continue
         if not isinstance(result, dict):
             continue
-        batch.append(result)
-        if len(batch) >= DEFAULT_RESULT_BATCH_SIZE:
-            await _enqueue_message(result_queue, indexer_id, "result_batch", batch)
-            batch = []
-    if len(batch) == 1:
-        await _enqueue_message(result_queue, indexer_id, "result", batch[0])
-    elif batch:
-        await _enqueue_message(result_queue, indexer_id, "result_batch", batch)
+        raw_batch.append(result)
+        if len(raw_batch) >= DEFAULT_RESULT_BATCH_SIZE:
+            await _enqueue_message(result_queue, indexer_id, "result_batch", raw_batch)
+            raw_batch = []
+    if framed_batch:
+        await _enqueue_message(result_queue, indexer_id, "framed_result_batch", framed_batch)
+    if len(raw_batch) == 1:
+        await _enqueue_message(result_queue, indexer_id, "result", raw_batch[0])
+    elif raw_batch:
+        await _enqueue_message(result_queue, indexer_id, "result_batch", raw_batch)
 
 
 def _classify_stream_error(
@@ -143,6 +163,7 @@ async def stream_jackett_results_for_indexer(
 
     try:
         extra_settings: dict[str, Any] = {"settings": settings} if settings is not None else {}
+        results: Sequence[dict[str, Any] | FramedSearchResult]
         if structured is not None and structured.is_structured:
             results = await _fetch_structured_with_fallback(
                 indexer_id,
@@ -154,6 +175,7 @@ async def stream_jackett_results_for_indexer(
                 capabilities_snapshot=capabilities_snapshot,
                 search_deadline=search_deadline,
                 force=force,
+                preframe_sse=True,
                 **extra_settings,
             )
         elif categories:
@@ -165,6 +187,7 @@ async def stream_jackett_results_for_indexer(
                 categories=categories,
                 search_deadline=search_deadline,
                 force=force,
+                preframe_sse=True,
                 **extra_settings,
             )
         else:
@@ -175,6 +198,7 @@ async def stream_jackett_results_for_indexer(
                 client=client,
                 search_deadline=search_deadline,
                 force=force,
+                preframe_sse=True,
                 **extra_settings,
             )
 

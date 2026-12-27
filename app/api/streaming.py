@@ -20,6 +20,7 @@ from app.services.jackett_client import stream_jackett_results_for_indexer
 from app.services.resilience import CircuitBreaker
 from app.services.torznab import IndexerSearchCapabilities, StructuredSearchParams
 from app.services.utils import ResultDeduplicator, trimmed_result
+from app.services.utils import format_sse_result_bytes as format_sse_result_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -69,15 +70,6 @@ def format_sse_event(data: str, event: str | None = None) -> str:
         parts.append(f"data: {line}\n")
     parts.append("\n")
     return "".join(parts)
-
-
-def format_sse_result_bytes(result_data: dict[str, Any]) -> bytes:
-    """
-    Frame a compact JSON result payload directly as UTF-8 SSE bytes without line-splitting.
-    Compact json.dumps output contains zero raw CR or LF bytes, preserving SSE frame safety.
-    """
-    encoded = json.dumps(result_data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    return b"data: " + encoded + b"\n\n"
 
 
 def _format_search_start(total_indexers: int) -> str:
@@ -341,6 +333,38 @@ def _handle_result_batch(
     return events, streamed
 
 
+def _handle_framed_result_batch(
+    framed_batch: Any,
+    indexer_id: str,
+    buffer: _FrameBuffer,
+    deduplicator: ResultDeduplicator | None,
+) -> tuple[list[str | bytes], int]:
+    if not isinstance(framed_batch, list):
+        logger.warning(
+            f"Skipping malformed framed result batch from indexer {indexer_id!r} ({type(framed_batch).__name__})"
+        )
+        return [], 0
+    events: list[str | bytes] = []
+    streamed = 0
+    for entry in framed_batch:
+        if not isinstance(entry, tuple) or len(entry) != 2:
+            logger.warning(f"Skipping malformed framed result from indexer {indexer_id!r} ({type(entry).__name__})")
+            continue
+        normalized_infohash, frame = entry
+        if not isinstance(frame, bytes) or (
+            normalized_infohash is not None and not isinstance(normalized_infohash, str)
+        ):
+            logger.warning(f"Skipping malformed framed result from indexer {indexer_id!r} (invalid frame)")
+            continue
+        if deduplicator is not None and deduplicator.is_duplicate_infohash(normalized_infohash):
+            continue
+        streamed += 1
+        flushed = buffer.append_and_maybe_flush(frame)
+        if flushed is not None:
+            events.append(flushed)
+    return events, streamed
+
+
 def _handle_queue_item(
     item: dict[str, Any] | None,
     buffer: _FrameBuffer,
@@ -356,6 +380,8 @@ def _handle_queue_item(
 
     item_type = item.get("type")
     indexer_id = str(item.get("indexer_id", ""))
+    if item_type == "framed_result_batch":
+        return _handle_framed_result_batch(item.get("data"), indexer_id, buffer, deduplicator)
     if item_type == "result":
         frame = _format_result_item(item, indexer_id, deduplicator)
         if frame is None:

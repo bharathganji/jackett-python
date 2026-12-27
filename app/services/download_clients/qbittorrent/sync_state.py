@@ -11,6 +11,7 @@ from app.services.download_clients.sync_common import (
     SYNC_JSON_OFFLOAD_MIN_BYTES,
     SYNC_NORMALIZE_OFFLOAD_MIN_ITEMS,
     decode_json_bytes,
+    encode_torrent_fragment_json,
     encode_torrents_response_json,
     ensure_cached_sync_json,
 )
@@ -78,6 +79,10 @@ def _valid_rid(raw_rid: Any) -> int | None:
     return None
 
 
+def _build_sync_fragments(normalized_map: dict[str, dict[str, Any]]) -> dict[str, bytes]:
+    return {torrent_hash: encode_torrent_fragment_json(entry) for torrent_hash, entry in normalized_map.items()}
+
+
 async def _apply_full_sync_snapshot(
     state: _QbSessionState,
     payload: dict[str, Any],
@@ -90,12 +95,15 @@ async def _apply_full_sync_snapshot(
 
     if offload or len(raw_torrents) >= _QB_SYNC_NORMALIZE_OFFLOAD_MIN_ITEMS:
         raw_map, normalized_map = await asyncio.to_thread(_build_full_sync_maps, raw_torrents)
+        fragments_map = await asyncio.to_thread(_build_sync_fragments, normalized_map)
     else:
         raw_map, normalized_map = _build_full_sync_maps(raw_torrents)
+        fragments_map = _build_sync_fragments(normalized_map)
 
     server_state = payload.get("server_state")
     state.sync_raw_torrents = raw_map
     state.sync_normalized_torrents = normalized_map
+    state.sync_torrent_json_fragments = fragments_map
     state.sync_server_state = dict(server_state) if isinstance(server_state, dict) else {}
     state.sync_telemetry = _extract_telemetry_from_server_state(state.sync_server_state)
     if isinstance(state.sync_telemetry.get("free_space_bytes"), int):
@@ -144,8 +152,11 @@ def _commit_delta_sync_updates(
         state.sync_raw_torrents.update(merged_raw)
     if normalized_updates:
         state.sync_normalized_torrents.update(normalized_updates)
+        for torrent_hash, normalized in normalized_updates.items():
+            state.sync_torrent_json_fragments[torrent_hash] = encode_torrent_fragment_json(normalized)
     for dropped_hash in dropped_hashes:
         state.sync_normalized_torrents.pop(dropped_hash, None)
+        state.sync_torrent_json_fragments.pop(dropped_hash, None)
 
 
 async def _merge_delta_torrents(
@@ -180,6 +191,7 @@ def _remove_delta_torrents(state: _QbSessionState, torrents_removed: list[Any]) 
         if isinstance(removed_hash, str):
             had_raw = state.sync_raw_torrents.pop(removed_hash, None) is not None
             had_norm = state.sync_normalized_torrents.pop(removed_hash, None) is not None
+            state.sync_torrent_json_fragments.pop(removed_hash, None)
             if had_raw or had_norm:
                 changed = True
     return changed
@@ -236,6 +248,8 @@ async def _ensure_cached_sync_json(
         torrents,
         telemetry,
         encoder=_encode_torrents_response_json,
+        normalized_torrents=state.sync_normalized_torrents,
+        fragments=state.sync_torrent_json_fragments,
     )
 
 

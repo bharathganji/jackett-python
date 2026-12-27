@@ -7,6 +7,7 @@ from typing import Any
 
 import httpx
 
+from app.config import get_settings
 from app.services.download_clients.config import _client_info
 from app.services.download_clients.http import (
     _acquire_download_http_client,
@@ -54,7 +55,11 @@ def _get_fresh_transmission_labels(state: _TransmissionSessionState, now: float 
     if current < state.labels_cached_until:
         return list(state.cached_labels)
     if _is_warm_sync_labels_fresh(state, current):
-        sorted_labels = _derive_sorted_labels_from_normalized(state.sync_normalized_torrents)
+        sorted_labels = (
+            sorted(state.sync_label_counts)
+            if state.sync_label_counts or not state.sync_normalized_torrents
+            else _derive_sorted_labels_from_normalized(state.sync_normalized_torrents)
+        )
         state.cached_labels = sorted_labels
         state.labels_cached_until = state.sync_last_updated_at + _TRANSMISSION_LABELS_CACHE_TTL_SECONDS
         return list(sorted_labels)
@@ -109,40 +114,39 @@ async def _run_labels_singleflight(
 
 
 async def _transmission_fetch_labels_rpc_once(
-    client: httpx.AsyncClient,
     cfg: _ConfiguredClient,
     state: _TransmissionSessionState,
     timeout: float,
-    *,
-    deadline: float | None = None,
 ) -> list[str]:
+    flight_timeout = max(timeout, get_settings().DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
+    flight_deadline = time.monotonic() + flight_timeout
     try:
-        response = await _transmission_rpc_call_shared(
-            client,
-            cfg,
-            {"method": "torrent-get", "arguments": {"fields": ["labels"]}},
-            state,
-            timeout=timeout,
-            deadline=deadline,
-        )
-        if response.status_code != 200:
-            return []
-        sorted_labels = await run_bytes_offload(
-            response.content,
-            _decode_and_extract_transmission_labels,
-            min_bytes=SYNC_JSON_OFFLOAD_MIN_BYTES,
-        )
-        if sorted_labels is None:
-            return []
-        state.cached_labels = sorted_labels
-        state.labels_cached_until = time.monotonic() + _TRANSMISSION_LABELS_CACHE_TTL_SECONDS
-        return list(sorted_labels)
+        async with _acquire_download_http_client(flight_timeout, client_type="transmission") as client:
+            response = await _transmission_rpc_call_shared(
+                client,
+                cfg,
+                {"method": "torrent-get", "arguments": {"fields": ["labels"]}},
+                state,
+                timeout=flight_timeout,
+                deadline=flight_deadline,
+            )
+            if response.status_code != 200:
+                return []
+            sorted_labels = await run_bytes_offload(
+                response.content,
+                _decode_and_extract_transmission_labels,
+                min_bytes=SYNC_JSON_OFFLOAD_MIN_BYTES,
+            )
+            if sorted_labels is None:
+                return []
+            state.cached_labels = sorted_labels
+            state.labels_cached_until = time.monotonic() + _TRANSMISSION_LABELS_CACHE_TTL_SECONDS
+            return list(sorted_labels)
     except Exception:  # noqa: BLE001
         return []
 
 
 async def _transmission_fetch_labels_best_effort(
-    client: httpx.AsyncClient,
     cfg: _ConfiguredClient,
     state: _TransmissionSessionState,
     timeout: float,
@@ -158,7 +162,7 @@ async def _transmission_fetch_labels_best_effort(
     try:
         return await _run_labels_singleflight(
             state,
-            lambda: _transmission_fetch_labels_rpc_once(client, cfg, state, timeout, deadline=deadline),
+            lambda: _transmission_fetch_labels_rpc_once(cfg, state, timeout),
             wait_timeout,
         )
     except Exception:  # noqa: BLE001
@@ -213,7 +217,7 @@ async def _probe_transmission(cfg: _ConfiguredClient, timeout: float) -> Downloa
                     ),
                     [
                         (
-                            _transmission_fetch_labels_best_effort(client, cfg, state, remaining, deadline=deadline),
+                            _transmission_fetch_labels_best_effort(cfg, state, remaining, deadline=deadline),
                             [],
                         )
                     ],
@@ -240,7 +244,7 @@ async def _probe_transmission(cfg: _ConfiguredClient, timeout: float) -> Downloa
                 labels_remaining = _remaining_budget(deadline, timeout)
                 if supports_tags and labels_remaining is not None:
                     available_tags = await _transmission_fetch_labels_best_effort(
-                        client, cfg, state, labels_remaining, deadline=deadline
+                        cfg, state, labels_remaining, deadline=deadline
                     )
                 else:
                     available_tags = []

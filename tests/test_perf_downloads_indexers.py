@@ -127,29 +127,29 @@ async def test_transmission_labels_warm_sync_reuse_skips_torrent_get() -> None:
         raise AssertionError(f"Unexpected RPC method: {method}")
 
     async with mock_async_client(handler) as client:
-        labels = await _transmission_fetch_labels_best_effort(client, cfg, state, 5.0)
-        assert labels == ["anime", "hd", "movies"]
-
-        # Delta sync updates cached labels on torrent add/removal
-        await _apply_tr_delta(
-            state,
-            [_make_tr_raw_torrent(3, ["z-tag"])],
-            [1],
-            {},
-            offload=False,
-        )
-        labels_after_delta = await _transmission_fetch_labels_best_effort(client, cfg, state, 5.0)
-        assert labels_after_delta == ["anime", "hd", "z-tag"]
-
-        # Warm sync_normalized_torrents reuse even when labels_cached_until was reset to 0.0
-        state.labels_cached_until = 0.0
-        labels_from_sync = await _transmission_fetch_labels_best_effort(client, cfg, state, 5.0)
-        assert labels_from_sync == ["anime", "hd", "z-tag"]
-
-        # _probe_transmission skips warm_parallel torrent-get when fresh labels exist
         with patch("app.services.download_clients.transmission.probe._acquire_download_http_client") as mock_acquire:
             mock_acquire.return_value.__aenter__ = AsyncMock(return_value=client)
             mock_acquire.return_value.__aexit__ = AsyncMock(return_value=None)
+            labels = await _transmission_fetch_labels_best_effort(cfg, state, 5.0)
+            assert labels == ["anime", "hd", "movies"]
+
+            # Delta sync updates cached labels on torrent add/removal
+            await _apply_tr_delta(
+                state,
+                [_make_tr_raw_torrent(3, ["z-tag"])],
+                [1],
+                {},
+                offload=False,
+            )
+            labels_after_delta = await _transmission_fetch_labels_best_effort(cfg, state, 5.0)
+            assert labels_after_delta == ["anime", "hd", "z-tag"]
+
+            # Warm sync_normalized_torrents reuse even when labels_cached_until was reset to 0.0
+            state.labels_cached_until = 0.0
+            labels_from_sync = await _transmission_fetch_labels_best_effort(cfg, state, 5.0)
+            assert labels_from_sync == ["anime", "hd", "z-tag"]
+
+            # _probe_transmission skips warm_parallel torrent-get when fresh labels exist
             info = await _probe_transmission(cfg, 5.0)
 
     assert info.reachable is True
@@ -181,10 +181,13 @@ async def test_transmission_labels_singleflight_coalesces_five_concurrent_caller
         )
 
     async with mock_async_client(handler) as client:
-        tasks = [asyncio.create_task(_transmission_fetch_labels_best_effort(client, cfg, state, 5.0)) for _ in range(5)]
-        await wait_event(started)
-        release.set()
-        results = await asyncio.gather(*tasks)
+        with patch("app.services.download_clients.transmission.probe._acquire_download_http_client") as mock_acquire:
+            mock_acquire.return_value.__aenter__ = AsyncMock(return_value=client)
+            mock_acquire.return_value.__aexit__ = AsyncMock(return_value=None)
+            tasks = [asyncio.create_task(_transmission_fetch_labels_best_effort(cfg, state, 5.0)) for _ in range(5)]
+            await wait_event(started)
+            release.set()
+            results = await asyncio.gather(*tasks)
 
     assert rpc_count == 1
     assert all(res == ["alpha", "beta"] for res in results)
@@ -211,7 +214,10 @@ async def test_transmission_labels_offloads_large_payload_to_thread(monkeypatch:
     monkeypatch.setattr(asyncio, "to_thread", spy_to_thread)
 
     async with mock_async_client(lambda _req: httpx.Response(200, content=payload_bytes)) as client:
-        labels = await _transmission_fetch_labels_best_effort(client, cfg, state, 5.0)
+        with patch("app.services.download_clients.transmission.probe._acquire_download_http_client") as mock_acquire:
+            mock_acquire.return_value.__aenter__ = AsyncMock(return_value=client)
+            mock_acquire.return_value.__aexit__ = AsyncMock(return_value=None)
+            labels = await _transmission_fetch_labels_best_effort(cfg, state, 5.0)
 
     assert to_thread_calls == 1
     assert len(labels) == 3000
