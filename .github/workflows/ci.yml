@@ -44,6 +44,9 @@ jobs:
       - name: Typecheck with pyright
         run: uv run pyright
 
+      - name: Check for dead code in app/
+        run: uv run python scripts/check_dead_code.py
+
       - name: Audit dependencies for known vulnerabilities
         run: uv run pip-audit
 
@@ -52,7 +55,10 @@ jobs:
           JACKETT_API_URL: ""
           API_KEY: ""
           APP_AUTH_TOKEN: ""
-        run: uv run pytest --cov=app --cov-fail-under=85 -v
+        run: uv run pytest --cov=app --cov-report=json --cov-fail-under=90 -v
+
+      - name: Enforce per-module coverage floor (85%)
+        run: uv run python scripts/check_module_coverage.py --min-coverage 85
 
   docker-build:
     runs-on: ubuntu-latest

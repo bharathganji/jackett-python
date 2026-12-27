@@ -8,15 +8,15 @@ from typing import Any
 import httpx
 
 from app.services.download_clients.http import (
-    _acquire_lock_with_deadline,
-    _require_budget,
+    acquire_lock_with_deadline,
+    require_budget,
 )
 from app.services.download_clients.schemas import (
-    _TRANSMISSION_TORRENT_FIELDS,
+    TRANSMISSION_TORRENT_FIELDS,
+    ConfiguredClient,
     DownloadClientConfigError,
     DownloadClientUpstreamError,
-    _ConfiguredClient,
-    _TransmissionSessionState,
+    TransmissionSessionState,
 )
 from app.services.http_client import is_secure_url
 
@@ -27,7 +27,7 @@ def _b64encode_ascii(payload: bytes) -> str:
     return base64.b64encode(payload).decode("ascii")
 
 
-def _transmission_auth(cfg: _ConfiguredClient) -> httpx.BasicAuth | None:
+def _transmission_auth(cfg: ConfiguredClient) -> httpx.BasicAuth | None:
     if cfg.username or cfg.password:
         return httpx.BasicAuth(cfg.username, cfg.password)
     return None
@@ -35,7 +35,7 @@ def _transmission_auth(cfg: _ConfiguredClient) -> httpx.BasicAuth | None:
 
 async def _transmission_post(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
+    cfg: ConfiguredClient,
     payload: dict[str, Any],
     headers: dict[str, str],
     *,
@@ -50,7 +50,7 @@ async def _transmission_post(
     effective_timeout = timeout
     if deadline is not None:
         cap = timeout if timeout is not None else max(0.001, deadline - time.monotonic())
-        effective_timeout = _require_budget(deadline, cap)
+        effective_timeout = require_budget(deadline, cap)
 
     kwargs: dict[str, Any] = {"json": payload, "headers": headers}
     if auth is not None:
@@ -64,7 +64,7 @@ async def _transmission_post(
 
 async def _transmission_rpc_call(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
+    cfg: ConfiguredClient,
     payload: dict[str, Any],
     session_id: str | None,
     *,
@@ -88,16 +88,16 @@ async def _transmission_rpc_call(
 
 async def _acquire_initial_transmission_session(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
+    cfg: ConfiguredClient,
     payload: dict[str, Any],
-    state: _TransmissionSessionState,
+    state: TransmissionSessionState,
     *,
     timeout: float | None,
     deadline: float | None,
 ) -> tuple[httpx.Response | None, str | None]:
     if deadline is not None:
         cap = timeout if timeout is not None else max(0.001, deadline - time.monotonic())
-        async with _acquire_lock_with_deadline(state.lock, deadline, cap):
+        async with acquire_lock_with_deadline(state.lock, deadline, cap):
             if state.session_id is None:
                 response, new_session_id = await _transmission_rpc_call(
                     client, cfg, payload, None, timeout=timeout, deadline=deadline
@@ -115,7 +115,7 @@ async def _acquire_initial_transmission_session(
 
 
 async def _refresh_transmission_session_id(
-    state: _TransmissionSessionState,
+    state: TransmissionSessionState,
     current_session_id: str,
     refreshed: str | None,
     *,
@@ -124,7 +124,7 @@ async def _refresh_transmission_session_id(
 ) -> str | None:
     if deadline is not None:
         cap = timeout if timeout is not None else max(0.001, deadline - time.monotonic())
-        async with _acquire_lock_with_deadline(state.lock, deadline, cap):
+        async with acquire_lock_with_deadline(state.lock, deadline, cap):
             if state.session_id == current_session_id and refreshed:
                 state.session_id = refreshed
             return state.session_id
@@ -137,9 +137,9 @@ async def _refresh_transmission_session_id(
 
 async def _transmission_rpc_call_shared(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
+    cfg: ConfiguredClient,
     payload: dict[str, Any],
-    state: _TransmissionSessionState,
+    state: TransmissionSessionState,
     *,
     timeout: float | None = None,
     deadline: float | None = None,
@@ -185,7 +185,7 @@ async def _transmission_rpc_call_shared(
 
 
 def _build_tr_torrent_get_payload(*, recently_active: bool) -> dict[str, Any]:
-    arguments: dict[str, Any] = {"fields": _TRANSMISSION_TORRENT_FIELDS}
+    arguments: dict[str, Any] = {"fields": TRANSMISSION_TORRENT_FIELDS}
     if recently_active:
         arguments["ids"] = "recently-active"
     return {"method": "torrent-get", "arguments": arguments}

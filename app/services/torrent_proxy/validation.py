@@ -81,7 +81,7 @@ class TorrentFetchError(RuntimeError):
     """Raised when fetching a .torrent file from Jackett fails upstream."""
 
 
-def _extract_origin(raw_url: str) -> tuple[str, str, int]:
+def extract_origin(raw_url: str) -> tuple[str, str, int]:
     """Return normalized (scheme, hostname, effective_port) or raise TorrentUrlValidationError."""
     sanitized = sanitize_http_url(raw_url)
     if sanitized is None:
@@ -162,8 +162,8 @@ def validate_jackett_torrent_url(url: str, jackett_api_url: str) -> str:
     if not jackett_api_url or not jackett_api_url.strip():
         raise TorrentUrlValidationError("Jackett API URL is not configured")
 
-    expected_origin = _extract_origin(jackett_api_url)
-    candidate_origin = _extract_origin(url)
+    expected_origin = extract_origin(jackett_api_url)
+    candidate_origin = extract_origin(url)
     if candidate_origin != expected_origin:
         raise TorrentUrlValidationError("Torrent URL does not match configured Jackett origin")
 

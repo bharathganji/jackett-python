@@ -1,7 +1,7 @@
 import asyncio
 import json
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from typing import Any
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
@@ -25,6 +25,7 @@ from app.api import (
 from app.config import Settings, reset_settings_cache
 from app.services import cache as cache_module
 from app.services.cache import DetailedIndexer
+from app.services.cache import state as cache_state
 from app.services.jackett_client import circuit_breaker
 from tests.conftest import TEST_APP_AUTH_TOKEN
 
@@ -34,13 +35,6 @@ DEFAULT_CIRCUIT_STATUS = {
     "cooldown_remaining_s": 0.0,
     "consecutive_failures": 0,
 }
-
-
-@pytest.fixture
-def client() -> Iterator[TestClient]:
-    """Context-managed TestClient so FastAPI lifespan startup and shutdown hooks execute."""
-    with TestClient(app) as test_client:
-        yield test_client
 
 
 def _parse_sse_events(raw_events: Sequence[str | bytes]) -> list[tuple[str | None, str]]:
@@ -263,7 +257,7 @@ def test_cors_blocks_untrusted_origin_and_allows_explicit_origin(monkeypatch: py
 def test_format_sse_event_prevents_frame_injection() -> None:
     frame = format_sse_event("line1\r\nevent: injected\ndata: evil\rline3", event="indexer_error")
     assert frame == ("event: indexer_error\ndata: line1\ndata: event: injected\ndata: data: evil\ndata: line3\n\n")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="line breaks"):
         format_sse_event("payload", event="bad\nevent")
 
 
@@ -335,18 +329,20 @@ async def test_sse_generators_cancel_all_tasks_on_aclose() -> None:
 
     with (
         patch(
-            "app.api.streaming.ensure_jackett_auth_and_indexers",
+            "app.api.streaming.generators.ensure_jackett_auth_and_indexers",
             new_callable=AsyncMock,
             return_value=("cookie", {"idx1", "idx2", "idx3"}),
         ),
-        patch("app.api.streaming.stream_jackett_results_for_indexer", side_effect=hanging_stream),
+        patch("app.api.streaming.queue.stream_jackett_results_for_indexer", side_effect=hanging_stream),
     ):
         # 1. event_generator
         gen1 = event_generator("ubuntu")
         start1 = await anext(gen1)
-        assert isinstance(start1, str) and start1.startswith("event: search_start\n")
+        assert isinstance(start1, str)
+        assert start1.startswith("event: search_start\n")
         first = await anext(gen1)
-        assert isinstance(first, bytes) and first.startswith(b"data: ")
+        assert isinstance(first, bytes)
+        assert first.startswith(b"data: ")
         await gen1.aclose()
         assert cancelled == started
 
@@ -354,9 +350,11 @@ async def test_sse_generators_cancel_all_tasks_on_aclose() -> None:
         started = cancelled = 0
         gen2 = multiple_indexers_event_generator(["idx1", "idx2"], "ubuntu")
         start2 = await anext(gen2)
-        assert isinstance(start2, str) and start2.startswith("event: search_start\n")
+        assert isinstance(start2, str)
+        assert start2.startswith("event: search_start\n")
         first2 = await anext(gen2)
-        assert isinstance(first2, bytes) and first2.startswith(b"data: ")
+        assert isinstance(first2, bytes)
+        assert first2.startswith(b"data: ")
         await gen2.aclose()
         assert cancelled == started
 
@@ -364,9 +362,11 @@ async def test_sse_generators_cancel_all_tasks_on_aclose() -> None:
         started = cancelled = 0
         gen3 = single_indexer_event_generator("idx1", "ubuntu")
         start3 = await anext(gen3)
-        assert isinstance(start3, str) and start3.startswith("event: search_start\n")
+        assert isinstance(start3, str)
+        assert start3.startswith("event: search_start\n")
         first3 = await anext(gen3)
-        assert isinstance(first3, bytes) and first3.startswith(b"data: ")
+        assert isinstance(first3, bytes)
+        assert first3.startswith(b"data: ")
         await gen3.aclose()
         assert cancelled == started
 
@@ -430,7 +430,7 @@ async def test_process_results_queue_uses_get_nowait_fast_path_for_buffered_item
         await queue.put({"type": "result", "indexer_id": "idx1", "data": {"Title": f"Buffered {i}"}})
     await queue.put({"type": "indexer_complete", "indexer_id": "idx1", "data": None})
 
-    with patch("app.api.streaming.asyncio.wait_for", side_effect=AssertionError("wait_for should not be called")):
+    with patch("app.api.streaming.queue.asyncio.wait_for", side_effect=AssertionError("wait_for should not be called")):
         emitted: list[str | bytes] = []
         stats: dict[str, Any] = {}
         async for ev in process_results_queue(queue, {"idx1"}, deadline_seconds=5.0):
@@ -471,17 +471,17 @@ async def test_unified_search_complete_payload_and_multiple_deduplication() -> N
 
     with (
         patch(
-            "app.api.streaming.ensure_jackett_auth_and_indexers",
+            "app.api.streaming.generators.ensure_jackett_auth_and_indexers",
             new_callable=AsyncMock,
             return_value=("cookie", {"idx1", "idx2"}),
         ),
-        patch("app.api.streaming.stream_jackett_results_for_indexer", side_effect=fake_stream),
+        patch("app.api.streaming.queue.stream_jackett_results_for_indexer", side_effect=fake_stream),
     ):
         # 1. All-indexer /search
         ev_all = _parse_sse_events([e async for e in event_generator("ubuntu")])
         assert ev_all[0][0] == "search_start"
         assert json.loads(ev_all[0][1]) == {"total_indexers": 2}
-        complete_all = json.loads([d for name, d in ev_all if name == "search_complete"][0])
+        complete_all = json.loads(next(d for name, d in ev_all if name == "search_complete"))
         assert set(complete_all.keys()) == {"completed", "failed", "results_count"}
         assert complete_all["results_count"] == 1  # deduplicated
 
@@ -496,7 +496,7 @@ async def test_unified_search_complete_payload_and_multiple_deduplication() -> N
         )
         assert ev_multi[0][0] == "search_start"
         assert json.loads(ev_multi[0][1]) == {"total_indexers": 2}
-        complete_multi = json.loads([d for name, d in ev_multi if name == "search_complete"][0])
+        complete_multi = json.loads(next(d for name, d in ev_multi if name == "search_complete"))
         assert set(complete_multi.keys()) == {"completed", "failed", "results_count"}
         assert complete_multi["results_count"] == 1
         assert complete_multi["failed"] == ["missing"]
@@ -505,7 +505,7 @@ async def test_unified_search_complete_payload_and_multiple_deduplication() -> N
         ev_single = _parse_sse_events([e async for e in single_indexer_event_generator("idx1", "ubuntu")])
         assert ev_single[0][0] == "search_start"
         assert json.loads(ev_single[0][1]) == {"total_indexers": 1}
-        complete_single = json.loads([d for name, d in ev_single if name == "search_complete"][0])
+        complete_single = json.loads(next(d for name, d in ev_single if name == "search_complete"))
         assert set(complete_single.keys()) == {"completed", "failed", "results_count"}
         assert complete_single["completed"] == ["idx1"]
         assert complete_single["failed"] == []
@@ -537,18 +537,18 @@ def test_http_sse_streaming_all_three_search_endpoints(client: TestClient) -> No
 
     with (
         patch(
-            "app.api.streaming.ensure_jackett_auth_and_indexers",
+            "app.api.streaming.generators.ensure_jackett_auth_and_indexers",
             new_callable=AsyncMock,
             return_value=("cookie", {"idx1", "idx2"}),
         ),
-        patch("app.api.streaming.stream_jackett_results_for_indexer", side_effect=fake_stream),
+        patch("app.api.streaming.queue.stream_jackett_results_for_indexer", side_effect=fake_stream),
     ):
         # 1. GET /search
         r_all = client.get("/search?query=ubuntu", headers=AUTH_HEADERS)
         assert r_all.status_code == 200
         assert "text/event-stream" in r_all.headers.get("content-type", "")
         ev_all = _parse_sse_response_text(r_all.text)
-        complete_all = json.loads([d for name, d in ev_all if name == "search_complete"][0])
+        complete_all = json.loads(next(d for name, d in ev_all if name == "search_complete"))
         assert complete_all == {"completed": ["idx1", "idx2"], "failed": [], "results_count": 1}
 
         # 2. GET /search/{indexer_id}
@@ -556,7 +556,7 @@ def test_http_sse_streaming_all_three_search_endpoints(client: TestClient) -> No
         assert r_single.status_code == 200
         assert "text/event-stream" in r_single.headers.get("content-type", "")
         ev_single = _parse_sse_response_text(r_single.text)
-        complete_single = json.loads([d for name, d in ev_single if name == "search_complete"][0])
+        complete_single = json.loads(next(d for name, d in ev_single if name == "search_complete"))
         assert complete_single == {"completed": ["idx1"], "failed": [], "results_count": 1}
 
         # 2b. GET /search/{unknown} emits SSE error event
@@ -577,7 +577,7 @@ def test_http_sse_streaming_all_three_search_endpoints(client: TestClient) -> No
         assert sorted(seen_indexers) == ["idx1", "idx2"]
         ev_multi = _parse_sse_response_text(r_multi.text)
         assert any(name == "indexer_error" and "missing" in data for name, data in ev_multi)
-        complete_multi = json.loads([d for name, d in ev_multi if name == "search_complete"][0])
+        complete_multi = json.loads(next(d for name, d in ev_multi if name == "search_complete"))
         assert complete_multi == {"completed": ["idx1", "idx2"], "failed": ["missing"], "results_count": 1}
 
 
@@ -607,7 +607,7 @@ async def test_unified_indexer_cache_singleflight_and_stale_fallback() -> None:
         assert fetch_calls == 1
 
     # Simulate cache expiry + upstream failure -> returns stale cached indexers
-    cache_module._indexer_memory_cache.clear()
+    cache_state.indexer_memory_cache.clear()
     with (
         patch("app.api.indexers.get_detailed_configured_indexers_from_cache", return_value=None),
         patch("app.api.indexers.get_jackett_cookie_cached", new_callable=AsyncMock, return_value="cookie"),
@@ -713,11 +713,11 @@ def test_security_headers_present_on_all_endpoints_and_preserve_cors(monkeypatch
 
         with (
             patch(
-                "app.api.streaming.ensure_jackett_auth_and_indexers",
+                "app.api.streaming.generators.ensure_jackett_auth_and_indexers",
                 new_callable=AsyncMock,
                 return_value=("cookie", {"idx1"}),
             ),
-            patch("app.api.streaming.stream_jackett_results_for_indexer", side_effect=empty_stream),
+            patch("app.api.streaming.queue.stream_jackett_results_for_indexer", side_effect=empty_stream),
         ):
             resp_sse = test_client.get("/search?query=test", headers=AUTH_HEADERS)
             assert resp_sse.status_code == 200
@@ -796,11 +796,11 @@ def test_search_endpoints_validate_and_forward_categories_and_force(client: Test
 
     with (
         patch(
-            "app.api.streaming.ensure_jackett_auth_and_indexers",
+            "app.api.streaming.generators.ensure_jackett_auth_and_indexers",
             new_callable=AsyncMock,
             return_value=("cookie", {"idx1", "idx2"}),
         ),
-        patch("app.api.streaming.stream_jackett_results_for_indexer", side_effect=capture_stream),
+        patch("app.api.streaming.queue.stream_jackett_results_for_indexer", side_effect=capture_stream),
     ):
         # Comma-separated categories + force=true on /search
         r1 = client.get("/search?query=ubuntu&categories=2000,4000&force=true", headers=AUTH_HEADERS)
@@ -868,11 +868,11 @@ def test_api_sanitizes_unsafe_urls_and_infohash_injection_end_to_end(client: Tes
 
     with (
         patch(
-            "app.api.streaming.ensure_jackett_auth_and_indexers",
+            "app.api.streaming.generators.ensure_jackett_auth_and_indexers",
             new_callable=AsyncMock,
             return_value=("cookie", {"testidx"}),
         ),
-        patch("app.api.streaming.stream_jackett_results_for_indexer", side_effect=mock_stream),
+        patch("app.api.streaming.queue.stream_jackett_results_for_indexer", side_effect=mock_stream),
     ):
         resp = client.get("/search/testidx?query=ubuntu", headers=AUTH_HEADERS)
         assert resp.status_code == 200
@@ -921,11 +921,11 @@ def test_search_include_mirrors_streams_duplicate_infohash_offers(client: TestCl
 
     with (
         patch(
-            "app.api.streaming.ensure_jackett_auth_and_indexers",
+            "app.api.streaming.generators.ensure_jackett_auth_and_indexers",
             new_callable=AsyncMock,
             return_value=("cookie", {"idx_fast", "idx_private"}),
         ),
-        patch("app.api.streaming.stream_jackett_results_for_indexer", side_effect=mock_stream),
+        patch("app.api.streaming.queue.stream_jackett_results_for_indexer", side_effect=mock_stream),
     ):
         # Default (include_mirrors omitted / False) deduplicates by InfoHash
         resp_dedup = client.get("/search?query=shared", headers=AUTH_HEADERS)
@@ -969,11 +969,11 @@ def test_search_multiple_include_mirrors_streams_duplicate_infohash_offers(clien
 
     with (
         patch(
-            "app.api.streaming.ensure_jackett_auth_and_indexers",
+            "app.api.streaming.generators.ensure_jackett_auth_and_indexers",
             new_callable=AsyncMock,
             return_value=("cookie", {"idx1", "idx2"}),
         ),
-        patch("app.api.streaming.stream_jackett_results_for_indexer", side_effect=mock_stream),
+        patch("app.api.streaming.queue.stream_jackett_results_for_indexer", side_effect=mock_stream),
     ):
         resp_default = client.post(
             "/search/multiple?query=shared",
@@ -1068,13 +1068,13 @@ async def test_stale_indexer_fallback_skips_diskcache_and_recovers_after_retry_t
 
     # Seed stale fallback snapshot, then clear fresh caches so next load misses
     cache_module.set_detailed_configured_indexers_in_cache(stale_sample)
-    cache_module._indexer_memory_cache.clear()
+    cache_state.indexer_memory_cache.clear()
 
     mock_disk_cache = MagicMock()
     mock_disk_cache.get.return_value = (None, None)
 
     with (
-        patch.object(cache_module, "cache", mock_disk_cache),
+        patch.object(cache_state, "cache", mock_disk_cache),
         patch("app.api.indexers.get_jackett_cookie_cached", new_callable=AsyncMock, return_value="cookie"),
         patch(
             "app.api.indexers.get_detailed_configured_indexers",
@@ -1094,7 +1094,7 @@ async def test_stale_indexer_fallback_skips_diskcache_and_recovers_after_retry_t
 
     # 3. Jackett recovers -> immediate refresh=True succeeds because cooldown was not armed
     with (
-        patch.object(cache_module, "cache", mock_disk_cache),
+        patch.object(cache_state, "cache", mock_disk_cache),
         patch("app.api.indexers.get_jackett_cookie_cached", new_callable=AsyncMock, return_value="cookie"),
         patch("app.api.indexers.get_detailed_configured_indexers", new_callable=AsyncMock, return_value=fresh_sample),
     ):
@@ -1103,10 +1103,10 @@ async def test_stale_indexer_fallback_skips_diskcache_and_recovers_after_retry_t
         assert mock_disk_cache.set.call_count >= 1
 
     # 4. Also verify non-refresh automatic recovery once STALE_FALLBACK_RETRY_SECONDS expires
-    cache_module._indexer_memory_cache.clear()
+    cache_state.indexer_memory_cache.clear()
     mock_disk_cache.reset_mock()
     with (
-        patch.object(cache_module, "cache", mock_disk_cache),
+        patch.object(cache_state, "cache", mock_disk_cache),
         patch("app.api.indexers.get_jackett_cookie_cached", new_callable=AsyncMock, return_value="cookie"),
         patch(
             "app.api.indexers.get_detailed_configured_indexers",
@@ -1117,12 +1117,12 @@ async def test_stale_indexer_fallback_skips_diskcache_and_recovers_after_retry_t
         assert await load_detailed_indexers(refresh=False) == fresh_sample
 
     # Expire the short memory-only fallback entry
-    cache_module._indexer_memory_cache[cache_module.CACHE_KEY_DETAILED] = (fresh_sample, time.monotonic() - 1.0)
+    cache_state.indexer_memory_cache[cache_module.CACHE_KEY_DETAILED] = (fresh_sample, time.monotonic() - 1.0)
     recovered_sample: list[DetailedIndexer] = [
         {"id": "recovered_idx", "site_link": "https://rec.test", "categories": ["Movies"]}
     ]
     with (
-        patch.object(cache_module, "cache", mock_disk_cache),
+        patch.object(cache_state, "cache", mock_disk_cache),
         patch("app.api.indexers.get_jackett_cookie_cached", new_callable=AsyncMock, return_value="cookie"),
         patch(
             "app.api.indexers.get_detailed_configured_indexers",
@@ -1248,11 +1248,11 @@ def test_sse_headers_present_on_all_three_streaming_routes(client: TestClient) -
 
     with (
         patch(
-            "app.api.streaming.ensure_jackett_auth_and_indexers",
+            "app.api.streaming.generators.ensure_jackett_auth_and_indexers",
             new_callable=AsyncMock,
             return_value=("cookie", {"idx1", "idx2"}),
         ),
-        patch("app.api.streaming.stream_jackett_results_for_indexer", side_effect=empty_stream),
+        patch("app.api.streaming.queue.stream_jackett_results_for_indexer", side_effect=empty_stream),
     ):
         r1 = client.get("/search?query=ubuntu", headers=AUTH_HEADERS)
         r2 = client.get("/search/idx1?query=ubuntu", headers=AUTH_HEADERS)
@@ -1358,11 +1358,11 @@ def test_queryless_browse_mode_allowed_and_bare_search_still_rejected(client: Te
 
     with (
         patch(
-            "app.api.streaming.ensure_jackett_auth_and_indexers",
+            "app.api.streaming.generators.ensure_jackett_auth_and_indexers",
             new_callable=AsyncMock,
             return_value=("cookie", {"idx1", "idx2"}),
         ),
-        patch("app.api.streaming.stream_jackett_results_for_indexer", side_effect=capture_browse_stream),
+        patch("app.api.streaming.queue.stream_jackett_results_for_indexer", side_effect=capture_browse_stream),
     ):
         r_browse = client.get("/search?mode=browse", headers=AUTH_HEADERS)
         r_cat = client.get("/search?categories=2000", headers=AUTH_HEADERS)
@@ -1372,4 +1372,5 @@ def test_queryless_browse_mode_allowed_and_bare_search_still_rejected(client: Te
     for resp in (r_browse, r_cat, r_single, r_multi):
         assert resp.status_code == 200
         assert "text/event-stream" in resp.headers.get("content-type", "")
-    assert received_queries and all(q == "" for q in received_queries)
+    assert received_queries
+    assert all(q == "" for q in received_queries)

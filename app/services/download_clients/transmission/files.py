@@ -3,15 +3,15 @@ import time
 from typing import Any
 
 from app.services.download_clients.http import (
-    _acquire_download_http_client,
-    _decode_json_response,
-    _get_transmission_session_state,
+    acquire_download_http_client,
+    decode_json_response,
+    get_transmission_session_state,
 )
 from app.services.download_clients.schemas import (
+    ConfiguredClient,
     DownloadClientUpstreamError,
     DownloadTorrentFileItem,
     TorrentFilePriority,
-    _ConfiguredClient,
 )
 from app.services.download_clients.sync_common import (
     FILES_JSON_OFFLOAD_MIN_BYTES,
@@ -70,10 +70,6 @@ def _normalize_transmission_torrent_files_dicts(torrent: dict[str, Any]) -> list
     return normalized
 
 
-def _normalize_transmission_torrent_files(torrent: dict[str, Any]) -> list[DownloadTorrentFileItem]:
-    return [DownloadTorrentFileItem(**entry) for entry in _normalize_transmission_torrent_files_dicts(torrent)]
-
-
 def _decode_and_normalize_tr_files_dicts(raw_bytes: bytes) -> list[dict[str, Any]]:
     try:
         body = json.loads(raw_bytes)
@@ -93,7 +89,7 @@ def _decode_normalize_encode_tr_files(raw_bytes: bytes, client_id: str, info_has
 
 
 async def _transmission_fetch_torrent_files_bytes(
-    cfg: _ConfiguredClient,
+    cfg: ConfiguredClient,
     info_hash: str,
     timeout: float,
 ) -> bytes:
@@ -102,8 +98,8 @@ async def _transmission_fetch_torrent_files_bytes(
         "method": "torrent-get",
         "arguments": {"ids": [info_hash], "fields": ["hashString", "files", "fileStats"]},
     }
-    async with _acquire_download_http_client(timeout, client_type="transmission") as client:
-        state = _get_transmission_session_state(cfg)
+    async with acquire_download_http_client(timeout, client_type="transmission") as client:
+        state = get_transmission_session_state(cfg)
         response = await _transmission_rpc_call_shared(client, cfg, payload, state, timeout=timeout, deadline=deadline)
         if response.status_code != 200:
             raise DownloadClientUpstreamError(
@@ -113,8 +109,8 @@ async def _transmission_fetch_torrent_files_bytes(
         return response.content
 
 
-async def _transmission_list_torrent_files(
-    cfg: _ConfiguredClient,
+async def transmission_list_torrent_files(
+    cfg: ConfiguredClient,
     info_hash: str,
     timeout: float,
 ) -> list[DownloadTorrentFileItem]:
@@ -127,8 +123,8 @@ async def _transmission_list_torrent_files(
     return [DownloadTorrentFileItem(**entry) for entry in dicts]
 
 
-async def _transmission_list_torrent_files_json(
-    cfg: _ConfiguredClient,
+async def transmission_list_torrent_files_json(
+    cfg: ConfiguredClient,
     info_hash: str,
     timeout: float,
 ) -> bytes:
@@ -142,8 +138,8 @@ async def _transmission_list_torrent_files_json(
     )
 
 
-async def _transmission_set_torrent_file_priorities(
-    cfg: _ConfiguredClient,
+async def transmission_set_torrent_file_priorities(
+    cfg: ConfiguredClient,
     info_hash: str,
     file_indices: list[int],
     priority: TorrentFilePriority,
@@ -161,14 +157,14 @@ async def _transmission_set_torrent_file_priorities(
             arguments["priority-normal"] = list(file_indices)
 
     payload: dict[str, Any] = {"method": "torrent-set", "arguments": arguments}
-    async with _acquire_download_http_client(timeout, client_type="transmission") as client:
-        state = _get_transmission_session_state(cfg)
+    async with acquire_download_http_client(timeout, client_type="transmission") as client:
+        state = get_transmission_session_state(cfg)
         response = await _transmission_rpc_call_shared(client, cfg, payload, state, timeout=timeout, deadline=deadline)
         if response.status_code != 200:
             raise DownloadClientUpstreamError(
                 f"Transmission returned HTTP {response.status_code} while updating file priorities",
                 status_code=502,
             )
-        body = _decode_json_response(response, "Invalid file priority response from Transmission")
+        body = decode_json_response(response, "Invalid file priority response from Transmission")
         if not isinstance(body, dict) or body.get("result") != "success":
             raise DownloadClientUpstreamError("Transmission rejected torrent-set file priority update", status_code=502)

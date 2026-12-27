@@ -145,22 +145,6 @@ def _decode_bencode_list(data: bytes, pos: int, depth: int) -> tuple[list[object
     return items, pos + 1
 
 
-def _decode_bencode_dict(data: bytes, pos: int, depth: int) -> tuple[dict[bytes, object], int]:
-    if depth >= MAX_BENCODE_DEPTH:
-        raise ValueError("Bencode nesting depth exceeded")
-    pos += 1
-    mapping: dict[bytes, object] = {}
-    while pos < len(data) and data[pos] != 0x65:  # 'e'
-        key, pos = _decode_bencode_bytes(data, pos)
-        if pos >= len(data):
-            raise ValueError("Missing value for bencode dict key")
-        value, pos = _decode_bencode_value(data, pos, depth + 1)
-        mapping[key] = value
-    if pos >= len(data):
-        raise ValueError("Unterminated bencode dict")
-    return mapping, pos + 1
-
-
 def _decode_bencode_value(data: bytes, pos: int, depth: int) -> tuple[object, int]:
     if pos >= len(data):
         raise ValueError("Unexpected end of bencode payload")
@@ -170,23 +154,10 @@ def _decode_bencode_value(data: bytes, pos: int, depth: int) -> tuple[object, in
     if token == 0x6C:  # 'l'
         return _decode_bencode_list(data, pos, depth)
     if token == 0x64:  # 'd'
-        return _decode_bencode_dict(data, pos, depth)
+        return None, _parse_bencode_dict(data, pos, depth)
     if 0x30 <= token <= 0x39:  # '0'-'9'
         return _decode_bencode_bytes(data, pos)
     raise ValueError("Invalid bencode token")
-
-
-def decode_bencode(payload: bytes) -> object:
-    """
-    Strictly decode a complete bencode payload with bounded nesting depth and no trailing bytes.
-    Raises ValueError on malformed input or excessive depth.
-    """
-    if not payload:
-        raise ValueError("Empty bencode payload")
-    value, end_pos = _decode_bencode_value(payload, 0, depth=0)
-    if end_pos != len(payload):
-        raise ValueError("Trailing data in bencode payload")
-    return value
 
 
 def _parse_path_spans_list(data: bytes, pos: int, depth: int) -> tuple[tuple[tuple[int, int], ...], int]:

@@ -1,5 +1,4 @@
 import time
-from collections.abc import Iterator
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -7,7 +6,6 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from app.api import app
 from app.api.indexers import load_detailed_indexers
 from app.config import get_settings
 from app.services.cache import (
@@ -43,12 +41,6 @@ SAMPLE_TORZNAB_OK = b"""<?xml version="1.0" encoding="UTF-8"?>
 
 SAMPLE_TORZNAB_UNSUPPORTED = b'<error code="202" description="No such function"/>'
 SAMPLE_TORZNAB_AUTH_ERROR = b'<error code="100" description="Incorrect user credentials"/>'
-
-
-@pytest.fixture
-def client() -> Iterator[TestClient]:
-    with TestClient(app) as test_client:
-        yield test_client
 
 
 # ---------------------------------------------------------------------------
@@ -195,7 +187,7 @@ def test_browse_negative_cache_lru_eviction_sweep_and_zero_cap(monkeypatch: pyte
     import time as time_module
 
     from app.config import Settings
-    from app.services import cache as cache_module
+    from app.services.cache import state as cache_state
 
     now = 2000.0
     monkeypatch.setattr(time_module, "monotonic", lambda: now)
@@ -209,11 +201,11 @@ def test_browse_negative_cache_lru_eviction_sweep_and_zero_cap(monkeypatch: pyte
 
     # Updating an existing key does not grow cache size.
     record_browse_backend_unsupported_in_cache("idx_a", "json", ("2000",), ttl_seconds=120.0, settings=bounded)
-    assert len(cache_module._browse_negative_cache) == 2
+    assert len(cache_state.browse_negative_cache) == 2
 
     # Inserting a third key evicts idx_b (LRU) while keeping idx_a and idx_c.
     record_browse_backend_unsupported_in_cache("idx_c", "json", ("3000",), ttl_seconds=60.0, settings=bounded)
-    assert len(cache_module._browse_negative_cache) == 2
+    assert len(cache_state.browse_negative_cache) == 2
     assert is_browse_backend_unsupported_in_cache("idx_b", "json", ("5000",)) is False
     assert is_browse_backend_unsupported_in_cache("idx_a", "json", ("2000",)) is True
     assert is_browse_backend_unsupported_in_cache("idx_c", "json", ("3000",)) is True
@@ -221,7 +213,7 @@ def test_browse_negative_cache_lru_eviction_sweep_and_zero_cap(monkeypatch: pyte
     # Expired entries are swept before enforcing cap so active entries are not evicted.
     now = 2070.0  # idx_c (exp 2060) expired, idx_a (exp 2120) still active.
     record_browse_backend_unsupported_in_cache("idx_d", "json", ("4000",), ttl_seconds=60.0, settings=bounded)
-    assert len(cache_module._browse_negative_cache) == 2
+    assert len(cache_state.browse_negative_cache) == 2
     assert is_browse_backend_unsupported_in_cache("idx_a", "json", ("2000",)) is True
     assert is_browse_backend_unsupported_in_cache("idx_d", "json", ("4000",)) is True
 
@@ -229,7 +221,7 @@ def test_browse_negative_cache_lru_eviction_sweep_and_zero_cap(monkeypatch: pyte
     clear_browse_negative_cache()
     disabled = Settings(NEGATIVE_CACHE_MAX_ENTRIES=0)
     record_browse_backend_unsupported_in_cache("idx_zero", "json", (), ttl_seconds=60.0, settings=disabled)
-    assert len(cache_module._browse_negative_cache) == 0
+    assert len(cache_state.browse_negative_cache) == 0
 
 
 def test_clear_browse_backend_unsupported_in_cache_targets_indexer_backend_and_scope() -> None:
@@ -341,9 +333,11 @@ async def test_test_jackett_indexer_propagates_jackett_auth_error() -> None:
         return httpx.Response(401, text="Unauthorized")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_client:
-        with patch.object(jc_probe, "get_http_client", return_value=mock_client):
-            with pytest.raises(JackettAuthError):
-                await probe_jackett_indexer("idx1", "cookie=1")
+        with (
+            patch.object(jc_probe, "get_http_client", return_value=mock_client),
+            pytest.raises(JackettAuthError),
+        ):
+            await probe_jackett_indexer("idx1", "cookie=1")
 
 
 def test_api_test_indexer_returns_502_on_auth_error_without_mutating_circuit_breaker(client: TestClient) -> None:

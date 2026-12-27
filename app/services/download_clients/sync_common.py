@@ -6,7 +6,7 @@ from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from app.services.download_clients.schemas import _SyncFlight
+from app.services.download_clients.schemas import SyncFlight
 
 SYNC_JSON_OFFLOAD_MIN_BYTES = 65536
 SYNC_NORMALIZE_OFFLOAD_MIN_ITEMS = 200
@@ -29,7 +29,7 @@ class CachedTorrentsPayload:
 
 
 class _HasSyncFlight(Protocol):
-    sync_flight: _SyncFlight | None
+    sync_flight: SyncFlight | None
 
 
 class _HasCachedSyncJson(Protocol):
@@ -315,7 +315,7 @@ async def run_sync_singleflight(
     flight = state.sync_flight
     if flight is None or flight.task.done() or flight.task.cancelling() > 0:
         task = asyncio.create_task(coro_factory())
-        flight = _SyncFlight(task=task, waiters=0)
+        flight = SyncFlight(task=task, waiters=0)
         state.sync_flight = flight
 
     flight.waiters += 1

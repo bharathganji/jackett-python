@@ -44,9 +44,13 @@ def test_create_app_with_custom_settings_never_reads_global_get_settings(tmp_pat
         patch("app.config.get_settings", side_effect=_forbid_global_get_settings),
         patch("app.api.get_settings", side_effect=_forbid_global_get_settings),
         patch("app.api.indexers.get_settings", side_effect=_forbid_global_get_settings),
-        patch("app.api.streaming.get_settings", side_effect=_forbid_global_get_settings),
-        patch("app.services.auth.get_settings", side_effect=_forbid_global_get_settings),
-        patch("app.services.cache.get_settings", side_effect=_forbid_global_get_settings),
+        patch("app.api.streaming.queue.get_settings", side_effect=_forbid_global_get_settings),
+        patch("app.api.streaming.generators.get_settings", side_effect=_forbid_global_get_settings),
+        patch("app.services.auth.coordination.get_settings", side_effect=_forbid_global_get_settings),
+        patch("app.services.auth.login.get_settings", side_effect=_forbid_global_get_settings),
+        patch("app.services.cache.disk.get_settings", side_effect=_forbid_global_get_settings),
+        patch("app.services.cache.negative.get_settings", side_effect=_forbid_global_get_settings),
+        patch("app.services.cache.search.get_settings", side_effect=_forbid_global_get_settings),
         patch("app.services.http_client.get_settings", side_effect=_forbid_global_get_settings),
         patch("app.services.download_clients.http.get_settings", side_effect=_forbid_global_get_settings),
         patch("app.services.resilience.get_settings", side_effect=_forbid_global_get_settings),
@@ -96,7 +100,7 @@ async def test_fetch_indexers_data_uses_injected_indexer_request_timeout() -> No
 
     with (
         patch("app.services.jackett_client.indexers.get_settings", side_effect=_forbid_global_get_settings),
-        patch("app.services.jackett_client.indexers._get_with_auth_retry", side_effect=_fake_get_with_auth_retry),
+        patch("app.services.jackett_client.indexers.get_with_auth_retry", side_effect=_fake_get_with_auth_retry),
     ):
         async with httpx.AsyncClient() as client:
             data = await fetch_indexers_data("cookie=1", client=client, settings=custom)
@@ -129,7 +133,9 @@ def test_resilience_and_negative_cache_honor_injected_settings() -> None:
     )
     with (
         patch("app.services.resilience.get_settings", side_effect=_forbid_global_get_settings),
-        patch("app.services.cache.get_settings", side_effect=_forbid_global_get_settings),
+        patch("app.services.cache.disk.get_settings", side_effect=_forbid_global_get_settings),
+        patch("app.services.cache.negative.get_settings", side_effect=_forbid_global_get_settings),
+        patch("app.services.cache.search.get_settings", side_effect=_forbid_global_get_settings),
     ):
         sem = get_indexer_semaphore(settings=custom)
         assert sem._value == 4

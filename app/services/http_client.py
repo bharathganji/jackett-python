@@ -108,6 +108,15 @@ def is_secure_url(url: str) -> bool:
     return "." not in hostname
 
 
+def _httpcore_version() -> str:
+    try:
+        import httpcore
+
+        return str(getattr(httpcore, "__version__", "unknown"))
+    except ImportError:
+        return "unknown"
+
+
 def _prune_orphaned_connecting_connections(pool: Any) -> int:
     """
     Evict httpcore AsyncHTTPConnection entries stranded in CONNECTING state with no owning
@@ -117,6 +126,13 @@ def _prune_orphaned_connecting_connections(pool: Any) -> int:
     connections = getattr(pool, "_connections", None)
     requests = getattr(pool, "_requests", None)
     if not isinstance(connections, list) or not isinstance(requests, list):
+        logger.warning(
+            "Unable to prune orphaned httpcore connections: expected list attributes '_connections' and '_requests' "
+            "on %s (httpx=%s, httpcore=%s)",
+            type(pool).__name__,
+            httpx.__version__,
+            _httpcore_version(),
+        )
         return 0
 
     assigned_ids = {id(req.connection) for req in requests if getattr(req, "connection", None) is not None}
@@ -147,9 +163,37 @@ def _iter_client_pools(client: httpx.AsyncClient) -> list[Any]:
 
 def install_pool_orphan_guard(client: httpx.AsyncClient) -> httpx.AsyncClient:
     """Attach orphan-CONNECTING connection pruning to every httpcore pool on an httpx.AsyncClient."""
-    for pool in _iter_client_pools(client):
+    pools = _iter_client_pools(client)
+    if not pools:
+        logger.warning(
+            "Unable to install httpcore pool orphan guard: no transport '_pool' found on %s (httpx=%s, httpcore=%s)",
+            type(client).__name__,
+            httpx.__version__,
+            _httpcore_version(),
+        )
+        return client
+
+    for pool in pools:
         original_assign = getattr(pool, "_assign_requests_to_connections", None)
-        if not callable(original_assign) or getattr(original_assign, "_orphan_guard_installed", False):
+        if getattr(original_assign, "_orphan_guard_installed", False):
+            continue
+
+        missing_attrs: list[str] = []
+        if not callable(original_assign):
+            missing_attrs.append("_assign_requests_to_connections")
+        if not isinstance(getattr(pool, "_connections", None), list):
+            missing_attrs.append("_connections")
+        if not isinstance(getattr(pool, "_requests", None), list):
+            missing_attrs.append("_requests")
+        if missing_attrs:
+            logger.warning(
+                "Unable to install httpcore pool orphan guard on %s: missing/incompatible attribute(s) %s "
+                "(httpx=%s, httpcore=%s)",
+                type(pool).__name__,
+                ", ".join(missing_attrs),
+                httpx.__version__,
+                _httpcore_version(),
+            )
             continue
 
         def _guarded_assign(_pool: Any = pool, _orig: Any = original_assign) -> Any:
@@ -158,8 +202,9 @@ def install_pool_orphan_guard(client: httpx.AsyncClient) -> httpx.AsyncClient:
                 logger.warning("Pruned %d orphaned CONNECTING httpcore connection(s) from pool", pruned)
             return _orig()
 
-        setattr(_guarded_assign, "_orphan_guard_installed", True)
-        setattr(pool, "_assign_requests_to_connections", _guarded_assign)
+        guarded_any: Any = _guarded_assign
+        guarded_any._orphan_guard_installed = True
+        pool._assign_requests_to_connections = _guarded_assign
     return client
 
 

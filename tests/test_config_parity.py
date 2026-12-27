@@ -160,7 +160,8 @@ def test_numeric_settings_enforce_bounds_and_accept_valid_boundaries(field_name:
         assert getattr(instance, field_name) == good
 
 
-def test_numeric_settings_preserve_defaults() -> None:
+def test_numeric_settings_preserve_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TORZNAB_XML_PARSE_WORKERS", raising=False)
     expected_defaults: dict[str, int | float] = {
         "PORT": 9889,
         "MAX_CONCURRENT_INDEXERS": 25,

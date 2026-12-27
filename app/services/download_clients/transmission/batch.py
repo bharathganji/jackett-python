@@ -7,26 +7,26 @@ import httpx
 
 from app.config import Settings
 from app.services.download_clients.http import (
-    _acquire_download_http_client,
-    _decode_json_response,
-    _failed_item,
-    _get_transmission_session_state,
-    _remaining_budget,
+    acquire_download_http_client,
+    decode_json_response,
+    failed_item,
+    get_transmission_session_state,
+    remaining_budget,
 )
 from app.services.download_clients.schemas import (
-    _TRANSPORT_ERRORS,
+    TRANSPORT_ERRORS,
+    ConfiguredClient,
     DownloadClientUpstreamError,
     DownloadItemResult,
-    _ConfiguredClient,
-    _TransmissionSessionState,
-    _ValidatedItem,
+    TransmissionSessionState,
+    ValidatedItem,
 )
-from app.services.download_clients.transmission.actions import _build_transmission_limit_arguments
 from app.services.download_clients.transmission.batch_limits import (
     _apply_transmission_post_add_limits_best_effort,
     _flush_transmission_post_add_limits,
     _PendingLimitEntry,
 )
+from app.services.download_clients.transmission.limits import _build_transmission_limit_arguments
 from app.services.download_clients.transmission.probe import _transmission_supports_labels
 from app.services.download_clients.transmission.rpc import (
     _b64encode_ascii,
@@ -44,7 +44,7 @@ logger = logging.getLogger(__name__)
 
 
 async def _prepare_transmission_arguments(
-    item: _ValidatedItem,
+    item: ValidatedItem,
     paused: bool,
     labels: list[str],
     save_path: str | None,
@@ -82,12 +82,12 @@ async def _prepare_transmission_arguments(
 
 
 def _parse_transmission_add_response(
-    item: _ValidatedItem,
+    item: ValidatedItem,
     response: httpx.Response,
 ) -> tuple[DownloadItemResult, int | str | None]:
     if response.status_code != 200:
-        return _failed_item(item, f"Transmission RPC error (HTTP {response.status_code})"), None
-    body = _decode_json_response(response, "Invalid torrent submission response from Transmission")
+        return failed_item(item, f"Transmission RPC error (HTTP {response.status_code})"), None
+    body = decode_json_response(response, "Invalid torrent submission response from Transmission")
     if isinstance(body, dict) and body.get("result") == "success":
         resp_args = body.get("arguments")
         if isinstance(resp_args, dict) and "torrent-duplicate" in resp_args:
@@ -104,31 +104,31 @@ def _parse_transmission_add_response(
                     added_id = raw_hash.strip().lower()
         return DownloadItemResult(index=item.index, id=item.id, title=item.title, status="queued"), added_id
     rpc_err = body.get("result") if isinstance(body, dict) else None
-    return _failed_item(item, str(rpc_err) if rpc_err else "Transmission rejected torrent"), None
+    return failed_item(item, str(rpc_err) if rpc_err else "Transmission rejected torrent"), None
 
 
 def _map_transmission_submit_exception(
-    item: _ValidatedItem,
+    item: ValidatedItem,
     exc: Exception,
     deadline: float,
     abort_event: asyncio.Event,
 ) -> DownloadItemResult:
     if isinstance(exc, (TorrentUrlValidationError, TorrentTooLargeError, TorrentTimeoutError, TorrentFetchError)):
-        return _failed_item(item, str(exc))
+        return failed_item(item, str(exc))
     if isinstance(exc, DownloadClientUpstreamError):
-        return _failed_item(item, str(exc))
-    if isinstance(exc, _TRANSPORT_ERRORS):
+        return failed_item(item, str(exc))
+    if isinstance(exc, TRANSPORT_ERRORS):
         abort_event.set()
         logger.warning("Transmission transport failure; aborting remaining batch items (%s)", type(exc).__name__)
-        return _failed_item(item, "Failed to connect to Transmission")
+        return failed_item(item, "Failed to connect to Transmission")
     if isinstance(exc, TimeoutError) or (isinstance(exc, httpx.TimeoutException) and time.monotonic() >= deadline):
-        return _failed_item(item, "Batch download deadline exceeded")
+        return failed_item(item, "Batch download deadline exceeded")
     logger.warning("Transmission item submission failed (%s)", type(exc).__name__)
-    return _failed_item(item, "Failed to submit torrent to Transmission")
+    return failed_item(item, "Failed to submit torrent to Transmission")
 
 
 async def _transmission_prepare_with_semaphore(
-    item: _ValidatedItem,
+    item: ValidatedItem,
     paused: bool,
     labels: list[str],
     save_path: str | None,
@@ -140,24 +140,24 @@ async def _transmission_prepare_with_semaphore(
     if item.magnet_uri is None and fetch_semaphore is not None:
         async with fetch_semaphore:
             if abort_event.is_set():
-                return _failed_item(item, "Transmission is unreachable")
-            fetch_timeout = _remaining_budget(deadline, settings.TORRENT_PROXY_TIMEOUT_SECONDS)
+                return failed_item(item, "Transmission is unreachable")
+            fetch_timeout = remaining_budget(deadline, settings.TORRENT_PROXY_TIMEOUT_SECONDS)
             if fetch_timeout is None:
-                return _failed_item(item, "Batch download deadline exceeded")
+                return failed_item(item, "Batch download deadline exceeded")
             return await _prepare_transmission_arguments(item, paused, labels, save_path, settings, fetch_timeout)
-    fetch_timeout = _remaining_budget(deadline, settings.TORRENT_PROXY_TIMEOUT_SECONDS)
+    fetch_timeout = remaining_budget(deadline, settings.TORRENT_PROXY_TIMEOUT_SECONDS)
     if fetch_timeout is None:
-        return _failed_item(item, "Batch download deadline exceeded")
+        return failed_item(item, "Batch download deadline exceeded")
     return await _prepare_transmission_arguments(item, paused, labels, save_path, settings, fetch_timeout)
 
 
 async def _transmission_execute_add_rpc(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    item: _ValidatedItem,
+    cfg: ConfiguredClient,
+    item: ValidatedItem,
     arguments: dict[str, Any],
     limit_args: dict[str, Any],
-    state: _TransmissionSessionState,
+    state: TransmissionSessionState,
     settings: Settings,
     deadline: float,
     abort_event: asyncio.Event,
@@ -165,10 +165,10 @@ async def _transmission_execute_add_rpc(
     pending_limits: list[_PendingLimitEntry] | None = None,
 ) -> DownloadItemResult:
     if abort_event.is_set():
-        return _failed_item(item, "Transmission is unreachable")
-    client_timeout = _remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
+        return failed_item(item, "Transmission is unreachable")
+    client_timeout = remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
     if client_timeout is None:
-        return _failed_item(item, "Batch download deadline exceeded")
+        return failed_item(item, "Batch download deadline exceeded")
     response = await _transmission_rpc_call_shared(
         client,
         cfg,
@@ -202,12 +202,12 @@ async def _transmission_execute_add_rpc(
 
 async def _transmission_submit_item(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    item: _ValidatedItem,
+    cfg: ConfiguredClient,
+    item: ValidatedItem,
     paused: bool,
     labels: list[str],
     save_path: str | None,
-    state: _TransmissionSessionState,
+    state: TransmissionSessionState,
     settings: Settings,
     deadline: float,
     abort_event: asyncio.Event,
@@ -217,7 +217,7 @@ async def _transmission_submit_item(
     pending_limits: list[_PendingLimitEntry] | None = None,
 ) -> DownloadItemResult:
     if abort_event.is_set():
-        return _failed_item(item, "Transmission is unreachable")
+        return failed_item(item, "Transmission is unreachable")
 
     try:
         prepared = await _transmission_prepare_with_semaphore(
@@ -262,14 +262,14 @@ async def _transmission_submit_item(
         return _map_transmission_submit_exception(item, exc, deadline, abort_event)
 
 
-def _resolve_transmission_item_labels(item: _ValidatedItem, default_tags: list[str]) -> list[str]:
+def _resolve_transmission_item_labels(item: ValidatedItem, default_tags: list[str]) -> list[str]:
     raw_tags = list(item.tags) if item.tags is not None else default_tags
     return [tag.strip() for tag in raw_tags if tag.strip()]
 
 
-async def _send_batch_transmission(
-    cfg: _ConfiguredClient,
-    items: list[_ValidatedItem],
+async def send_batch_transmission(
+    cfg: ConfiguredClient,
+    items: list[ValidatedItem],
     tags: list[str],
     paused: bool,
     save_path: str | None,
@@ -278,7 +278,7 @@ async def _send_batch_transmission(
     concurrency = max(1, settings.DOWNLOAD_BATCH_CONCURRENCY)
     fetch_semaphore = asyncio.Semaphore(concurrency)
     submit_semaphore = asyncio.Semaphore(concurrency)
-    state = _get_transmission_session_state(cfg)
+    state = get_transmission_session_state(cfg)
     deadline = time.monotonic() + settings.DOWNLOAD_BATCH_DEADLINE_SECONDS
     abort_event = asyncio.Event()
     per_item_labels = [_resolve_transmission_item_labels(item, tags) for item in items]
@@ -287,7 +287,7 @@ async def _send_batch_transmission(
 
     async def _submit_with_limits(
         client: httpx.AsyncClient,
-        item: _ValidatedItem,
+        item: ValidatedItem,
         item_labels: list[str],
     ) -> DownloadItemResult:
         item_paused = item.paused if item.paused is not None else paused
@@ -308,12 +308,12 @@ async def _send_batch_transmission(
             pending_limits=pending_limits,
         )
 
-    async with _acquire_download_http_client(
+    async with acquire_download_http_client(
         settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS, client_type="transmission"
     ) as client:
         labels_supported = False
         if any_labels:
-            probe_timeout = _remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
+            probe_timeout = remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
             if probe_timeout is not None:
                 labels_supported = await _transmission_supports_labels(
                     client, cfg, state, probe_timeout, deadline=deadline

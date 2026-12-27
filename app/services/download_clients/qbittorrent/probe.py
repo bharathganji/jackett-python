@@ -4,12 +4,12 @@ from typing import Any
 
 import httpx
 
-from app.services.download_clients.config import _client_info
+from app.services.download_clients.config import client_info
 from app.services.download_clients.http import (
-    _acquire_download_http_client,
-    _get_qb_session_state,
-    _remaining_budget,
-    _run_primary_with_telemetry,
+    acquire_download_http_client,
+    get_qb_session_state,
+    remaining_budget,
+    run_primary_with_telemetry,
 )
 from app.services.download_clients.qbittorrent.auth import (
     _qb_ensure_authenticated,
@@ -17,9 +17,9 @@ from app.services.download_clients.qbittorrent.auth import (
 )
 from app.services.download_clients.qbittorrent.telemetry import _qb_seed_sync_for_free_space_best_effort
 from app.services.download_clients.schemas import (
+    ConfiguredClient,
     DownloadClientInfo,
-    _ConfiguredClient,
-    _QbSessionState,
+    QbSessionState,
 )
 
 logger = logging.getLogger(__name__)
@@ -41,8 +41,8 @@ def _extract_qb_category_save_paths(payload: Any) -> tuple[list[str], dict[str, 
 
 async def _qb_fetch_tags_best_effort(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
+    cfg: ConfiguredClient,
+    state: QbSessionState,
     timeout: float,
     *,
     deadline: float | None = None,
@@ -61,8 +61,8 @@ async def _qb_fetch_tags_best_effort(
 
 async def _qb_fetch_default_save_path_best_effort(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
+    cfg: ConfiguredClient,
+    state: QbSessionState,
     timeout: float,
     *,
     deadline: float | None = None,
@@ -79,8 +79,8 @@ async def _qb_fetch_default_save_path_best_effort(
 
 async def _qb_fetch_free_space_best_effort(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
+    cfg: ConfiguredClient,
+    state: QbSessionState,
     timeout: float,
     *,
     deadline: float | None = None,
@@ -89,22 +89,22 @@ async def _qb_fetch_free_space_best_effort(
     return await _qb_seed_sync_for_free_space_best_effort(cfg, state, timeout, deadline=deadline)
 
 
-async def _probe_qbittorrent(cfg: _ConfiguredClient, timeout: float) -> DownloadClientInfo:
+async def probe_qbittorrent(cfg: ConfiguredClient, timeout: float) -> DownloadClientInfo:
     deadline = time.monotonic() + timeout
     try:
-        async with _acquire_download_http_client(timeout, client_type="qbittorrent") as client:
-            state = _get_qb_session_state(cfg, client)
-            auth_remaining = _remaining_budget(deadline, timeout)
+        async with acquire_download_http_client(timeout, client_type="qbittorrent") as client:
+            state = get_qb_session_state(cfg, client)
+            auth_remaining = remaining_budget(deadline, timeout)
             if auth_remaining is None:
-                return _client_info(cfg, reachable=False, categories=[])
+                return client_info(cfg, reachable=False, categories=[])
             if not await _qb_ensure_authenticated(client, cfg, state, auth_remaining, deadline=deadline):
-                return _client_info(cfg, reachable=False, categories=[])
+                return client_info(cfg, reachable=False, categories=[])
 
-            meta_remaining = _remaining_budget(deadline, timeout)
+            meta_remaining = remaining_budget(deadline, timeout)
             if meta_remaining is None:
-                return _client_info(cfg, reachable=False, categories=[])
+                return client_info(cfg, reachable=False, categories=[])
 
-            response, telemetry = await _run_primary_with_telemetry(
+            response, telemetry = await run_primary_with_telemetry(
                 _qb_get_authed(client, cfg, state, "/api/v2/torrents/categories", meta_remaining, deadline=deadline),
                 [
                     (_qb_fetch_tags_best_effort(client, cfg, state, meta_remaining, deadline=deadline), []),
@@ -121,10 +121,10 @@ async def _probe_qbittorrent(cfg: _ConfiguredClient, timeout: float) -> Download
             )
             available_tags, default_save_path, free_space_bytes = telemetry[0], telemetry[1], telemetry[2]
             if response.status_code != 200:
-                return _client_info(cfg, reachable=False, categories=[])
+                return client_info(cfg, reachable=False, categories=[])
 
             categories, category_save_paths = _extract_qb_category_save_paths(response.json())
-            return _client_info(
+            return client_info(
                 cfg,
                 reachable=True,
                 categories=categories,
@@ -135,4 +135,4 @@ async def _probe_qbittorrent(cfg: _ConfiguredClient, timeout: float) -> Download
             )
     except Exception as exc:  # noqa: BLE001
         logger.warning("qBittorrent probe failed (%s)", type(exc).__name__)
-        return _client_info(cfg, reachable=False, categories=[])
+        return client_info(cfg, reachable=False, categories=[])

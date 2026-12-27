@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-from app.services.download_clients.schemas import _QbSyncFlight, _SyncFlight, _TransmissionSyncFlight
+from app.services.download_clients.schemas import QbSyncFlight, SyncFlight, TransmissionSyncFlight
 from app.services.download_clients.service import _validate_item_unwanted_indices
 from app.services.download_clients.state import DownloadItemValidationError
 from app.services.download_clients.sync_common import (
@@ -25,7 +25,7 @@ from app.services.download_clients.sync_common import (
 
 @dataclass
 class _DummySyncState:
-    sync_flight: _SyncFlight | None = None
+    sync_flight: SyncFlight | None = None
     sync_cached_client_id: str | None = None
     sync_cached_json: bytes | None = None
     sync_cached_etag: str | None = None
@@ -34,8 +34,8 @@ class _DummySyncState:
 
 
 def test_sync_flight_aliases_and_shared_constants() -> None:
-    assert _QbSyncFlight is _SyncFlight
-    assert _TransmissionSyncFlight is _SyncFlight
+    assert QbSyncFlight is SyncFlight
+    assert TransmissionSyncFlight is SyncFlight
     assert SYNC_JSON_OFFLOAD_MIN_BYTES == 65536
     assert SYNC_NORMALIZE_OFFLOAD_MIN_ITEMS == 200
     assert JSON_ENCODE_OFFLOAD_MIN_ITEMS == 100
@@ -163,5 +163,5 @@ def test_validate_item_unwanted_indices_delegates_to_shared_validator() -> None:
         _validate_item_unwanted_indices([-1], 2)
     with pytest.raises(DownloadItemValidationError, match="Item 3:"):
         _validate_item_unwanted_indices([True], 3)
-    with pytest.raises(DownloadItemValidationError, match="Item 4:.*Duplicate"):
+    with pytest.raises(DownloadItemValidationError, match=r"Item 4:.*Duplicate"):
         _validate_item_unwanted_indices([1, 1], 4)

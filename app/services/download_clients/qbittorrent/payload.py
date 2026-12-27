@@ -8,11 +8,11 @@ from typing import Any
 import httpx
 
 from app.config import Settings
-from app.services.download_clients.http import _failed_item, _remaining_budget
+from app.services.download_clients.http import failed_item, remaining_budget
 from app.services.download_clients.schemas import (
     DownloadClientUpstreamError,
     DownloadItemResult,
-    _ValidatedItem,
+    ValidatedItem,
 )
 from app.services.download_helpers import (
     extract_magnet_infohash,
@@ -158,7 +158,7 @@ def _build_qb_limit_coroutines(
 
 @dataclass
 class _PreparedQbItem:
-    item: _ValidatedItem
+    item: ValidatedItem
     data: dict[str, str] | None = None
     files: dict[str, tuple[str, bytes, str]] | None = None
     resolved_hash: str | None = None
@@ -221,7 +221,7 @@ def _build_qb_form_data(
 
 
 def _prepare_ready_magnet_item(
-    item: _ValidatedItem,
+    item: ValidatedItem,
     category: str | None,
     tags: list[str],
     paused: bool,
@@ -255,8 +255,8 @@ def _prepare_ready_magnet_item(
     )
 
 
-async def _prepare_qb_payload(
-    item: _ValidatedItem,
+async def prepare_qb_payload(
+    item: ValidatedItem,
     category: str | None,
     tags: list[str],
     paused: bool,
@@ -302,14 +302,14 @@ async def _prepare_qb_payload(
     return data, {"torrents": (filename, fetched.torrent_bytes, "application/x-bittorrent")}, resolved_hash
 
 
-def _parse_qb_add_response(item: _ValidatedItem, response: httpx.Response) -> DownloadItemResult:
+def _parse_qb_add_response(item: ValidatedItem, response: httpx.Response) -> DownloadItemResult:
     if response.status_code == 200 and "fails" not in response.text.strip().lower():
         return DownloadItemResult(index=item.index, id=item.id, title=item.title, status="queued")
-    return _failed_item(item, f"qBittorrent rejected torrent (HTTP {response.status_code})")
+    return failed_item(item, f"qBittorrent rejected torrent (HTTP {response.status_code})")
 
 
 async def _prepare_single_qb_item(
-    item: _ValidatedItem,
+    item: ValidatedItem,
     category: str | None,
     tags: list[str],
     paused: bool,
@@ -321,17 +321,17 @@ async def _prepare_single_qb_item(
 ) -> _PreparedQbItem:
     async with semaphore:
         if abort_event.is_set():
-            return _PreparedQbItem(item=item, early_result=_failed_item(item, "qBittorrent is unreachable"))
-        fetch_timeout = _remaining_budget(deadline, settings.TORRENT_PROXY_TIMEOUT_SECONDS)
+            return _PreparedQbItem(item=item, early_result=failed_item(item, "qBittorrent is unreachable"))
+        fetch_timeout = remaining_budget(deadline, settings.TORRENT_PROXY_TIMEOUT_SECONDS)
         if fetch_timeout is None:
-            return _PreparedQbItem(item=item, early_result=_failed_item(item, "Batch download deadline exceeded"))
+            return _PreparedQbItem(item=item, early_result=failed_item(item, "Batch download deadline exceeded"))
         try:
             item_category = item.category if item.category is not None else category
             item_tags = list(item.tags) if item.tags is not None else tags
             item_paused = item.paused if item.paused is not None else paused
             effective_paused = True if item.unwanted_file_indices else item_paused
             item_save_path = item.save_path if item.save_path is not None else save_path
-            data, files, resolved_hash = await _prepare_qb_payload(
+            data, files, resolved_hash = await prepare_qb_payload(
                 item, item_category, item_tags, effective_paused, item_save_path, settings, fetch_timeout
             )
             return _PreparedQbItem(
@@ -342,9 +342,7 @@ async def _prepare_single_qb_item(
                 requested_paused=item_paused,
             )
         except (TorrentUrlValidationError, TorrentTooLargeError, TorrentTimeoutError, TorrentFetchError) as exc:
-            return _PreparedQbItem(item=item, early_result=_failed_item(item, str(exc)))
+            return _PreparedQbItem(item=item, early_result=failed_item(item, str(exc)))
         except Exception as exc:  # noqa: BLE001
             logger.warning("qBittorrent item preparation failed (%s)", type(exc).__name__)
-            return _PreparedQbItem(
-                item=item, early_result=_failed_item(item, "Failed to submit torrent to qBittorrent")
-            )
+            return _PreparedQbItem(item=item, early_result=failed_item(item, "Failed to submit torrent to qBittorrent"))

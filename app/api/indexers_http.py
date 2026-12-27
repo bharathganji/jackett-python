@@ -7,7 +7,7 @@ from typing import Any
 
 from fastapi import Request, Response
 
-from app.api.middleware import _GZIP_OFFLOAD_MIN_BYTES, _accepts_gzip
+from app.api.middleware import GZIP_OFFLOAD_MIN_BYTES, accepts_gzip
 from app.config import Settings
 from app.services.cache import DetailedIndexer, is_current_detailed_indexers_cache_snapshot
 from app.services.download_clients.sync_common import compute_strong_etag, if_none_match_matches
@@ -88,7 +88,7 @@ def _serialize_indexers_payload(
     *,
     cache_matches: bool,
     cache_gen: int,
-    serialize_fn: object,
+    serialize_fn: Callable[[list[DetailedIndexer], CircuitBreaker], bytes],
     build_base_items_fn: Callable[[list[DetailedIndexer]], list[dict[str, Any]]] | None,
 ) -> bytes:
     if cache_matches and build_base_items_fn is not None:
@@ -99,19 +99,14 @@ def _serialize_indexers_payload(
         )
         return _encode_indexers_from_base_items(base_items, active_cb)
 
-    if not callable(serialize_fn):
-        raise TypeError("serialize_fn must be callable")
-    json_bytes = serialize_fn(detailed_indexers, active_cb)
-    if not isinstance(json_bytes, bytes):
-        raise TypeError("serialize_fn must return UTF-8 JSON bytes")
-    return json_bytes
+    return serialize_fn(detailed_indexers, active_cb)
 
 
 async def _compress_indexers_json(
     json_bytes: bytes,
     *,
     compresslevel: int,
-    offload_min_bytes: int = _GZIP_OFFLOAD_MIN_BYTES,
+    offload_min_bytes: int = GZIP_OFFLOAD_MIN_BYTES,
 ) -> bytes:
     if len(json_bytes) >= offload_min_bytes:
         return await asyncio.to_thread(gzip.compress, json_bytes, compresslevel=compresslevel)
@@ -124,7 +119,7 @@ async def build_indexers_http_response(
     request: Request,
     settings: Settings,
     *,
-    serialize_fn: object,
+    serialize_fn: Callable[[list[DetailedIndexer], CircuitBreaker], bytes],
     build_base_items_fn: Callable[[list[DetailedIndexer]], list[dict[str, Any]]] | None = None,
 ) -> Response:
     """
@@ -178,7 +173,7 @@ async def build_indexers_http_response(
     if if_none_match_matches(if_none_match, etag):
         return Response(status_code=304, headers=base_headers)
 
-    accept_gzip = _accepts_gzip(list(request.scope.get("headers", [])))
+    accept_gzip = accepts_gzip(list(request.scope.get("headers", [])))
     if settings.GZIP_ENABLED and accept_gzip and len(json_bytes) >= settings.GZIP_MIN_BYTES:
         compresslevel = settings.GZIP_COMPRESS_LEVEL
         if snapshot is not None and snapshot.gzip_bytes is not None and snapshot.gzip_level == compresslevel:

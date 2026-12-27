@@ -215,7 +215,8 @@ async def test_indexer_probe_pool_timeout_exempt_from_circuit_breaker(monkeypatc
     ok, latency_ms, err = probe_res
     assert ok is False
     assert latency_ms >= 0
-    assert err is not None and "pool" in err.lower()
+    assert err is not None
+    assert "pool" in err.lower()
     assert "secret-api-key" not in err
     assert probe_res.should_record_circuit_failure is False
 
@@ -294,3 +295,37 @@ async def test_indexer_probe_pool_timeout_exempt_from_circuit_breaker(monkeypatc
         resp_plain = client.post("/indexers/other/test", headers=auth_headers)
         assert resp_plain.status_code == 200
         assert cb.get_status("other")["consecutive_failures"] == 1
+
+
+def test_orphan_guard_logs_warning_when_transport_or_pool_attributes_missing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from types import SimpleNamespace
+
+    from app.services.http_client import _prune_orphaned_connecting_connections
+
+    with caplog.at_level("WARNING", logger="app.services.http_client"):
+        # 1. Client with MockTransport (no _pool attribute)
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _req: httpx.Response(200)))
+        install_pool_orphan_guard(mock_client)
+        assert any("no transport '_pool' found" in rec.message and "httpx=" in rec.message for rec in caplog.records)
+
+        # 2. Client with pool missing expected internal attributes
+        caplog.clear()
+        fake_pool = SimpleNamespace()
+        fake_transport = SimpleNamespace(_pool=fake_pool)
+        fake_client: Any = SimpleNamespace(_transport=fake_transport, _mounts={})
+        install_pool_orphan_guard(fake_client)
+        assert any(
+            "missing/incompatible attribute(s)" in rec.message
+            and "_assign_requests_to_connections" in rec.message
+            and "_connections" in rec.message
+            and "_requests" in rec.message
+            and "httpcore=" in rec.message
+            for rec in caplog.records
+        )
+
+        # 3. Direct call to _prune_orphaned_connecting_connections with incompatible pool
+        caplog.clear()
+        assert _prune_orphaned_connecting_connections(SimpleNamespace()) == 0
+        assert any("Unable to prune orphaned httpcore connections" in rec.message for rec in caplog.records)

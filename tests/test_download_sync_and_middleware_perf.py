@@ -14,21 +14,21 @@ from app.api.middleware import SelectiveGZipMiddleware
 from app.config import Settings, reset_settings_cache
 from app.services.download_clients import reset_download_client_state
 from app.services.download_clients.http import (
-    _get_or_create_qb_session_state,
-    _get_transmission_session_state,
+    get_or_create_qb_session_state,
+    get_transmission_session_state,
 )
-from app.services.download_clients.qbittorrent.actions import _qb_update_metadata
-from app.services.download_clients.qbittorrent.batch import _send_batch_qbittorrent
-from app.services.download_clients.qbittorrent.telemetry import _list_qb_torrents_with_telemetry
-from app.services.download_clients.schemas import _ConfiguredClient, _ValidatedItem
+from app.services.download_clients.qbittorrent.actions import qb_update_metadata
+from app.services.download_clients.qbittorrent.batch import send_batch_qbittorrent
+from app.services.download_clients.qbittorrent.telemetry import list_qb_torrents_with_telemetry
+from app.services.download_clients.schemas import ConfiguredClient, ValidatedItem
 from app.services.download_clients.transmission.actions import (
-    _transmission_set_speed_limit,
-    _transmission_update_metadata,
+    transmission_set_speed_limit,
+    transmission_update_metadata,
 )
-from app.services.download_clients.transmission.batch import _send_batch_transmission
+from app.services.download_clients.transmission.batch import send_batch_transmission
 from app.services.download_clients.transmission.telemetry import (
-    _list_transmission_torrents_json,
-    _list_transmission_torrents_with_telemetry,
+    list_transmission_torrents_json,
+    list_transmission_torrents_with_telemetry,
 )
 from app.services.download_helpers import (
     normalize_qb_torrent,
@@ -54,13 +54,13 @@ def _make_settings(**overrides: Any) -> Settings:
     return Settings(**base)
 
 
-def _qb_cfg() -> _ConfiguredClient:
+def _qb_cfg() -> ConfiguredClient:
     from tests.conftest import make_qb_cfg
 
     return make_qb_cfg(username="", password="")
 
 
-def _tr_cfg() -> _ConfiguredClient:
+def _tr_cfg() -> ConfiguredClient:
     from tests.conftest import make_tr_cfg
 
     return make_tr_cfg(url="http://transmission:9091")
@@ -142,14 +142,14 @@ async def test_transmission_delta_sync_ttl_and_cached_json(monkeypatch: pytest.M
     monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: mock_http)
 
     # Poll 1: full snapshot + session-get
-    raw1 = await _list_transmission_torrents_json(cfg, timeout=5.0)
+    raw1 = await list_transmission_torrents_json(cfg, timeout=5.0)
     data1 = json.loads(raw1)
     assert len(data1["torrents"]) == 2
     assert data1["free_space_bytes"] == 500_000
     assert len([c for c in calls if c["method"] == "session-get"]) == 1
 
     # Poll 2: delta sync updates HASH_A and removes HASH_B; session-get skipped due to TTL
-    raw2 = await _list_transmission_torrents_json(cfg, timeout=5.0)
+    raw2 = await list_transmission_torrents_json(cfg, timeout=5.0)
     data2 = json.loads(raw2)
     assert len(data2["torrents"]) == 1
     assert data2["torrents"][0]["info_hash"] == HASH_A
@@ -157,12 +157,12 @@ async def test_transmission_delta_sync_ttl_and_cached_json(monkeypatch: pytest.M
     assert len([c for c in calls if c["method"] == "session-get"]) == 1
 
     # Poll 3: empty delta reuses exact cached JSON bytes
-    raw3 = await _list_transmission_torrents_json(cfg, timeout=5.0)
+    raw3 = await list_transmission_torrents_json(cfg, timeout=5.0)
     assert raw3 is raw2
 
     # Speed limit mutation invalidates session-get TTL
-    assert await _transmission_set_speed_limit(cfg, True, timeout=5.0) is True
-    await _list_transmission_torrents_with_telemetry(cfg, timeout=5.0)
+    assert await transmission_set_speed_limit(cfg, True, timeout=5.0) is True
+    await list_transmission_torrents_with_telemetry(cfg, timeout=5.0)
     assert len([c for c in calls if c["method"] == "session-get"]) == 2
 
 
@@ -201,15 +201,15 @@ async def test_transmission_singleflight_and_409_delta_fallback(monkeypatch: pyt
             )
         return httpx.Response(200, json={"result": "success", "arguments": {}})
 
-    state = _get_transmission_session_state(cfg)
+    state = get_transmission_session_state(cfg)
     state.session_id = "sid-init"
     mock_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: mock_http)
 
-    t1 = asyncio.create_task(_list_transmission_torrents_json(cfg, timeout=5.0))
+    t1 = asyncio.create_task(list_transmission_torrents_json(cfg, timeout=5.0))
     await entered.wait()
-    t2 = asyncio.create_task(_list_transmission_torrents_json(cfg, timeout=5.0))
-    t3 = asyncio.create_task(_list_transmission_torrents_json(cfg, timeout=5.0))
+    t2 = asyncio.create_task(list_transmission_torrents_json(cfg, timeout=5.0))
+    t3 = asyncio.create_task(list_transmission_torrents_json(cfg, timeout=5.0))
     await asyncio.sleep(0)
     # Cancelling one waiter must not cancel siblings
     t2.cancel()
@@ -221,7 +221,7 @@ async def test_transmission_singleflight_and_409_delta_fallback(monkeypatch: pyt
     assert r1 == r3
 
     # Next poll triggers 409 rotation on delta -> automatically falls back to full snapshot
-    torrents, _ = await _list_transmission_torrents_with_telemetry(cfg, timeout=5.0)
+    torrents, _ = await list_transmission_torrents_with_telemetry(cfg, timeout=5.0)
     assert torrents[0]["name"] == "Rotated"
 
 
@@ -267,12 +267,12 @@ async def test_transmission_label_batching_and_concurrent_rpcs(monkeypatch: pyte
             return httpx.Response(200, json={"result": "success", "arguments": {}})
         return httpx.Response(404)
 
-    state = _get_transmission_session_state(cfg)
+    state = get_transmission_session_state(cfg)
     state.session_id = "sid-1"
     mock_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: mock_http)
 
-    await _transmission_update_metadata(
+    await transmission_update_metadata(
         cfg,
         [HASH_A, HASH_B, HASH_C, HASH_D],
         add_tags=["new"],
@@ -378,7 +378,7 @@ async def test_qb_metadata_concurrent_overlap_and_overlapping_tags_serialization
     monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: mock_http)
 
     # Disjoint tags + category + save_path + limits -> overlap concurrently, setCategory before setLocation
-    await _qb_update_metadata(
+    await qb_update_metadata(
         cfg,
         [HASH_A],
         category="movies",
@@ -396,7 +396,7 @@ async def test_qb_metadata_concurrent_overlap_and_overlapping_tags_serialization
 
     # Overlapping tags -> addTags strictly before removeTags
     order.clear()
-    await _qb_update_metadata(
+    await qb_update_metadata(
         cfg,
         [HASH_A],
         category=None,
@@ -436,7 +436,7 @@ async def test_qb_batched_resumes_and_transmission_split_semaphores(monkeypatch:
     monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: mock_qb)
 
     qb_items = [
-        _ValidatedItem(
+        ValidatedItem(
             index=0,
             id="i0",
             title="Item 0",
@@ -445,7 +445,7 @@ async def test_qb_batched_resumes_and_transmission_split_semaphores(monkeypatch:
             download_url=None,
             unwanted_file_indices=(0,),
         ),
-        _ValidatedItem(
+        ValidatedItem(
             index=1,
             id="i1",
             title="Item 1",
@@ -455,7 +455,7 @@ async def test_qb_batched_resumes_and_transmission_split_semaphores(monkeypatch:
             unwanted_file_indices=(1,),
         ),
     ]
-    qb_res = await _send_batch_qbittorrent(_qb_cfg(), qb_items, None, [], False, None, settings)
+    qb_res = await send_batch_qbittorrent(_qb_cfg(), qb_items, None, [], False, None, settings)
     assert [r.status for r in qb_res] == ["queued", "queued"]
     # Both hashes resumed in a single batched call!
     assert len(resume_calls) == 1
@@ -482,13 +482,13 @@ async def test_qb_batched_resumes_and_transmission_split_semaphores(monkeypatch:
         return httpx.Response(200, json={"result": "success", "arguments": {}})
 
     tr_cfg = _tr_cfg()
-    _get_transmission_session_state(tr_cfg).session_id = "sid-1"
+    get_transmission_session_state(tr_cfg).session_id = "sid-1"
     mock_tr = _mock_async_client(tr_handler)
     monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: mock_tr)
     monkeypatch.setattr("app.services.download_clients.transmission.batch.fetch_jackett_torrent", slow_fetch)
 
     tr_items = [
-        _ValidatedItem(
+        ValidatedItem(
             index=0,
             id="t0",
             title="Slow Torrent",
@@ -496,7 +496,7 @@ async def test_qb_batched_resumes_and_transmission_split_semaphores(monkeypatch:
             magnet_uri=None,
             download_url="https://jackett.test/dl/1",
         ),
-        _ValidatedItem(
+        ValidatedItem(
             index=1,
             id="t1",
             title="Fast Magnet",
@@ -505,7 +505,7 @@ async def test_qb_batched_resumes_and_transmission_split_semaphores(monkeypatch:
             download_url=None,
         ),
     ]
-    task = asyncio.create_task(_send_batch_transmission(tr_cfg, tr_items, [], False, None, settings))
+    task = asyncio.create_task(send_batch_transmission(tr_cfg, tr_items, [], False, None, settings))
     await asyncio.wait_for(fetch_started.wait(), timeout=2.0)
     # Magnet must submit even though fetch_semaphore (concurrency=1) is held by slow_fetch!
     await asyncio.wait_for(magnet_submitted.wait(), timeout=2.0)
@@ -553,7 +553,7 @@ async def test_selective_gzip_middleware_bypass_and_thread_offload(monkeypatch: 
         offload_count += 1
         return await real_to_thread(func, *args, **kwargs)
 
-    monkeypatch.setattr("app.api.middleware.asyncio.to_thread", spy_to_thread)
+    monkeypatch.setattr("app.api.middleware.gzip.asyncio.to_thread", spy_to_thread)
 
     async def make_call(
         content_type: bytes, body: bytes, extra_headers: list[tuple[bytes, bytes]] | None = None
@@ -706,9 +706,12 @@ def test_streaming_controls_and_per_torrent_limits_qb_and_transmission(monkeypat
         assert r_tr.json()["results"][0]["error"] is None
         set_args = [c["arguments"] for c in tr_recorded if c["method"] == "torrent-set"][-1]
         assert set_args["ids"] == [42]
-        assert set_args["seedRatioMode"] == 1 and set_args["seedRatioLimit"] == 1.5
-        assert set_args["seedIdleMode"] == 1 and set_args["seedIdleLimit"] == 90
-        assert set_args["downloadLimited"] is True and set_args["downloadLimit"] == 2000
+        assert set_args["seedRatioMode"] == 1
+        assert set_args["seedRatioLimit"] == 1.5
+        assert set_args["seedIdleMode"] == 1
+        assert set_args["seedIdleLimit"] == 90
+        assert set_args["downloadLimited"] is True
+        assert set_args["downloadLimit"] == 2000
         assert set_args["uploadLimited"] is False
 
         # Best-effort post-add limit failure keeps status="queued" with warning in error
@@ -981,9 +984,9 @@ async def test_qb_maindata_failure_preserves_free_space_on_fallback_and_keeps_pr
     monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: mock_http)
 
     qb_cfg = _qb_cfg()
-    state, _ = _get_or_create_qb_session_state(qb_cfg)
+    state, _ = get_or_create_qb_session_state(qb_cfg)
     state.last_free_space_bytes = 9_876_543
-    _, telemetry = await _list_qb_torrents_with_telemetry(qb_cfg, timeout=5.0)
+    _, telemetry = await list_qb_torrents_with_telemetry(qb_cfg, timeout=5.0)
     assert telemetry["free_space_bytes"] == 9_876_543
 
     # /downloads/clients remains reachable even when maindata fails on cold probe
@@ -1031,58 +1034,58 @@ async def test_transmission_delta_ttl_periodic_resync_and_request_start_clock(
     monkeypatch.setattr("app.services.download_clients.transmission.telemetry.time.monotonic", fake_monotonic)
 
     # 1. Initial poll -> full snapshot at t=1000.0
-    raw1 = await _list_transmission_torrents_json(cfg, timeout=5.0)
+    raw1 = await list_transmission_torrents_json(cfg, timeout=5.0)
     assert len(json.loads(raw1)["torrents"]) == 2
     assert "ids" not in torrent_get_requests[-1]
 
     # 2. Active poll within 45s (t=1030.0) -> uses recently-active delta and reuses cached JSON
     now = 1030.0
-    raw2 = await _list_transmission_torrents_json(cfg, timeout=5.0)
+    raw2 = await list_transmission_torrents_json(cfg, timeout=5.0)
     assert torrent_get_requests[-1].get("ids") == "recently-active"
     assert raw2 is raw1
 
     # 3. Idle gap >= 45s (t=1075.0) while HASH_B was deleted -> forces full snapshot and removes ghost
     live_torrents = [{"id": 1, "hashString": HASH_A, "name": "Alpha", "status": 6, "percentDone": 1.0}]
     now = 1075.0
-    raw3 = await _list_transmission_torrents_json(cfg, timeout=5.0)
+    raw3 = await list_transmission_torrents_json(cfg, timeout=5.0)
     assert "ids" not in torrent_get_requests[-1]
     torrents3 = json.loads(raw3)["torrents"]
     assert [t["info_hash"] for t in torrents3] == [HASH_A]
 
     # 4. Periodic full reconciliation after 300s of consecutive active (<45s) delta polls
-    state = _get_transmission_session_state(cfg)
+    state = get_transmission_session_state(cfg)
     assert state.sync_last_full_at == 1075.0
     for step in range(1, 8):  # 7 * 40s = 280s (t=1355.0) -> still delta
         now = 1075.0 + step * 40.0
-        await _list_transmission_torrents_json(cfg, timeout=5.0)
+        await list_transmission_torrents_json(cfg, timeout=5.0)
         assert torrent_get_requests[-1].get("ids") == "recently-active"
     # t=1375.0 -> 300s since last full snapshot -> triggers one full snapshot and updates sync_last_full_at
     now = 1375.0
-    await _list_transmission_torrents_json(cfg, timeout=5.0)
+    await list_transmission_torrents_json(cfg, timeout=5.0)
     assert "ids" not in torrent_get_requests[-1]
     assert state.sync_last_full_at == 1375.0
 
     # 5. Request-start monotonic accounting: slow RPC (30s) at t=1400.0 records 1400.0, not 1430.0
     rpc_sleep_advance = 30.0
     now = 1400.0
-    await _list_transmission_torrents_json(cfg, timeout=60.0)
+    await list_transmission_torrents_json(cfg, timeout=60.0)
     assert torrent_get_requests[-1].get("ids") == "recently-active"
     assert state.sync_last_updated_at == 1400.0
     # Next poll at t=1445.0 is 45s after 1400.0 (even though only 15s after completion 1430.0) -> full snapshot!
     rpc_sleep_advance = 0.0
     now = 1445.0
-    await _list_transmission_torrents_json(cfg, timeout=5.0)
+    await list_transmission_torrents_json(cfg, timeout=5.0)
     assert "ids" not in torrent_get_requests[-1]
 
 
 @pytest.mark.asyncio
 async def test_transmission_mutations_reset_sync_cache(monkeypatch: pytest.MonkeyPatch) -> None:
-    from app.services.download_clients.schemas import _ValidatedItem
+    from app.services.download_clients.schemas import ValidatedItem
     from app.services.download_clients.transmission.actions import (
-        _transmission_perform_action,
-        _transmission_update_metadata,
+        transmission_perform_action,
+        transmission_update_metadata,
     )
-    from app.services.download_clients.transmission.batch import _send_batch_transmission
+    from app.services.download_clients.transmission.batch import send_batch_transmission
 
     cfg = _tr_cfg()
     torrent_get_requests: list[dict[str, Any]] = []
@@ -1106,30 +1109,30 @@ async def test_transmission_mutations_reset_sync_cache(monkeypatch: pytest.Monke
 
     mock_http = _mock_async_client(handler)
     monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: mock_http)
-    state = _get_transmission_session_state(cfg)
+    state = get_transmission_session_state(cfg)
 
     # Seed initialized sync state, then verify each mutation resets it so next poll is full snapshot.
-    await _list_transmission_torrents_json(cfg, timeout=5.0)
+    await list_transmission_torrents_json(cfg, timeout=5.0)
     assert state.sync_initialized is True
 
-    await _transmission_perform_action(cfg, "pause", [HASH_A], delete_files=False, timeout=5.0)
+    await transmission_perform_action(cfg, "pause", [HASH_A], delete_files=False, timeout=5.0)
     assert state.sync_initialized is False
-    await _list_transmission_torrents_json(cfg, timeout=5.0)
+    await list_transmission_torrents_json(cfg, timeout=5.0)
     assert "ids" not in torrent_get_requests[-1]
 
-    await _transmission_update_metadata(
+    await transmission_update_metadata(
         cfg, [HASH_A], add_tags=None, remove_tags=None, save_path="/downloads", timeout=5.0
     )
     assert state.sync_initialized is False
-    await _list_transmission_torrents_json(cfg, timeout=5.0)
+    await list_transmission_torrents_json(cfg, timeout=5.0)
     assert "ids" not in torrent_get_requests[-1]
 
-    item = _ValidatedItem(
+    item = ValidatedItem(
         index=0, id="i0", title="T0", info_hash=None, magnet_uri=f"magnet:?xt=urn:btih:{HASH_B}", download_url=None
     )
-    await _send_batch_transmission(cfg, [item], tags=[], paused=False, save_path=None, settings=_make_settings())
+    await send_batch_transmission(cfg, [item], tags=[], paused=False, save_path=None, settings=_make_settings())
     assert state.sync_initialized is False
-    await _list_transmission_torrents_json(cfg, timeout=5.0)
+    await list_transmission_torrents_json(cfg, timeout=5.0)
     assert "ids" not in torrent_get_requests[-1]
 
 
@@ -1163,7 +1166,7 @@ async def test_qb_partial_share_limit_updates_preserve_live_sibling_and_group_ba
     monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: mock_http)
 
     # 1. Ratio-only update preserves live seeding_time_limit (240)
-    await _qb_update_metadata(
+    await qb_update_metadata(
         cfg, [HASH_A], category=None, add_tags=None, remove_tags=None, save_path=None, ratio_limit=2.5, timeout=5.0
     )
     assert info_calls == [HASH_A]
@@ -1172,7 +1175,7 @@ async def test_qb_partial_share_limit_updates_preserve_live_sibling_and_group_ba
     # 2. Seeding-time-only explicit -2 reset preserves live ratio_limit (1.5)
     info_calls.clear()
     set_share_calls.clear()
-    await _qb_update_metadata(
+    await qb_update_metadata(
         cfg,
         [HASH_A],
         category=None,
@@ -1188,7 +1191,7 @@ async def test_qb_partial_share_limit_updates_preserve_live_sibling_and_group_ba
     info_calls.clear()
     set_share_calls.clear()
     missing_hash = "c" * 40
-    await _qb_update_metadata(
+    await qb_update_metadata(
         cfg,
         [HASH_A, HASH_B, missing_hash],
         category=None,
@@ -1211,7 +1214,7 @@ async def test_qb_partial_share_limit_updates_preserve_live_sibling_and_group_ba
         set_share_calls.clear()
         info_response = bad_resp
         with pytest.raises(DownloadClientUpstreamError) as exc_info:
-            await _qb_update_metadata(
+            await qb_update_metadata(
                 cfg,
                 [HASH_A],
                 category=None,
@@ -1232,7 +1235,7 @@ async def test_qb_partial_share_limit_updates_preserve_live_sibling_and_group_ba
 
 @pytest.mark.asyncio
 async def test_qb_cold_probe_seeds_sync_state_for_subsequent_torrent_poll(monkeypatch: pytest.MonkeyPatch) -> None:
-    from app.services.download_clients.qbittorrent.probe import _probe_qbittorrent
+    from app.services.download_clients.qbittorrent.probe import probe_qbittorrent
 
     cfg = _qb_cfg()
     rids_requested: list[str] = []
@@ -1272,18 +1275,18 @@ async def test_qb_cold_probe_seeds_sync_state_for_subsequent_torrent_poll(monkey
     mock_http = _mock_async_client(handler)
     monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: mock_http)
 
-    info = await _probe_qbittorrent(cfg, timeout=5.0)
+    info = await probe_qbittorrent(cfg, timeout=5.0)
     assert info.reachable is True
     assert info.free_space_bytes == 55_555_555
 
-    state, _ = _get_or_create_qb_session_state(cfg)
+    state, _ = get_or_create_qb_session_state(cfg)
     assert state.sync_initialized is True
     assert state.sync_rid == 7
     assert state.sync_auth_generation == state.generation
     assert state.last_free_space_bytes == 55_555_555
     assert state.sync_updated_at > 0.0
 
-    torrents, telemetry = await _list_qb_torrents_with_telemetry(cfg, timeout=5.0)
+    torrents, telemetry = await list_qb_torrents_with_telemetry(cfg, timeout=5.0)
     assert rids_requested == ["0", "7"]
     assert len(torrents) == 1
     assert torrents[0]["info_hash"] == HASH_A
@@ -1295,7 +1298,7 @@ async def test_qb_cold_probe_seeds_sync_state_for_subsequent_torrent_poll(monkey
 async def test_qb_concurrent_cold_probe_and_torrent_list_coalesce_single_rid0(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from app.services.download_clients.qbittorrent.probe import _probe_qbittorrent
+    from app.services.download_clients.qbittorrent.probe import probe_qbittorrent
 
     cfg = _qb_cfg()
     maindata_calls = 0
@@ -1330,9 +1333,9 @@ async def test_qb_concurrent_cold_probe_and_torrent_list_coalesce_single_rid0(
     mock_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: mock_http)
 
-    probe_task = asyncio.create_task(_probe_qbittorrent(cfg, timeout=5.0))
+    probe_task = asyncio.create_task(probe_qbittorrent(cfg, timeout=5.0))
     await started.wait()
-    list_task = asyncio.create_task(_list_qb_torrents_with_telemetry(cfg, timeout=5.0))
+    list_task = asyncio.create_task(list_qb_torrents_with_telemetry(cfg, timeout=5.0))
     await asyncio.sleep(0.01)
     release.set()
 
@@ -1348,7 +1351,7 @@ async def test_qb_concurrent_cold_probe_and_torrent_list_coalesce_single_rid0(
 
 @pytest.mark.asyncio
 async def test_qb_cold_probe_offloads_large_sync_decode_via_to_thread(monkeypatch: pytest.MonkeyPatch) -> None:
-    from app.services.download_clients.qbittorrent.probe import _probe_qbittorrent
+    from app.services.download_clients.qbittorrent.probe import probe_qbittorrent
 
     cfg = _qb_cfg()
     large_torrents = {
@@ -1390,7 +1393,7 @@ async def test_qb_cold_probe_offloads_large_sync_decode_via_to_thread(monkeypatc
     mock_http = _mock_async_client(handler)
     monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: mock_http)
 
-    info = await _probe_qbittorrent(cfg, timeout=5.0)
+    info = await probe_qbittorrent(cfg, timeout=5.0)
     assert info.reachable is True
     assert info.free_space_bytes == 88_000_000
     assert "loads" in to_thread_funcs
@@ -1411,7 +1414,7 @@ def _qb_probe_base_response(request: httpx.Request) -> httpx.Response | None:
 async def test_qb_cold_probe_maindata_failure_has_zero_fallback_calls(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from app.services.download_clients.qbittorrent.probe import _probe_qbittorrent
+    from app.services.download_clients.qbittorrent.probe import probe_qbittorrent
 
     cfg = _qb_cfg()
     requested_paths: list[str] = []
@@ -1427,7 +1430,7 @@ async def test_qb_cold_probe_maindata_failure_has_zero_fallback_calls(
     mock_http = _mock_async_client(fail_handler)
     monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: mock_http)
 
-    info = await _probe_qbittorrent(cfg, timeout=5.0)
+    info = await probe_qbittorrent(cfg, timeout=5.0)
     assert info.reachable is True
     assert info.free_space_bytes is None
     assert "/api/v2/torrents/info" not in requested_paths
@@ -1439,7 +1442,7 @@ async def test_qb_cold_probe_maindata_failure_has_zero_fallback_calls(
 async def test_qb_cold_probe_tail_wait_detaches_without_cancelling_list_flight(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from app.services.download_clients.qbittorrent.probe import _probe_qbittorrent
+    from app.services.download_clients.qbittorrent.probe import probe_qbittorrent
 
     cfg = _qb_cfg()
     monkeypatch.setattr("app.services.download_clients.http._TELEMETRY_TAIL_WAIT_SECONDS", 0.03)
@@ -1466,9 +1469,9 @@ async def test_qb_cold_probe_tail_wait_detaches_without_cancelling_list_flight(
     slow_http = httpx.AsyncClient(transport=httpx.MockTransport(slow_handler))
     monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: slow_http)
 
-    list_task = asyncio.create_task(_list_qb_torrents_with_telemetry(cfg, timeout=5.0))
+    list_task = asyncio.create_task(list_qb_torrents_with_telemetry(cfg, timeout=5.0))
     await asyncio.wait_for(sync_started.wait(), timeout=5.0)
-    probe_info = await _probe_qbittorrent(cfg, timeout=5.0)
+    probe_info = await probe_qbittorrent(cfg, timeout=5.0)
     assert probe_info.reachable is True
     assert probe_info.free_space_bytes is None
     assert not list_task.done()

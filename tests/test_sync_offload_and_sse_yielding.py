@@ -30,7 +30,7 @@ from app.services.download_clients.qbittorrent.sync_state import (
     _apply_incremental_sync_delta,
 )
 from app.services.download_clients.qbittorrent.telemetry import _list_qb_torrents_fallback
-from app.services.download_clients.schemas import _ConfiguredClient, _QbSessionState, _TransmissionSessionState
+from app.services.download_clients.schemas import ConfiguredClient, QbSessionState, TransmissionSessionState
 from app.services.download_clients.sync_common import (
     GZIP_OFFLOAD_MIN_BYTES,
     build_torrents_http_payload,
@@ -48,8 +48,8 @@ from app.services.utils import ResultDeduplicator
 AUTH_HEADERS = {"Authorization": "Bearer test-token"}
 
 
-def _qb_cfg() -> _ConfiguredClient:
-    return _ConfiguredClient(
+def _qb_cfg() -> ConfiguredClient:
+    return ConfiguredClient(
         id="qbittorrent",
         type="qbittorrent",
         name="qBittorrent",
@@ -114,7 +114,7 @@ async def test_qb_incremental_sync_delta_offloads_at_threshold_and_stays_inline_
 
     monkeypatch.setattr(asyncio, "to_thread", spy_to_thread)
 
-    state = _QbSessionState()
+    state = QbSessionState()
     small_torrents = dict(_make_qb_raw(i) for i in range(5))
     assert await _apply_incremental_sync_delta(state, {"torrents": small_torrents, "rid": 1}, offload=False) is True
     assert to_thread_calls == 0
@@ -137,8 +137,8 @@ async def test_qb_incremental_sync_delta_inline_vs_offloaded_parity_and_drop() -
     h_drop, raw_drop = _make_qb_raw(2, name="WillDrop")
     h_new, raw_new = _make_qb_raw(3, name="NewOne")
 
-    state_inline = _QbSessionState()
-    state_offload = _QbSessionState()
+    state_inline = QbSessionState()
+    state_offload = QbSessionState()
     init_payload = {"torrents": {h_keep: dict(raw_keep), h_drop: dict(raw_drop)}, "rid": 1}
     assert await _apply_full_sync_snapshot(state_inline, init_payload, offload=False) is True
     assert await _apply_full_sync_snapshot(state_offload, init_payload, offload=False) is True
@@ -177,7 +177,7 @@ async def test_qb_incremental_sync_delta_cancellation_leaves_state_untouched(
     monkeypatch.setattr(asyncio, "to_thread", blocking_to_thread)
 
     h1, raw1 = _make_qb_raw(1)
-    state = _QbSessionState()
+    state = QbSessionState()
     assert await _apply_full_sync_snapshot(state, {"torrents": {h1: raw1}, "rid": 7}, offload=False) is True
     state.sync_cached_json = b'{"cached":true}'
     raw_before = dict(state.sync_raw_torrents)
@@ -213,7 +213,7 @@ async def test_qb_fallback_offloads_large_bytes_and_compact_item_threshold(
     monkeypatch.setattr(asyncio, "to_thread", spy_to_thread)
 
     cfg = _qb_cfg()
-    state = _QbSessionState(authenticated=True, generation=1)
+    state = QbSessionState(authenticated=True, generation=1)
     deadline = time.monotonic() + 5.0
 
     def _make_client(torrents_body: bytes) -> httpx.AsyncClient:
@@ -267,7 +267,7 @@ async def test_tr_delta_offloads_at_threshold_stays_inline_below_and_cancellatio
 
     monkeypatch.setattr(asyncio, "to_thread", spy_to_thread)
 
-    state = _TransmissionSessionState()
+    state = TransmissionSessionState()
     await _apply_tr_full_snapshot(state, [_make_tr_raw(0)], {}, offload=False)
     state.sync_cached_json = b"{}"
     state.sync_cached_etag = '"etag-1"'
@@ -332,7 +332,7 @@ async def test_process_results_queue_yields_cooperatively_on_bursts(
         fake_now += 0.002
         return fake_now
 
-    monkeypatch.setattr("app.api.streaming.time.monotonic", fake_monotonic)
+    monkeypatch.setattr("app.api.streaming.queue.time.monotonic", fake_monotonic)
 
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     for batch_idx in range(10):
@@ -401,7 +401,7 @@ async def test_process_results_queue_preserves_fast_path_and_resets_timer_on_sus
 
     # Constant monotonic clock below threshold -> zero cooperative yields on small buffered burst
     now = 50.0
-    monkeypatch.setattr("app.api.streaming.time.monotonic", lambda: now)
+    monkeypatch.setattr("app.api.streaming.queue.time.monotonic", lambda: now)
 
     queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     for i in range(3):
@@ -461,7 +461,7 @@ async def test_sync_gzip_cache_reuses_and_offloads_large_payload(monkeypatch: py
     monkeypatch.setattr(asyncio, "to_thread", spy_to_thread)
     monkeypatch.setattr(gzip, "compress", spy_gzip_compress)
 
-    state = _QbSessionState()
+    state = QbSessionState()
     large_json = json.dumps({"torrents": [{"name": "x" * 2000} for _ in range(40)]}).encode("utf-8")
     assert len(large_json) >= GZIP_OFFLOAD_MIN_BYTES
     state.sync_cached_json = large_json
@@ -493,7 +493,7 @@ async def test_sync_gzip_cache_reuses_and_offloads_large_payload(monkeypatch: py
 
 
 def test_transmission_sync_cache_invalidation_clears_etag_and_gzip() -> None:
-    state = _TransmissionSessionState(
+    state = TransmissionSessionState(
         sync_cached_client_id="transmission",
         sync_cached_json=b'{"torrents":[]}',
         sync_cached_etag='"abc"',
@@ -561,53 +561,57 @@ def test_download_torrents_endpoint_etag_304_and_cached_gzip_reuse(monkeypatch: 
     monkeypatch.setattr(gzip, "compress", spy_gzip)
 
     mock_client = _mock_async_client(qb_handler)
-    with patch("app.services.download_clients.http.get_download_http_client", return_value=mock_client):
-        with TestClient(app) as client:
-            # 1. First poll with gzip: 200 OK, ETag, Vary, Content-Encoding: gzip
-            r1 = client.get("/downloads/torrents", headers={**AUTH_HEADERS, "Accept-Encoding": "gzip"})
-            assert r1.status_code == 200
-            etag1 = r1.headers.get("etag")
-            assert etag1 is not None and etag1.startswith('"') and etag1.endswith('"')
-            assert "Accept-Encoding" in r1.headers.get("vary", "")
-            assert r1.headers.get("content-encoding") == "gzip"
-            assert r1.json()["torrents"][0]["info_hash"] == h1
-            assert gzip_calls == 1
+    with (
+        patch("app.services.download_clients.http.get_download_http_client", return_value=mock_client),
+        TestClient(app) as client,
+    ):
+        # 1. First poll with gzip: 200 OK, ETag, Vary, Content-Encoding: gzip
+        r1 = client.get("/downloads/torrents", headers={**AUTH_HEADERS, "Accept-Encoding": "gzip"})
+        assert r1.status_code == 200
+        etag1 = r1.headers.get("etag")
+        assert etag1 is not None
+        assert etag1.startswith('"')
+        assert etag1.endswith('"')
+        assert "Accept-Encoding" in r1.headers.get("vary", "")
+        assert r1.headers.get("content-encoding") == "gzip"
+        assert r1.json()["torrents"][0]["info_hash"] == h1
+        assert gzip_calls == 1
 
-            # 2. Second poll (unchanged): reuses pre-compressed gzip cache without calling gzip.compress again
-            r2 = client.get("/downloads/torrents", headers={**AUTH_HEADERS, "Accept-Encoding": "gzip"})
-            assert r2.status_code == 200
-            assert r2.headers.get("etag") == etag1
-            assert r2.headers.get("content-encoding") == "gzip"
-            assert gzip_calls == 1
+        # 2. Second poll (unchanged): reuses pre-compressed gzip cache without calling gzip.compress again
+        r2 = client.get("/downloads/torrents", headers={**AUTH_HEADERS, "Accept-Encoding": "gzip"})
+        assert r2.status_code == 200
+        assert r2.headers.get("etag") == etag1
+        assert r2.headers.get("content-encoding") == "gzip"
+        assert gzip_calls == 1
 
-            # 3. Third poll with matching If-None-Match: 304 Not Modified
-            r3 = client.get(
-                "/downloads/torrents",
-                headers={**AUTH_HEADERS, "Accept-Encoding": "gzip", "If-None-Match": etag1},
-            )
-            assert r3.status_code == 304
-            assert r3.content == b""
-            assert r3.headers.get("etag") == etag1
-            assert "Accept-Encoding" in r3.headers.get("vary", "")
-            assert gzip_calls == 1
+        # 3. Third poll with matching If-None-Match: 304 Not Modified
+        r3 = client.get(
+            "/downloads/torrents",
+            headers={**AUTH_HEADERS, "Accept-Encoding": "gzip", "If-None-Match": etag1},
+        )
+        assert r3.status_code == 304
+        assert r3.content == b""
+        assert r3.headers.get("etag") == etag1
+        assert "Accept-Encoding" in r3.headers.get("vary", "")
+        assert gzip_calls == 1
 
-            # 4. Fourth poll with weak + comma-separated If-None-Match: 304 Not Modified
-            r4 = client.get(
-                "/downloads/torrents",
-                headers={**AUTH_HEADERS, "If-None-Match": f'"stale", W/{etag1}'},
-            )
-            assert r4.status_code == 304
-            assert r4.headers.get("etag") == etag1
+        # 4. Fourth poll with weak + comma-separated If-None-Match: 304 Not Modified
+        r4 = client.get(
+            "/downloads/torrents",
+            headers={**AUTH_HEADERS, "If-None-Match": f'"stale", W/{etag1}'},
+        )
+        assert r4.status_code == 304
+        assert r4.headers.get("etag") == etag1
 
-            # 5. Fifth poll after delta mutation: cache invalidated -> 200 OK with new ETag
-            r5 = client.get(
-                "/downloads/torrents",
-                headers={**AUTH_HEADERS, "Accept-Encoding": "gzip", "If-None-Match": etag1},
-            )
-            assert r5.status_code == 200
-            assert r5.headers.get("etag") != etag1
-            assert r5.json()["torrents"][0]["progress"] == pytest.approx(0.99)
-            assert gzip_calls == 2
+        # 5. Fifth poll after delta mutation: cache invalidated -> 200 OK with new ETag
+        r5 = client.get(
+            "/downloads/torrents",
+            headers={**AUTH_HEADERS, "Accept-Encoding": "gzip", "If-None-Match": etag1},
+        )
+        assert r5.status_code == 200
+        assert r5.headers.get("etag") != etag1
+        assert r5.json()["torrents"][0]["progress"] == pytest.approx(0.99)
+        assert gzip_calls == 2
 
     reset_download_client_state()
 

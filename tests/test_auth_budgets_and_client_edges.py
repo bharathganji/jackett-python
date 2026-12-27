@@ -11,8 +11,8 @@ from fastapi.testclient import TestClient
 
 from app.api import create_app
 from app.config import Settings, reset_settings_cache
-from app.services import auth as auth_module
 from app.services import cache as cache_module
+from app.services.auth import coordination as auth_module
 from app.services.download_clients import (
     DownloadClientConfigError,
     DownloadClientUpstreamError,
@@ -22,11 +22,11 @@ from app.services.download_clients import (
 from app.services.download_clients import http as dc_http
 from app.services.download_clients import mutations as dc_mutations
 from app.services.download_clients.qbittorrent.auth import _qb_ensure_authenticated
-from app.services.download_clients.qbittorrent.batch import _send_batch_qbittorrent
+from app.services.download_clients.qbittorrent.batch import send_batch_qbittorrent
 from app.services.download_clients.qbittorrent.files import (
-    _normalize_qb_torrent_files,
-    _qb_list_torrent_files,
-    _qb_set_torrent_file_priorities,
+    _normalize_qb_torrent_files_dicts,
+    qb_list_torrent_files,
+    qb_set_torrent_file_priorities,
 )
 from app.services.download_clients.qbittorrent.sync_state import (
     _apply_full_sync_snapshot,
@@ -39,34 +39,34 @@ from app.services.download_clients.qbittorrent.sync_state import (
 )
 from app.services.download_clients.qbittorrent.telemetry import (
     _list_qb_torrents_fallback,
-    _list_qb_torrents_json,
-    _list_qb_torrents_with_telemetry,
     _qb_fetch_speed_limit_mode_best_effort,
     _qb_fetch_transfer_info_best_effort,
+    list_qb_torrents_json,
+    list_qb_torrents_with_telemetry,
 )
 from app.services.download_clients.schemas import (
-    _ConfiguredClient,
-    _QbSessionState,
-    _QbSyncFlight,
-    _TransmissionSessionState,
-    _ValidatedItem,
+    ConfiguredClient,
+    QbSessionState,
+    QbSyncFlight,
+    TransmissionSessionState,
+    ValidatedItem,
 )
 from app.services.download_clients.transmission.actions import (
-    _transmission_perform_action,
-    _transmission_set_speed_limit,
+    transmission_perform_action,
+    transmission_set_speed_limit,
 )
-from app.services.download_clients.transmission.batch import _send_batch_transmission
+from app.services.download_clients.transmission.batch import send_batch_transmission
 from app.services.download_clients.transmission.files import (
     _coerce_non_neg_int,
     _map_transmission_file_priority,
-    _normalize_transmission_torrent_files,
-    _transmission_list_torrent_files,
-    _transmission_set_torrent_file_priorities,
+    _normalize_transmission_torrent_files_dicts,
+    transmission_list_torrent_files,
+    transmission_set_torrent_file_priorities,
 )
 from app.services.download_clients.transmission.telemetry import (
-    _list_transmission_torrents_with_telemetry,
     _transmission_fetch_session_telemetry_best_effort,
     _transmission_fetch_stats_best_effort,
+    list_transmission_torrents_with_telemetry,
 )
 from app.services.jackett_client import pool as jc_pool
 from app.services.jackett_client.indexers import _fetch_indexers_with_retries, fetch_indexers_data
@@ -86,7 +86,7 @@ def _tr_cfg(
     url: str = "http://transmission:9091/transmission/rpc",
     username: str = "admin",
     password: str = "secret",
-) -> _ConfiguredClient:
+) -> ConfiguredClient:
     return _base_tr_cfg(url=url, username=username, password=password)
 
 
@@ -132,18 +132,23 @@ async def test_live_cookie_resolution_reuses_refreshed_cookie_across_503_retries
         cookies_seen: list[str] = []
         fresh_503s = 0
 
-        def handler(request: httpx.Request) -> httpx.Response:
+        def handler(
+            request: httpx.Request,
+            *,
+            _cookies_seen: list[str] = cookies_seen,
+            _mode: str = mode,
+        ) -> httpx.Response:
             nonlocal fresh_503s
             cookie_hdr = request.headers.get("Cookie", "")
-            cookies_seen.append(cookie_hdr)
+            _cookies_seen.append(cookie_hdr)
             if "stale-cookie" in cookie_hdr:
                 return httpx.Response(401, text="Unauthorized")
             if fresh_503s < 2:
                 fresh_503s += 1
                 return httpx.Response(503, text="Service Unavailable")
-            if mode == "indexers":
+            if _mode == "indexers":
                 return httpx.Response(200, json=[{"id": "idx1", "configured": True}])
-            if mode == "json_search":
+            if _mode == "json_search":
                 return httpx.Response(200, json={"Results": [{"Title": "Recovered"}]})
             return httpx.Response(
                 200,
@@ -153,7 +158,7 @@ async def test_live_cookie_resolution_reuses_refreshed_cookie_across_503_retries
 
         mock_client = _mock_async_client(handler)
         with patch(
-            "app.services.auth.get_jackett_cookie_cached",
+            "app.services.auth.retry.get_jackett_cookie_cached",
             new_callable=AsyncMock,
             return_value="fresh-cookie",
         ) as mock_refresh:
@@ -213,14 +218,15 @@ async def test_fetch_indexers_with_retries_enforces_total_timeout_budget() -> No
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status_code", [401, 403])
 async def test_fetch_indexers_with_retries_bounds_auth_refresh_to_total_timeout(status_code: int) -> None:
-    from app.services.auth import JackettAuthError, _request_with_auth_retry
+    from app.services.auth import JackettAuthError
+    from app.services.auth.retry import _request_with_auth_retry
 
     async def slow_login(*_args: Any, **_kwargs: Any) -> str | None:
         await asyncio.sleep(10.0)
         return "fresh-cookie"
 
     client = _mock_async_client(lambda _req: httpx.Response(status_code, text="Unauthorized"))
-    with patch("app.services.auth.get_jackett_cookie", new=AsyncMock(side_effect=slow_login)):
+    with patch("app.services.auth.coordination.get_jackett_cookie", new=AsyncMock(side_effect=slow_login)):
         with pytest.raises(JackettAuthError, match="Timed out refreshing Jackett cookie"):
             await asyncio.wait_for(
                 _fetch_indexers_with_retries(
@@ -274,19 +280,21 @@ async def test_probe_bounds_auth_refresh_and_releases_lock(status_code: int) -> 
         return "fresh-cookie"
 
     client = _mock_async_client(lambda _req: httpx.Response(status_code, text="Unauthorized"))
-    with patch("app.services.auth.get_jackett_cookie", new=AsyncMock(side_effect=slow_login)):
-        with pytest.raises(JackettAuthError, match="Timed out refreshing Jackett cookie"):
-            await asyncio.wait_for(
-                test_jackett_indexer("idx_probe_budget", "stale", client=client, settings=settings),
-                timeout=5.0,
-            )
+    with (
+        patch("app.services.auth.coordination.get_jackett_cookie", new=AsyncMock(side_effect=slow_login)),
+        pytest.raises(JackettAuthError, match="Timed out refreshing Jackett cookie"),
+    ):
+        await asyncio.wait_for(
+            test_jackett_indexer("idx_probe_budget", "stale", client=client, settings=settings),
+            timeout=5.0,
+        )
 
     # Lock must be released after timeout failure.
     assert not _get_indexer_test_lock("idx_probe_budget").locked()
 
     # IndexerQueueTimeoutError is mapped to standard timeout tuple.
     with patch(
-        "app.services.jackett_client.probe._post_with_auth_retry",
+        "app.services.jackett_client.probe.post_with_auth_retry",
         new=AsyncMock(side_effect=IndexerQueueTimeoutError("budget exhausted")),
     ):
         ok, _latency, err = await test_jackett_indexer("idx_probe_qto", "ok", client=client, settings=settings)
@@ -301,12 +309,14 @@ async def test_fetch_indexers_data_maps_queue_timeout_to_504() -> None:
     from app.services.auth import IndexerQueueTimeoutError
     from app.services.jackett_client.indexers import fetch_indexers_data
 
-    with patch(
-        "app.services.jackett_client.indexers._fetch_indexers_with_retries",
-        new=AsyncMock(side_effect=IndexerQueueTimeoutError("budget exhausted")),
+    with (
+        patch(
+            "app.services.jackett_client.indexers._fetch_indexers_with_retries",
+            new=AsyncMock(side_effect=IndexerQueueTimeoutError("budget exhausted")),
+        ),
+        pytest.raises(HTTPException) as exc_info,
     ):
-        with pytest.raises(HTTPException) as exc_info:
-            await fetch_indexers_data("cookie-ok")
+        await fetch_indexers_data("cookie-ok")
     assert exc_info.value.status_code == 504
 
 
@@ -318,7 +328,7 @@ async def test_fetch_indexers_data_maps_queue_timeout_to_504() -> None:
 @pytest.mark.asyncio
 async def test_qb_ensure_authenticated_respects_explicit_deadline_under_lock_contention() -> None:
     cfg = _qb_cfg()
-    state = _QbSessionState(authenticated=False)
+    state = QbSessionState(authenticated=False)
     mock_client = _mock_async_client(lambda _req: httpx.Response(200, text="Ok."))
 
     async with state.lock:
@@ -348,7 +358,7 @@ async def test_qb_batch_preflight_timeout_maps_to_batch_deadline_exceeded() -> N
         await asyncio.sleep(0.5)
         return httpx.Response(200, text="v5.0.0")
 
-    item = _ValidatedItem(
+    item = ValidatedItem(
         index=0,
         id="i1",
         title="Item 1",
@@ -360,7 +370,7 @@ async def test_qb_batch_preflight_timeout_maps_to_batch_deadline_exceeded() -> N
         "app.services.download_clients.http._create_download_http_client",
         side_effect=lambda _t: _mock_async_client(slow_handler),
     ):
-        results = await _send_batch_qbittorrent(cfg, [item], None, [], False, None, settings)
+        results = await send_batch_qbittorrent(cfg, [item], None, [], False, None, settings)
 
     assert len(results) == 1
     assert results[0].status == "failed"
@@ -383,12 +393,14 @@ async def test_malformed_http_200_json_raises_upstream_error_across_all_non_prob
         return httpx.Response(200, content=b"<html>not json</html>")
 
     # 1. qBittorrent list files
-    with patch(
-        "app.services.download_clients.http._create_download_http_client",
-        side_effect=lambda _t: _mock_async_client(bad_json_qb),
+    with (
+        patch(
+            "app.services.download_clients.http._create_download_http_client",
+            side_effect=lambda _t: _mock_async_client(bad_json_qb),
+        ),
+        pytest.raises(DownloadClientUpstreamError, match="Invalid torrent files response from qBittorrent"),
     ):
-        with pytest.raises(DownloadClientUpstreamError, match="Invalid torrent files response from qBittorrent"):
-            await _qb_list_torrent_files(qb_cfg, VALID_HASH, timeout=5.0)
+        await qb_list_torrent_files(qb_cfg, VALID_HASH, timeout=5.0)
 
     # 2-7. Transmission list files, set file priorities, speed limit get/set, actions, batch add
     with patch(
@@ -396,17 +408,17 @@ async def test_malformed_http_200_json_raises_upstream_error_across_all_non_prob
         side_effect=lambda _t: _mock_async_client(bad_json_tr),
     ):
         with pytest.raises(DownloadClientUpstreamError, match="Invalid torrent files response from Transmission"):
-            await _transmission_list_torrent_files(tr_cfg, VALID_HASH, timeout=5.0)
+            await transmission_list_torrent_files(tr_cfg, VALID_HASH, timeout=5.0)
         with pytest.raises(DownloadClientUpstreamError, match="Invalid file priority response from Transmission"):
-            await _transmission_set_torrent_file_priorities(tr_cfg, VALID_HASH, [0], 0, timeout=5.0)
+            await transmission_set_torrent_file_priorities(tr_cfg, VALID_HASH, [0], 0, timeout=5.0)
         with pytest.raises(DownloadClientUpstreamError, match="Invalid speed limit response from Transmission"):
-            await _transmission_set_speed_limit(tr_cfg, None, timeout=5.0)
+            await transmission_set_speed_limit(tr_cfg, None, timeout=5.0)
         with pytest.raises(DownloadClientUpstreamError, match="Invalid speed limit update response from Transmission"):
-            await _transmission_set_speed_limit(tr_cfg, True, timeout=5.0)
+            await transmission_set_speed_limit(tr_cfg, True, timeout=5.0)
         with pytest.raises(DownloadClientUpstreamError, match="Invalid pause action response from Transmission"):
-            await _transmission_perform_action(tr_cfg, "pause", [VALID_HASH], False, timeout=5.0)
+            await transmission_perform_action(tr_cfg, "pause", [VALID_HASH], False, timeout=5.0)
 
-        item = _ValidatedItem(
+        item = ValidatedItem(
             index=0,
             id="i1",
             title="BadJSON",
@@ -414,7 +426,7 @@ async def test_malformed_http_200_json_raises_upstream_error_across_all_non_prob
             download_url=None,
             info_hash=VALID_HASH,
         )
-        batch_res = await _send_batch_transmission(tr_cfg, [item], [], False, None, Settings())
+        batch_res = await send_batch_transmission(tr_cfg, [item], [], False, None, Settings())
         assert batch_res[0].status == "failed"
         assert batch_res[0].error == "Invalid torrent submission response from Transmission"
 
@@ -496,8 +508,8 @@ async def test_shutdown_hooks_cancel_in_flight_auth_and_sync_tasks_and_clear_loc
             raise
 
     cfg = _qb_cfg()
-    state, _ = dc_http._get_or_create_qb_session_state(cfg)
-    state.sync_flight = _QbSyncFlight(task=asyncio.create_task(slow_sync()), waiters=1)
+    state, _ = dc_http.get_or_create_qb_session_state(cfg)
+    state.sync_flight = QbSyncFlight(task=asyncio.create_task(slow_sync()), waiters=1)
     await sync_started.wait()
     await dc_http.close_download_http_client()
     assert sync_cancelled is True
@@ -517,13 +529,13 @@ async def test_shutdown_hooks_cancel_in_flight_auth_and_sync_tasks_and_clear_loc
             switch_cancelled = True
             raise
 
-    state2, _ = dc_http._get_or_create_qb_session_state(cfg)
+    state2, _ = dc_http.get_or_create_qb_session_state(cfg)
     old_task = asyncio.create_task(slow_sync_2())
-    state2.sync_flight = _QbSyncFlight(task=old_task, waiters=1)
+    state2.sync_flight = QbSyncFlight(task=old_task, waiters=1)
     await switch_started.wait()
 
     new_cfg = _qb_cfg(password="rotated-secret")
-    new_state, switched = dc_http._get_or_create_qb_session_state(new_cfg)
+    new_state, switched = dc_http.get_or_create_qb_session_state(new_cfg)
     assert switched is True
     assert new_state is not state2
     await asyncio.gather(old_task, return_exceptions=True)
@@ -576,8 +588,8 @@ async def test_download_mutations_uncovered_branches() -> None:
 
 @pytest.mark.asyncio
 async def test_qbittorrent_files_all_edge_branches() -> None:
-    # _normalize_qb_torrent_files edge cases: non-dict entry, bad index/size/progress/priority
-    normalized = _normalize_qb_torrent_files(
+    # _normalize_qb_torrent_files_dicts edge cases: non-dict entry, bad index/size/progress/priority
+    normalized = _normalize_qb_torrent_files_dicts(
         [
             "not-a-dict",
             {"index": True, "name": "a.mkv", "size": True, "progress": True, "priority": True},
@@ -585,13 +597,13 @@ async def test_qbittorrent_files_all_edge_branches() -> None:
             {"index": 2, "name": "b.mkv", "size": 500, "progress": -1.0, "priority": 7},
         ]
     )
-    assert [f.index for f in normalized] == [-5, 1, 2]
-    assert normalized[0].path == ""
-    assert normalized[0].progress == 1.0
-    assert normalized[1].size == 0
-    assert normalized[1].progress == 0.0
-    assert normalized[1].priority == 1
-    assert normalized[2].priority == 7
+    assert [f["index"] for f in normalized] == [-5, 1, 2]
+    assert normalized[0]["path"] == ""
+    assert normalized[0]["progress"] == 1.0
+    assert normalized[1]["size"] == 0
+    assert normalized[1]["progress"] == 0.0
+    assert normalized[1]["priority"] == 1
+    assert normalized[2]["priority"] == 7
 
     cfg = _qb_cfg()
 
@@ -601,9 +613,9 @@ async def test_qbittorrent_files_all_edge_branches() -> None:
         side_effect=lambda _t: _mock_async_client(lambda _r: httpx.Response(403, text="Fails.")),
     ):
         with pytest.raises(DownloadClientUpstreamError, match="authenticate"):
-            await _qb_list_torrent_files(cfg, VALID_HASH, timeout=5.0)
+            await qb_list_torrent_files(cfg, VALID_HASH, timeout=5.0)
         with pytest.raises(DownloadClientUpstreamError, match="authenticate"):
-            await _qb_set_torrent_file_priorities(cfg, VALID_HASH, [0], 1, timeout=5.0)
+            await qb_set_torrent_file_priorities(cfg, VALID_HASH, [0], 1, timeout=5.0)
 
     # HTTP 404, 500, non-list JSON for list_files; 404, 409, 500 for set_priorities
     status_seq = [404, 500, 200, 404, 409, 500]
@@ -624,17 +636,17 @@ async def test_qbittorrent_files_all_edge_branches() -> None:
         side_effect=lambda _t: _mock_async_client(status_handler),
     ):
         with pytest.raises(DownloadClientUpstreamError, match="not found"):
-            await _qb_list_torrent_files(cfg, VALID_HASH, timeout=5.0)
+            await qb_list_torrent_files(cfg, VALID_HASH, timeout=5.0)
         with pytest.raises(DownloadClientUpstreamError, match="HTTP 500"):
-            await _qb_list_torrent_files(cfg, VALID_HASH, timeout=5.0)
+            await qb_list_torrent_files(cfg, VALID_HASH, timeout=5.0)
         with pytest.raises(DownloadClientUpstreamError, match="Invalid torrent files"):
-            await _qb_list_torrent_files(cfg, VALID_HASH, timeout=5.0)
+            await qb_list_torrent_files(cfg, VALID_HASH, timeout=5.0)
         with pytest.raises(DownloadClientUpstreamError, match="not found"):
-            await _qb_set_torrent_file_priorities(cfg, VALID_HASH, [0], 1, timeout=5.0)
+            await qb_set_torrent_file_priorities(cfg, VALID_HASH, [0], 1, timeout=5.0)
         with pytest.raises(DownloadClientUpstreamError, match="HTTP 409"):
-            await _qb_set_torrent_file_priorities(cfg, VALID_HASH, [0], 1, timeout=5.0)
+            await qb_set_torrent_file_priorities(cfg, VALID_HASH, [0], 1, timeout=5.0)
         with pytest.raises(DownloadClientUpstreamError, match="HTTP 500"):
-            await _qb_set_torrent_file_priorities(cfg, VALID_HASH, [0], 1, timeout=5.0)
+            await qb_set_torrent_file_priorities(cfg, VALID_HASH, [0], 1, timeout=5.0)
 
 
 @pytest.mark.asyncio
@@ -644,9 +656,10 @@ async def test_transmission_files_all_edge_branches() -> None:
     assert _coerce_non_neg_int(-5) == 0
     assert _map_transmission_file_priority("not-a-dict") == 1
     assert _map_transmission_file_priority({"wanted": True, "priority": 0}) == 1
-    assert _normalize_transmission_torrent_files({"files": "bad"}) == []
-    norm = _normalize_transmission_torrent_files({"files": ["not-a-dict", {"name": "a.mkv", "length": 0}]})
-    assert len(norm) == 1 and norm[0].progress == 1.0
+    assert _normalize_transmission_torrent_files_dicts({"files": "bad"}) == []
+    norm = _normalize_transmission_torrent_files_dicts({"files": ["not-a-dict", {"name": "a.mkv", "length": 0}]})
+    assert len(norm) == 1
+    assert norm[0]["progress"] == 1.0
 
     cfg = _tr_cfg()
     responses = [
@@ -672,17 +685,17 @@ async def test_transmission_files_all_edge_branches() -> None:
         side_effect=lambda _t: _mock_async_client(tr_handler),
     ):
         with pytest.raises(DownloadClientUpstreamError, match="HTTP 500"):
-            await _transmission_list_torrent_files(cfg, VALID_HASH, timeout=5.0)
+            await transmission_list_torrent_files(cfg, VALID_HASH, timeout=5.0)
         with pytest.raises(DownloadClientUpstreamError, match="rejected"):
-            await _transmission_list_torrent_files(cfg, VALID_HASH, timeout=5.0)
+            await transmission_list_torrent_files(cfg, VALID_HASH, timeout=5.0)
         with pytest.raises(DownloadClientUpstreamError, match="not found"):
-            await _transmission_list_torrent_files(cfg, VALID_HASH, timeout=5.0)
+            await transmission_list_torrent_files(cfg, VALID_HASH, timeout=5.0)
         # Priority >= 6 branch (priority-high)
-        await _transmission_set_torrent_file_priorities(cfg, VALID_HASH, [0], 6, timeout=5.0)
+        await transmission_set_torrent_file_priorities(cfg, VALID_HASH, [0], 6, timeout=5.0)
         with pytest.raises(DownloadClientUpstreamError, match="HTTP 500"):
-            await _transmission_set_torrent_file_priorities(cfg, VALID_HASH, [0], 1, timeout=5.0)
+            await transmission_set_torrent_file_priorities(cfg, VALID_HASH, [0], 1, timeout=5.0)
         with pytest.raises(DownloadClientUpstreamError, match="rejected"):
-            await _transmission_set_torrent_file_priorities(cfg, VALID_HASH, [0], 1, timeout=5.0)
+            await transmission_set_torrent_file_priorities(cfg, VALID_HASH, [0], 1, timeout=5.0)
 
 
 @pytest.mark.asyncio
@@ -690,17 +703,19 @@ async def test_qb_sync_state_edge_branches_and_large_offload() -> None:
     tel_empty = _extract_telemetry_from_server_state("not-a-dict")
     assert tel_empty == {}
     raw_map, norm_map = _build_full_sync_maps({"h1": "not-a-dict", "h2": {"name": "ok", "state": "downloading"}})
-    assert "h1" not in raw_map and "h2" in norm_map
+    assert "h1" not in raw_map
+    assert "h2" in norm_map
 
     assert await _decode_sync_payload(httpx.Response(500, content=b"{}")) is None
     assert await _decode_sync_payload(httpx.Response(200, content=b"not-json")) is None
     big_json = json.dumps({"rid": 1, "pad": "x" * 70000}).encode("utf-8")
     decoded_big = await _decode_sync_payload(httpx.Response(200, content=big_json))
-    assert decoded_big is not None and decoded_big["rid"] == 1
+    assert decoded_big is not None
+    assert decoded_big["rid"] == 1
     assert _valid_rid(True) is None
     assert _valid_rid(-1) is None
 
-    state = _QbSessionState()
+    state = QbSessionState()
     assert await _apply_full_sync_snapshot(state, {"torrents": "bad"}, offload=False) is False
     assert await _apply_full_sync_snapshot(state, {"torrents": {}, "rid": 1}, offload=True) is True
     assert await _apply_incremental_sync_delta(state, {"torrents": "bad"}) is False
@@ -717,7 +732,7 @@ async def test_qb_sync_state_edge_branches_and_large_offload() -> None:
 @pytest.mark.asyncio
 async def test_qb_telemetry_best_effort_and_fallback_list_branches() -> None:
     cfg = _qb_cfg()
-    state_t = _QbSessionState(authenticated=True, generation=1)
+    state_t = QbSessionState(authenticated=True, generation=1)
     deadline = time.monotonic() + 5.0
 
     c_ok = _mock_async_client(
@@ -762,7 +777,8 @@ async def test_qb_telemetry_best_effort_and_fallback_list_branches() -> None:
         return httpx.Response(200, text="0")
 
     torrents_fb, tel_fb = await _list_qb_torrents_fallback(_mock_async_client(fb_ok), cfg, state_t, 5.0, deadline)
-    assert len(torrents_fb) == 1 and tel_fb["download_speed"] == 10
+    assert len(torrents_fb) == 1
+    assert tel_fb["download_speed"] == 10
 
     large_list = [{"hash": VALID_HASH, "name": "X" * 70000, "state": "downloading"}]
     c_large = _mock_async_client(
@@ -806,7 +822,7 @@ async def test_qb_sync_fallback_delta_recovery_and_auth_failure() -> None:
         "app.services.download_clients.http._create_download_http_client",
         side_effect=lambda _t: _mock_async_client(sync_fallback_handler),
     ):
-        raw_json = await _list_qb_torrents_json(cfg, timeout=5.0)
+        raw_json = await list_qb_torrents_json(cfg, timeout=5.0)
         parsed = json.loads(raw_json)
         assert parsed["torrents"][0]["name"] == "ViaFallback"
 
@@ -831,23 +847,25 @@ async def test_qb_sync_fallback_delta_recovery_and_auth_failure() -> None:
         "app.services.download_clients.http._create_download_http_client",
         side_effect=lambda _t: _mock_async_client(delta_fail_handler),
     ):
-        await _list_qb_torrents_with_telemetry(cfg, timeout=5.0)
-        await _list_qb_torrents_with_telemetry(cfg, timeout=5.0)
+        await list_qb_torrents_with_telemetry(cfg, timeout=5.0)
+        await list_qb_torrents_with_telemetry(cfg, timeout=5.0)
         assert sync_step == 3
 
     reset_download_client_state()
-    with patch(
-        "app.services.download_clients.http._create_download_http_client",
-        side_effect=lambda _t: _mock_async_client(lambda _r: httpx.Response(403, text="Fails.")),
+    with (
+        patch(
+            "app.services.download_clients.http._create_download_http_client",
+            side_effect=lambda _t: _mock_async_client(lambda _r: httpx.Response(403, text="Fails.")),
+        ),
+        pytest.raises(DownloadClientUpstreamError, match="authenticate"),
     ):
-        with pytest.raises(DownloadClientUpstreamError, match="authenticate"):
-            await _list_qb_torrents_with_telemetry(cfg, timeout=5.0)
+        await list_qb_torrents_with_telemetry(cfg, timeout=5.0)
 
 
 @pytest.mark.asyncio
 async def test_transmission_telemetry_all_branches() -> None:
     cfg = _tr_cfg()
-    state = _TransmissionSessionState(session_id="sid")
+    state = TransmissionSessionState(session_id="sid")
     deadline = time.monotonic() + 5.0
 
     # Best-effort stats & session telemetry: success, non-200, non-success, non-dict args, exception
@@ -914,7 +932,7 @@ async def test_transmission_telemetry_all_branches() -> None:
         None,
     )
 
-    # Full _list_transmission_torrents_with_telemetry: success + error branches
+    # Full list_transmission_torrents_with_telemetry: success + error branches
     with patch(
         "app.services.download_clients.http._create_download_http_client",
         side_effect=lambda _t: _mock_async_client(
@@ -925,7 +943,7 @@ async def test_transmission_telemetry_all_branches() -> None:
             )
         ),
     ):
-        torrents, tel = await _list_transmission_torrents_with_telemetry(cfg, timeout=5.0)
+        torrents, tel = await list_transmission_torrents_with_telemetry(cfg, timeout=5.0)
         assert len(torrents) == 1
         assert tel["download_speed"] == 1234
         assert tel["alt_speed_enabled"] is True
@@ -938,15 +956,17 @@ async def test_transmission_telemetry_all_branches() -> None:
         (httpx.Response(200, json={"result": "success", "arguments": {"torrents": "bad"}}), "Invalid torrent list"),
     ):
         reset_download_client_state()
-        with patch(
-            "app.services.download_clients.http._create_download_http_client",
-            side_effect=lambda _t, resp=err_resp: _mock_async_client(
-                lambda r, inner=resp: (
-                    httpx.Response(409, headers={"X-Transmission-Session-Id": "sid"})
-                    if r.headers.get("X-Transmission-Session-Id") != "sid"
-                    else inner
-                )
+        with (
+            patch(
+                "app.services.download_clients.http._create_download_http_client",
+                side_effect=lambda _t, resp=err_resp: _mock_async_client(
+                    lambda r, inner=resp: (
+                        httpx.Response(409, headers={"X-Transmission-Session-Id": "sid"})
+                        if r.headers.get("X-Transmission-Session-Id") != "sid"
+                        else inner
+                    )
+                ),
             ),
+            pytest.raises(DownloadClientUpstreamError, match=match_pat),
         ):
-            with pytest.raises(DownloadClientUpstreamError, match=match_pat):
-                await _list_transmission_torrents_with_telemetry(cfg, timeout=5.0)
+            await list_transmission_torrents_with_telemetry(cfg, timeout=5.0)

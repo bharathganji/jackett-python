@@ -6,15 +6,13 @@ import httpx
 
 from app.config import Settings
 from app.services.download_clients.http import (
-    _acquire_download_http_client,
-    _failed_item,
-    _get_qb_session_state,
-    _remaining_budget,
+    acquire_download_http_client,
+    failed_item,
+    get_qb_session_state,
+    remaining_budget,
 )
 from app.services.download_clients.qbittorrent.auth import _qb_ensure_authenticated
 from app.services.download_clients.qbittorrent.batch_helpers import (
-    _QB_FILE_PRIO_RETRY_DELAYS,
-    _QB_HASH_CHUNK_SIZE,
     _mark_duplicates_and_claim,
     _partition_ready_and_fetch_items,
     _partition_upfront_qb_items,
@@ -26,20 +24,20 @@ from app.services.download_clients.qbittorrent.batch_submit import (
     _preflight_unauthed_qb_reachability,
     _qb_post_add,
     _QbBatchRunState,
-    _QbHashCheckCoalescer,
     _submit_prepared_groups,
     _submit_prepared_qb_item,
 )
+from app.services.download_clients.qbittorrent.hash_coalescer import _QbHashCheckCoalescer
 from app.services.download_clients.qbittorrent.payload import (
     _prepare_ready_magnet_item,
     _prepare_single_qb_item,
     _PreparedQbItem,
 )
 from app.services.download_clients.schemas import (
+    ConfiguredClient,
     DownloadItemResult,
-    _ConfiguredClient,
-    _QbSessionState,
-    _ValidatedItem,
+    QbSessionState,
+    ValidatedItem,
 )
 
 logger = logging.getLogger(__name__)
@@ -47,15 +45,11 @@ logger = logging.getLogger(__name__)
 _QB_WARM_SYNC_FRESHNESS_SECONDS = 5.0
 
 __all__ = [
-    "_QB_FILE_PRIO_RETRY_DELAYS",
-    "_QB_HASH_CHUNK_SIZE",
-    "_qb_fetch_existing_hashes_best_effort",
-    "_qb_post_add",
-    "_send_batch_qbittorrent",
+    "send_batch_qbittorrent",
 ]
 
 
-def _has_fresh_qb_sync_state(state: _QbSessionState) -> bool:
+def _has_fresh_qb_sync_state(state: QbSessionState) -> bool:
     return (
         state.sync_initialized
         and state.sync_auth_generation == state.generation
@@ -79,7 +73,7 @@ async def _ensure_pipelined_hash_checked(
         await asyncio.shield(fut)
         return
     run.checked_hashes.add(resolved_hash)
-    check_timeout = _remaining_budget(run.deadline, run.settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
+    check_timeout = remaining_budget(run.deadline, run.settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
     if check_timeout is not None and not run.abort_event.is_set():
         found = await _qb_fetch_existing_hashes_best_effort(
             run.client,
@@ -169,7 +163,7 @@ def _register_prepared_for_coalescer(
 
 async def _pipeline_fetch_items(
     run: _QbBatchRunState,
-    fetch_items: list[_ValidatedItem],
+    fetch_items: list[ValidatedItem],
     category: str | None,
     tags: list[str],
     paused: bool,
@@ -190,7 +184,7 @@ async def _pipeline_fetch_items(
         coalescer = _QbHashCheckCoalescer(run, active_fetchers=len(fetch_items))
         run.hash_coalescer = coalescer
 
-    async def _run_single(item: _ValidatedItem) -> DownloadItemResult:
+    async def _run_single(item: ValidatedItem) -> DownloadItemResult:
         decremented = False
         try:
             prepared = await _prepare_single_qb_item(
@@ -225,9 +219,9 @@ async def _pipeline_fetch_items(
             await coalescer.aclose()
 
 
-async def _send_batch_qbittorrent(
-    cfg: _ConfiguredClient,
-    items: list[_ValidatedItem],
+async def send_batch_qbittorrent(
+    cfg: ConfiguredClient,
+    items: list[ValidatedItem],
     category: str | None,
     tags: list[str],
     paused: bool,
@@ -241,15 +235,15 @@ async def _send_batch_qbittorrent(
     abort_event = asyncio.Event()
 
     try:
-        async with _acquire_download_http_client(
+        async with acquire_download_http_client(
             settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS, client_type="qbittorrent"
         ) as client:
-            state = _get_qb_session_state(cfg, client)
-            auth_timeout = _remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
+            state = get_qb_session_state(cfg, client)
+            auth_timeout = remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
             if auth_timeout is None:
-                return [_failed_item(item, "Batch download deadline exceeded") for item in items]
+                return [failed_item(item, "Batch download deadline exceeded") for item in items]
             if not await _qb_ensure_authenticated(client, cfg, state, auth_timeout, deadline=deadline):
-                return [_failed_item(item, "Failed to authenticate with qBittorrent") for item in items]
+                return [failed_item(item, "Failed to authenticate with qBittorrent") for item in items]
 
             upfront_hashes = {item.info_hash for item in items if item.info_hash}
             warm_sync_fresh = _has_fresh_qb_sync_state(state)
@@ -260,7 +254,7 @@ async def _send_batch_qbittorrent(
                     if isinstance(torrent_hash, str) and torrent_hash.strip()
                 }
             else:
-                info_timeout = _remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
+                info_timeout = remaining_budget(deadline, settings.DOWNLOAD_CLIENT_TIMEOUT_SECONDS)
                 existing_hashes = (
                     await _qb_fetch_existing_hashes_best_effort(
                         client, cfg, state, info_timeout, upfront_hashes, concurrency=concurrency, deadline=deadline
@@ -327,7 +321,7 @@ async def _send_batch_qbittorrent(
             await _flush_batched_resumes(run, results_by_index)
             return [results_by_index[item.index] for item in items]
     except (TimeoutError, httpx.TimeoutException):
-        return [_failed_item(item, "Batch download deadline exceeded") for item in items]
+        return [failed_item(item, "Batch download deadline exceeded") for item in items]
     except Exception as exc:  # noqa: BLE001
         logger.warning("qBittorrent batch connection failed (%s)", type(exc).__name__)
-        return [_failed_item(item, "Failed to connect to qBittorrent") for item in items]
+        return [failed_item(item, "Failed to connect to qBittorrent") for item in items]

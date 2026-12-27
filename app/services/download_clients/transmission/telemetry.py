@@ -5,14 +5,14 @@ from typing import Any
 import httpx
 
 from app.services.download_clients.http import (
-    _acquire_download_http_client,
-    _get_transmission_session_state,
-    _run_primary_with_telemetry,
+    acquire_download_http_client,
+    get_transmission_session_state,
+    run_primary_with_telemetry,
 )
 from app.services.download_clients.schemas import (
+    ConfiguredClient,
     DownloadClientUpstreamError,
-    _ConfiguredClient,
-    _TransmissionSessionState,
+    TransmissionSessionState,
 )
 from app.services.download_clients.sync_common import (
     CachedTorrentsPayload,
@@ -41,16 +41,16 @@ from app.services.download_helpers import (
 )
 
 __all__ = [
-    "_list_transmission_torrents_json",
-    "_list_transmission_torrents_payload",
-    "_list_transmission_torrents_with_telemetry",
+    "list_transmission_torrents_json",
+    "list_transmission_torrents_payload",
+    "list_transmission_torrents_with_telemetry",
 ]
 
 
 async def _transmission_fetch_stats_best_effort(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _TransmissionSessionState,
+    cfg: ConfiguredClient,
+    state: TransmissionSessionState,
     timeout: float,
     *,
     deadline: float | None = None,
@@ -82,8 +82,8 @@ async def _transmission_fetch_stats_best_effort(
 
 async def _transmission_fetch_session_telemetry_best_effort(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _TransmissionSessionState,
+    cfg: ConfiguredClient,
+    state: TransmissionSessionState,
     timeout: float,
     *,
     deadline: float | None = None,
@@ -115,8 +115,8 @@ async def _transmission_fetch_session_telemetry_best_effort(
 
 async def _transmission_fetch_and_cache_session_telemetry(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _TransmissionSessionState,
+    cfg: ConfiguredClient,
+    state: TransmissionSessionState,
     timeout: float,
     *,
     deadline: float | None = None,
@@ -132,7 +132,7 @@ async def _transmission_fetch_and_cache_session_telemetry(
 
 
 async def _decode_and_apply_tr_full_snapshot(
-    state: _TransmissionSessionState,
+    state: TransmissionSessionState,
     response: httpx.Response,
     telemetry: dict[str, Any],
     *,
@@ -153,8 +153,8 @@ async def _decode_and_apply_tr_full_snapshot(
 
 async def _fetch_tr_full_snapshot(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _TransmissionSessionState,
+    cfg: ConfiguredClient,
+    state: TransmissionSessionState,
     timeout: float,
     deadline: float,
     telemetry: dict[str, Any],
@@ -174,7 +174,7 @@ async def _fetch_tr_full_snapshot(
 
 async def _try_apply_tr_delta_response(
     response: httpx.Response,
-    state: _TransmissionSessionState,
+    state: TransmissionSessionState,
     session_id_before: str | None,
     sync_gen_before: int,
     telemetry: dict[str, Any],
@@ -209,15 +209,15 @@ async def _try_apply_tr_delta_response(
 
 
 async def _execute_transmission_sync_flight(
-    cfg: _ConfiguredClient,
-    state: _TransmissionSessionState,
+    cfg: ConfiguredClient,
+    state: TransmissionSessionState,
     timeout: float,
     *,
     encode_json: bool,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], bytes | None]:
     poll_started_at = time.monotonic()
     deadline = poll_started_at + timeout
-    async with _acquire_download_http_client(timeout, client_type="transmission") as client:
+    async with acquire_download_http_client(timeout, client_type="transmission") as client:
         if state.sync_initialized and _should_force_tr_full_sync(state, poll_started_at):
             state.reset_sync_cache()
 
@@ -237,7 +237,7 @@ async def _execute_transmission_sync_flight(
                 )
             )
 
-        response, telemetry_vals = await _run_primary_with_telemetry(
+        response, telemetry_vals = await run_primary_with_telemetry(
             _transmission_rpc_call_shared(
                 client,
                 cfg,
@@ -288,12 +288,12 @@ async def _execute_transmission_sync_flight(
 
 
 async def _run_transmission_sync_singleflight(
-    cfg: _ConfiguredClient,
+    cfg: ConfiguredClient,
     timeout: float,
     *,
     encode_json: bool,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], bytes | None]:
-    state = _get_transmission_session_state(cfg)
+    state = get_transmission_session_state(cfg)
     return await run_sync_singleflight(
         state,
         lambda: _execute_transmission_sync_flight(cfg, state, timeout, encode_json=encode_json),
@@ -301,16 +301,16 @@ async def _run_transmission_sync_singleflight(
     )
 
 
-async def _list_transmission_torrents_with_telemetry(
-    cfg: _ConfiguredClient,
+async def list_transmission_torrents_with_telemetry(
+    cfg: ConfiguredClient,
     timeout: float,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     torrents, telemetry, _ = await _run_transmission_sync_singleflight(cfg, timeout, encode_json=False)
     return torrents, telemetry
 
 
-async def _list_transmission_torrents_json(
-    cfg: _ConfiguredClient,
+async def list_transmission_torrents_json(
+    cfg: ConfiguredClient,
     timeout: float,
 ) -> bytes:
     torrents, telemetry, encoded = await _run_transmission_sync_singleflight(cfg, timeout, encode_json=True)
@@ -324,13 +324,13 @@ async def _list_transmission_torrents_json(
     )
 
 
-async def _list_transmission_torrents_payload(
-    cfg: _ConfiguredClient,
+async def list_transmission_torrents_payload(
+    cfg: ConfiguredClient,
     timeout: float,
     **http_kwargs: Any,
 ) -> CachedTorrentsPayload:
     flight_result = await _run_transmission_sync_singleflight(cfg, timeout, encode_json=True)
-    state = _get_transmission_session_state(cfg)
+    state = get_transmission_session_state(cfg)
     return await finalize_torrents_http_payload(
         state, cfg.id, flight_result, encoder=_encode_tr_torrents_response_json, **http_kwargs
     )

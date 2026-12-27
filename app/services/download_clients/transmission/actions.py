@@ -5,40 +5,39 @@ from typing import Any
 import httpx
 
 from app.services.download_clients.http import (
-    _acquire_download_http_client,
-    _acquire_lock_with_deadline,
-    _cancel_and_await_tasks,
-    _decode_json_response,
-    _get_transmission_session_state,
+    acquire_download_http_client,
+    acquire_lock_with_deadline,
+    cancel_and_await_tasks,
+    decode_json_response,
+    get_transmission_session_state,
 )
 from app.services.download_clients.schemas import (
+    ConfiguredClient,
     DownloadClientUpstreamError,
     DownloadItemValidationError,
     TorrentAction,
-    _ConfiguredClient,
-    _TransmissionSessionState,
+    TransmissionSessionState,
 )
 from app.services.download_clients.transmission.limits import _build_transmission_limit_arguments
 from app.services.download_clients.transmission.probe import _transmission_supports_labels
 from app.services.download_clients.transmission.rpc import _transmission_rpc_call_shared
 
 __all__ = [
-    "_build_transmission_limit_arguments",
-    "_transmission_perform_action",
-    "_transmission_set_speed_limit",
-    "_transmission_update_metadata",
+    "transmission_perform_action",
+    "transmission_set_speed_limit",
+    "transmission_update_metadata",
 ]
 
 
-async def _transmission_set_speed_limit(
-    cfg: _ConfiguredClient,
+async def transmission_set_speed_limit(
+    cfg: ConfiguredClient,
     alt_speed_enabled: bool | None,
     timeout: float,
 ) -> bool:
     deadline = time.monotonic() + timeout
-    async with _acquire_download_http_client(timeout, client_type="transmission") as client:
-        state = _get_transmission_session_state(cfg)
-        async with _acquire_lock_with_deadline(state.speed_limit_lock, deadline, timeout):
+    async with acquire_download_http_client(timeout, client_type="transmission") as client:
+        state = get_transmission_session_state(cfg)
+        async with acquire_lock_with_deadline(state.speed_limit_lock, deadline, timeout):
             target_enabled = alt_speed_enabled
             if target_enabled is None:
                 get_resp = await _transmission_rpc_call_shared(
@@ -54,7 +53,7 @@ async def _transmission_set_speed_limit(
                         f"Transmission returned HTTP {get_resp.status_code} while reading speed limit",
                         status_code=502,
                     )
-                get_body = _decode_json_response(get_resp, "Invalid speed limit response from Transmission")
+                get_body = decode_json_response(get_resp, "Invalid speed limit response from Transmission")
                 if not isinstance(get_body, dict) or get_body.get("result") != "success":
                     raise DownloadClientUpstreamError("Transmission rejected session-get request", status_code=502)
                 raw_current = get_body.get("arguments", {}).get("alt-speed-enabled")
@@ -77,7 +76,7 @@ async def _transmission_set_speed_limit(
                     f"Transmission returned HTTP {set_resp.status_code} while setting speed limit",
                     status_code=502,
                 )
-            set_body = _decode_json_response(set_resp, "Invalid speed limit update response from Transmission")
+            set_body = decode_json_response(set_resp, "Invalid speed limit update response from Transmission")
             if not isinstance(set_body, dict) or set_body.get("result") != "success":
                 raise DownloadClientUpstreamError("Transmission rejected session-set request", status_code=502)
             state.invalidate_session_telemetry()
@@ -95,9 +94,9 @@ _TRANSMISSION_SIMPLE_ACTION_METHODS: dict[str, str] = {
 
 async def _transmission_rpc_expect_success(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
+    cfg: ConfiguredClient,
     payload: dict[str, Any],
-    state: _TransmissionSessionState,
+    state: TransmissionSessionState,
     action_label: str,
     timeout: float,
     deadline: float,
@@ -108,14 +107,14 @@ async def _transmission_rpc_expect_success(
             f"Transmission returned HTTP {response.status_code} for {action_label}",
             status_code=502,
         )
-    body = _decode_json_response(response, f"Invalid {action_label} response from Transmission")
+    body = decode_json_response(response, f"Invalid {action_label} response from Transmission")
     if not isinstance(body, dict) or body.get("result") != "success":
         raise DownloadClientUpstreamError(f"Transmission rejected {action_label}", status_code=502)
     return body
 
 
-async def _transmission_perform_action(
-    cfg: _ConfiguredClient,
+async def transmission_perform_action(
+    cfg: ConfiguredClient,
     action: TorrentAction,
     hashes: list[str],
     delete_files: bool,
@@ -135,8 +134,8 @@ async def _transmission_perform_action(
     else:
         payload = {"method": "torrent-remove", "arguments": {"ids": hashes, "delete-local-data": delete_files}}
 
-    async with _acquire_download_http_client(timeout, client_type="transmission") as client:
-        state = _get_transmission_session_state(cfg)
+    async with acquire_download_http_client(timeout, client_type="transmission") as client:
+        state = get_transmission_session_state(cfg)
         await _transmission_rpc_expect_success(client, cfg, payload, state, f"{action} action", timeout, deadline)
         state.reset_sync_cache()
 
@@ -184,8 +183,8 @@ def _group_hashes_by_merged_labels(
 
 async def _prepare_transmission_label_groups(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _TransmissionSessionState,
+    cfg: ConfiguredClient,
+    state: TransmissionSessionState,
     hashes: list[str],
     add_tags: list[str] | None,
     remove_tags: list[str] | None,
@@ -222,8 +221,8 @@ async def _prepare_transmission_label_groups(
 
 async def _dispatch_transmission_write_rpcs(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _TransmissionSessionState,
+    cfg: ConfiguredClient,
+    state: TransmissionSessionState,
     write_specs: list[tuple[dict[str, Any], str]],
     timeout: float,
     deadline: float,
@@ -250,15 +249,15 @@ async def _dispatch_transmission_write_rpcs(
             for finished in done:
                 exc = finished.exception()
                 if exc is not None:
-                    await _cancel_and_await_tasks(tasks)
+                    await cancel_and_await_tasks(tasks)
                     raise exc
     except BaseException:
-        await _cancel_and_await_tasks(tasks)
+        await cancel_and_await_tasks(tasks)
         raise
 
 
-async def _transmission_update_metadata(
-    cfg: _ConfiguredClient,
+async def transmission_update_metadata(
+    cfg: ConfiguredClient,
     hashes: list[str],
     *,
     add_tags: list[str] | None,
@@ -278,8 +277,8 @@ async def _transmission_update_metadata(
         download_limit=download_limit,
         upload_limit=upload_limit,
     )
-    async with _acquire_download_http_client(timeout, client_type="transmission") as client:
-        state = _get_transmission_session_state(cfg)
+    async with acquire_download_http_client(timeout, client_type="transmission") as client:
+        state = get_transmission_session_state(cfg)
         write_specs: list[tuple[dict[str, Any], str]] = []
         attempted_labels = False
 

@@ -10,7 +10,7 @@ from app.config import Settings, get_settings
 from app.services.http_client import sanitize_error_text
 from app.services.torrent_proxy.validation import (
     TorrentUrlValidationError,
-    _extract_origin,
+    extract_origin,
     validate_jackett_torrent_url,
 )
 from app.services.torznab import normalize_imdb_id
@@ -116,7 +116,7 @@ def resolve_inspect_token(
         return url
 
 
-def _is_internal_or_secret_url(url: str, jackett_api_url: str) -> bool:
+def is_internal_or_secret_url(url: str, jackett_api_url: str) -> bool:
     """Return True if url contains apikey/jackett_apikey query params or matches JACKETT_API_URL origin."""
     lower = url.lower()
     if "jackett_apikey=" in lower or "apikey=" in lower:
@@ -127,8 +127,8 @@ def _is_internal_or_secret_url(url: str, jackett_api_url: str) -> bool:
         return False
 
     try:
-        expected_origin = _extract_origin(stripped_base)
-        candidate_origin = _extract_origin(url)
+        expected_origin = extract_origin(stripped_base)
+        candidate_origin = extract_origin(url)
     except TorrentUrlValidationError:
         return False
     return candidate_origin == expected_origin
@@ -138,7 +138,7 @@ def _sanitize_public_http_url(raw_url: Any, jackett_api_url: str) -> str | None:
     sanitized = sanitize_http_url(raw_url)
     if sanitized is None:
         return None
-    if _is_internal_or_secret_url(sanitized, jackett_api_url):
+    if is_internal_or_secret_url(sanitized, jackett_api_url):
         return None
     return sanitized
 

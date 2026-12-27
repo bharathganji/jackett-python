@@ -4,26 +4,26 @@ import pytest
 from app.services.download_clients.qbittorrent.diagnostics import (
     _normalize_qb_trackers,
     _qb_fetch_torrent_info_best_effort,
-    _qb_get_torrent_diagnostics,
     _summarize_qb_swarm,
+    qb_get_torrent_diagnostics,
 )
 from app.services.download_clients.schemas import (
+    ConfiguredClient,
     DownloadClientUpstreamError,
     DownloadTorrentTrackerItem,
-    _ConfiguredClient,
-    _QbSessionState,
+    QbSessionState,
 )
 from app.services.download_clients.transmission.diagnostics import (
     _normalize_tr_tracker_stats,
     _resolve_tr_tracker_status,
-    _transmission_get_torrent_diagnostics,
+    transmission_get_torrent_diagnostics,
 )
 
 HASH_A = "a" * 40
 
 
-def _qb_client_cfg() -> _ConfiguredClient:
-    return _ConfiguredClient(
+def _qb_client_cfg() -> ConfiguredClient:
+    return ConfiguredClient(
         id="qbittorrent",
         type="qbittorrent",
         name="qBittorrent",
@@ -40,8 +40,8 @@ def _qb_client_cfg() -> _ConfiguredClient:
     )
 
 
-def _tr_client_cfg() -> _ConfiguredClient:
-    return _ConfiguredClient(
+def _tr_client_cfg() -> ConfiguredClient:
+    return ConfiguredClient(
         id="transmission",
         type="transmission",
         name="Transmission",
@@ -103,7 +103,7 @@ def test_summarize_qb_swarm_tracker_fallback_and_empty_trackers() -> None:
 @pytest.mark.asyncio
 async def test_qb_fetch_torrent_info_best_effort_handles_non_200_empty_and_exceptions() -> None:
     cfg = _qb_client_cfg()
-    state = _QbSessionState(authenticated=True)
+    state = QbSessionState(authenticated=True)
     mode = "non200"
 
     def handler(_request: httpx.Request) -> httpx.Response:
@@ -139,7 +139,7 @@ async def test_qb_get_torrent_diagnostics_auth_failure_and_http_error(monkeypatc
         lambda timeout: httpx.AsyncClient(transport=httpx.MockTransport(auth_fail_handler)),
     )
     with pytest.raises(DownloadClientUpstreamError, match="Failed to authenticate"):
-        await _qb_get_torrent_diagnostics(cfg, HASH_A, 5.0)
+        await qb_get_torrent_diagnostics(cfg, HASH_A, 5.0)
 
     def tracker_500_handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/v2/auth/login":
@@ -153,7 +153,7 @@ async def test_qb_get_torrent_diagnostics_auth_failure_and_http_error(monkeypatc
         lambda timeout: httpx.AsyncClient(transport=httpx.MockTransport(tracker_500_handler)),
     )
     with pytest.raises(DownloadClientUpstreamError, match="HTTP 500"):
-        await _qb_get_torrent_diagnostics(cfg, HASH_A, 5.0)
+        await qb_get_torrent_diagnostics(cfg, HASH_A, 5.0)
 
 
 def test_resolve_tr_tracker_status_all_branches_and_bool_guard() -> None:
@@ -205,8 +205,8 @@ async def test_transmission_get_torrent_diagnostics_http_error_and_rejected_rpc(
     )
 
     with pytest.raises(DownloadClientUpstreamError, match="HTTP 500"):
-        await _transmission_get_torrent_diagnostics(cfg, HASH_A, 5.0)
+        await transmission_get_torrent_diagnostics(cfg, HASH_A, 5.0)
 
     mode = "rejected"
     with pytest.raises(DownloadClientUpstreamError, match="rejected torrent-get diagnostics"):
-        await _transmission_get_torrent_diagnostics(cfg, HASH_A, 5.0)
+        await transmission_get_torrent_diagnostics(cfg, HASH_A, 5.0)

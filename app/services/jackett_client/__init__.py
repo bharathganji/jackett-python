@@ -39,15 +39,15 @@ from app.services.resilience import (
 )
 
 __all__ = [
-    "CircuitBreaker",
     "INVALID_RESPONSE_FORMAT",
+    "NO_CONFIGURED_INDEXERS",
+    "TORZNAB_PARENT_GROUPS",
+    "TRANSIENT_HTTP_STATUSES",
+    "CircuitBreaker",
     "IndexerExecutionBudget",
     "IndexerQueueTimeoutError",
     "JackettAuthError",
-    "NO_CONFIGURED_INDEXERS",
     "Settings",
-    "TORZNAB_PARENT_GROUPS",
-    "TRANSIENT_HTTP_STATUSES",
     "circuit_breaker",
     "close_http_client",
     "close_torznab_xml_pool",

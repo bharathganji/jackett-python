@@ -11,7 +11,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 
 from app.config import get_settings, reset_settings_cache
-from app.services.auth import _is_auth_failure_response
+from app.services.auth.budget import _is_auth_failure_response
 from app.services.cache import (
     clear_jackett_cookie_cache,
     get_jackett_cookie_from_cache,
@@ -47,7 +47,7 @@ def test_get_settings_is_cached_immutable_and_defaults_port_9889(monkeypatch: py
 
     # Frozen model rejects attribute mutation
     with pytest.raises(ValidationError):
-        setattr(s1, "PORT", 1234)
+        s1.PORT = 1234
 
     # Env override takes effect only after reset_settings_cache()
     monkeypatch.setenv("MAX_CONCURRENT_INDEXERS", "42")
@@ -60,7 +60,7 @@ def test_get_settings_is_cached_immutable_and_defaults_port_9889(monkeypatch: py
 
 @pytest.mark.asyncio
 async def test_http_client_verify_true() -> None:
-    with patch("app.services.auth.httpx.AsyncClient") as mock_client:
+    with patch("app.services.auth.login.httpx.AsyncClient") as mock_client:
         mock_instance = MagicMock()
         mock_response = MagicMock(status_code=200, is_redirect=False)
         mock_instance.cookies.get.return_value = "dummy_cookie"
@@ -133,7 +133,7 @@ async def test_fetch_indexers_data_expired_cookie_reauth_and_retry() -> None:
 
     with (
         patch("app.services.jackett_client.indexers.httpx.AsyncClient") as mock_client,
-        patch("app.services.auth.get_jackett_cookie_cached", new_callable=AsyncMock) as mock_get_cookie,
+        patch("app.services.auth.retry.get_jackett_cookie_cached", new_callable=AsyncMock) as mock_get_cookie,
     ):
         mock_client.return_value.__aenter__.return_value = mock_instance
         mock_get_cookie.return_value = "new_fresh_cookie"
@@ -199,7 +199,7 @@ async def test_clear_jackett_cookie_cache() -> None:
 async def test_get_jackett_cookie_cached_force_refresh() -> None:
     set_jackett_cookie_in_cache("existing_cookie")
 
-    with patch("app.services.auth.get_jackett_cookie", new_callable=AsyncMock) as mock_login:
+    with patch("app.services.auth.coordination.get_jackett_cookie", new_callable=AsyncMock) as mock_login:
         mock_login.return_value = "refreshed_cookie"
 
         cached = await get_jackett_cookie_cached(force_refresh=False)
@@ -237,7 +237,7 @@ async def test_fetch_results_from_jackett_expired_cookie_retry() -> None:
 
     with (
         patch("app.services.jackett_client.retry.httpx.AsyncClient") as mock_client,
-        patch("app.services.auth.get_jackett_cookie_cached", new_callable=AsyncMock) as mock_get_cookie,
+        patch("app.services.auth.retry.get_jackett_cookie_cached", new_callable=AsyncMock) as mock_get_cookie,
     ):
         mock_client.return_value.__aenter__.return_value = mock_instance
         mock_get_cookie.return_value = "brand_new_cookie"
@@ -451,7 +451,7 @@ async def test_cookie_refresh_coalescing_under_10_concurrent_auth_failures() -> 
     mock_client = MagicMock(spec=httpx.AsyncClient)
     mock_client.get = mock_get
 
-    with patch("app.services.auth.get_jackett_cookie", side_effect=slow_login):
+    with patch("app.services.auth.coordination.get_jackett_cookie", side_effect=slow_login):
         tasks = [
             _fetch_results_from_jackett(f"idx{i}", "ubuntu", "expired_cookie", client=mock_client) for i in range(10)
         ]
@@ -478,13 +478,15 @@ async def test_fetch_results_raises_auth_error_on_none_cookie_and_post_retry_aut
     mock_client.get = AsyncMock(return_value=auth_fail)
 
     # Case 1: cookie refresh returns None
-    with patch("app.services.auth.get_jackett_cookie_cached", new_callable=AsyncMock, return_value=None):
-        with pytest.raises(JackettAuthError):
-            await _fetch_results_from_jackett("idx1", "ubuntu", "old_cookie", client=mock_client)
+    with (
+        patch("app.services.auth.retry.get_jackett_cookie_cached", new_callable=AsyncMock, return_value=None),
+        pytest.raises(JackettAuthError),
+    ):
+        await _fetch_results_from_jackett("idx1", "ubuntu", "old_cookie", client=mock_client)
 
     # Case 2: retry still returns HTML login page
     with patch(
-        "app.services.auth.get_jackett_cookie_cached",
+        "app.services.auth.retry.get_jackett_cookie_cached",
         new_callable=AsyncMock,
         return_value="still_bad_cookie",
     ):
@@ -635,7 +637,7 @@ async def test_semaphore_released_during_cookie_lock_wait(monkeypatch: pytest.Mo
     mock_client = MagicMock(spec=httpx.AsyncClient)
     mock_client.get = mock_get
 
-    with patch("app.services.auth.get_jackett_cookie_cached", side_effect=slow_cookie_refresh):
+    with patch("app.services.auth.retry.get_jackett_cookie_cached", side_effect=slow_cookie_refresh):
         reauth_task = asyncio.create_task(
             _fetch_results_from_jackett("reauth", "ubuntu", "expired", client=mock_client)
         )
@@ -794,7 +796,7 @@ async def test_html_error_responses_bypass_auth_refresh_and_retry_503(monkeypatc
     mock_client = MagicMock(spec=httpx.AsyncClient)
     mock_client.get = AsyncMock(side_effect=[resp_503_html, resp_200])
 
-    with patch("app.services.auth.get_jackett_cookie_cached", new_callable=AsyncMock) as mock_refresh:
+    with patch("app.services.auth.retry.get_jackett_cookie_cached", new_callable=AsyncMock) as mock_refresh:
         results = await _fetch_results_from_jackett("idx1", "ubuntu", "good_cookie", client=mock_client)
 
     assert results == [{"Title": "OK"}]
@@ -806,9 +808,11 @@ async def test_html_error_responses_bypass_auth_refresh_and_retry_503(monkeypatc
     resp_404_html = httpx.Response(404, headers={"content-type": "text/html"}, text="<html>404</html>", request=req)
     mock_client_404 = MagicMock(spec=httpx.AsyncClient)
     mock_client_404.get = AsyncMock(return_value=resp_404_html)
-    with patch("app.services.auth.get_jackett_cookie_cached", new_callable=AsyncMock) as mock_refresh_404:
-        with pytest.raises(httpx.HTTPStatusError):
-            await _fetch_results_from_jackett("idx1", "ubuntu", "good_cookie", client=mock_client_404)
+    with (
+        patch("app.services.auth.retry.get_jackett_cookie_cached", new_callable=AsyncMock) as mock_refresh_404,
+        pytest.raises(httpx.HTTPStatusError),
+    ):
+        await _fetch_results_from_jackett("idx1", "ubuntu", "good_cookie", client=mock_client_404)
     mock_refresh_404.assert_not_awaited()
     assert mock_client_404.get.await_count == 1
 
@@ -821,7 +825,7 @@ async def test_login_flow_fails_fast_on_non_2xx_and_applies_failure_cooldown(mon
     mock_instance = MagicMock()
     mock_instance.get = AsyncMock(return_value=resp_502)
 
-    with patch("app.services.auth.httpx.AsyncClient") as mock_client:
+    with patch("app.services.auth.login.httpx.AsyncClient") as mock_client:
         mock_client.return_value.__aenter__.return_value = mock_instance
         cookie = await get_jackett_cookie()
 
@@ -840,7 +844,7 @@ async def test_login_flow_fails_fast_on_non_2xx_and_applies_failure_cooldown(mon
         await asyncio.sleep(0.01)
         return None
 
-    with patch("app.services.auth.get_jackett_cookie", side_effect=failing_login):
+    with patch("app.services.auth.coordination.get_jackett_cookie", side_effect=failing_login):
         results = await asyncio.gather(*[get_jackett_cookie_cached(force_refresh=True) for _ in range(5)])
 
     assert results == [None] * 5
@@ -848,7 +852,9 @@ async def test_login_flow_fails_fast_on_non_2xx_and_applies_failure_cooldown(mon
 
     # After cooldown elapses, next caller runs fresh login and clears cooldown on success
     await asyncio.sleep(0.12)
-    with patch("app.services.auth.get_jackett_cookie", new_callable=AsyncMock, return_value="recovered") as mock_ok:
+    with patch(
+        "app.services.auth.coordination.get_jackett_cookie", new_callable=AsyncMock, return_value="recovered"
+    ) as mock_ok:
         recovered = await get_jackett_cookie_cached(force_refresh=True)
 
     assert recovered == "recovered"
@@ -1047,10 +1053,10 @@ async def test_managed_indexer_tasks_loads_capabilities_snapshot_once_via_to_thr
 
     with (
         patch(
-            "app.api.streaming.get_all_indexer_search_capabilities_from_cache",
+            "app.api.streaming.queue.get_all_indexer_search_capabilities_from_cache",
             return_value=snapshot,
         ) as mock_get_all,
-        patch("app.api.streaming.stream_jackett_results_for_indexer", side_effect=fake_stream),
+        patch("app.api.streaming.queue.stream_jackett_results_for_indexer", side_effect=fake_stream),
     ):
         structured = StructuredSearchParams(search_type="movie", imdb_id="tt0468569")
         async with managed_indexer_tasks(["idx1", "idx2"], "", "cookie", 100, structured=structured) as results_queue:
@@ -1102,6 +1108,7 @@ async def test_fetch_structured_with_fallback_offloads_single_capability_lookup_
     assert len(to_thread_calls) == 1
 
 
+@pytest.mark.process_pool
 @pytest.mark.asyncio
 async def test_torznab_xml_process_pool_dispatches_large_payloads_and_preserves_custom_exceptions(
     monkeypatch: pytest.MonkeyPatch,
@@ -1388,8 +1395,9 @@ async def test_test_jackett_indexer_handles_ok_http_error_and_timeout() -> None:
 async def test_tight_budget_caller_timeout_does_not_poison_cooldown_or_cancel_shared_login(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from app.services import auth as auth_module
-    from app.services.auth import IndexerExecutionBudget, _request_with_auth_retry
+    from app.services.auth import IndexerExecutionBudget
+    from app.services.auth import coordination as auth_module
+    from app.services.auth.retry import _request_with_auth_retry
 
     monkeypatch.setenv("AUTH_FAILURE_COOLDOWN_SECONDS", "5.0")
     monkeypatch.setenv("AUTH_LOGIN_TIMEOUT_SECONDS", "5.0")
@@ -1416,7 +1424,7 @@ async def test_tight_budget_caller_timeout_does_not_poison_cooldown_or_cancel_sh
             return httpx.Response(200, json={"Results": [{"Title": "OK"}]}, request=request)
         return httpx.Response(401, text="Unauthorized", request=request)
 
-    with patch("app.services.auth.get_jackett_cookie", side_effect=healthy_slow_login):
+    with patch("app.services.auth.coordination.get_jackett_cookie", side_effect=healthy_slow_login):
         # Caller A hits 401 with a short budget while shared login is gated on release_login.
         budget_a = IndexerExecutionBudget(total_timeout=0.05, search_deadline=time.monotonic() + 0.05)
         async with httpx.AsyncClient(transport=httpx.MockTransport(auth_challenge_handler)) as mock_client:
@@ -1454,7 +1462,7 @@ async def test_tight_budget_caller_timeout_does_not_poison_cooldown_or_cancel_sh
     assert get_jackett_cookie_from_cache() == "fresh_shared_cookie"
 
     # A subsequent caller passing the old failed_cookie gets the newer cached cookie immediately.
-    with patch("app.services.auth.get_jackett_cookie", new_callable=AsyncMock) as mock_no_login:
+    with patch("app.services.auth.coordination.get_jackett_cookie", new_callable=AsyncMock) as mock_no_login:
         reused = await get_jackett_cookie_cached(force_refresh=True, failed_cookie="stale_cookie")
     assert reused == "fresh_shared_cookie"
     mock_no_login.assert_not_awaited()
@@ -1464,7 +1472,7 @@ async def test_tight_budget_caller_timeout_does_not_poison_cooldown_or_cancel_sh
 async def test_shared_login_task_own_timeout_triggers_cooldown_and_cleans_unobserved_errors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from app.services import auth as auth_module
+    from app.services.auth import coordination as auth_module
 
     monkeypatch.setenv("AUTH_FAILURE_COOLDOWN_SECONDS", "5.0")
     monkeypatch.setenv("AUTH_LOGIN_TIMEOUT_SECONDS", "0.08")
@@ -1479,7 +1487,7 @@ async def test_shared_login_task_own_timeout_triggers_cooldown_and_cleans_unobse
         await asyncio.sleep(1.0)
         return "too_late"
 
-    with patch("app.services.auth.get_jackett_cookie", side_effect=hung_login):
+    with patch("app.services.auth.coordination.get_jackett_cookie", side_effect=hung_login):
         # Caller times out at 0.03s while shared login task times out at 0.08s.
         with pytest.raises(TimeoutError):
             await get_jackett_cookie_cached(force_refresh=True, timeout=0.03)
@@ -1513,7 +1521,7 @@ async def test_shared_login_task_own_timeout_triggers_cooldown_and_cleans_unobse
             cancelled = True
             raise
 
-    with patch("app.services.auth.get_jackett_cookie", side_effect=cancellable_login):
+    with patch("app.services.auth.coordination.get_jackett_cookie", side_effect=cancellable_login):
         with pytest.raises(TimeoutError):
             await get_jackett_cookie_cached(force_refresh=True, timeout=0.02)
         await started.wait()

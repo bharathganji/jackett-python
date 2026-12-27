@@ -1,7 +1,7 @@
 import asyncio
 import json
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -11,7 +11,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from app.api import app, create_app
+from app.api import create_app
 from app.api.downloads import _close_stream_if_possible
 from app.api.indexers import (
     AUTHENTICATION_ERROR,
@@ -22,16 +22,16 @@ from app.api.indexers import (
     get_indexer_ids_from_cache,
 )
 from app.config import reset_settings_cache
-from app.services import auth as auth_module
 from app.services import download_clients as dc_pkg
 from app.services import jackett_client as jc_pkg
 from app.services import torrent_proxy as tp_pkg
 from app.services.auth import (
     IndexerExecutionBudget,
     JackettAuthError,
-    _perform_jackett_login_flow,
-    _request_with_auth_retry,
 )
+from app.services.auth import coordination as auth_module
+from app.services.auth.login import _perform_jackett_login_flow
+from app.services.auth.retry import _request_with_auth_retry
 from app.services.cache import (
     clear_jackett_cookie_cache,
     get_jackett_cookie_from_cache,
@@ -47,8 +47,8 @@ from app.services.download_clients import (
     perform_download_torrent_action,
     set_download_speed_limit,
 )
-from app.services.download_clients.http import _get_transmission_session_state
-from app.services.download_clients.schemas import _ConfiguredClient
+from app.services.download_clients.http import get_transmission_session_state
+from app.services.download_clients.schemas import ConfiguredClient
 from app.services.download_clients.service import _validate_action_hashes
 from app.services.download_clients.transmission.rpc import _transmission_rpc_call_shared
 from app.services.download_helpers import build_download_telemetry, safe_non_negative_int
@@ -66,12 +66,6 @@ from tests.conftest import TEST_APP_AUTH_TOKEN, TEST_JACKETT_URL
 
 AUTH_HEADERS = {"Authorization": f"Bearer {TEST_APP_AUTH_TOKEN}"}
 REPO_ROOT = Path(__file__).resolve().parent.parent
-
-
-@pytest.fixture
-def client() -> Iterator[TestClient]:
-    with TestClient(app) as test_client:
-        yield test_client
 
 
 # ---------------------------------------------------------------------------
@@ -112,7 +106,7 @@ def test_shared_telemetry_helpers_sanitize_and_build_payload() -> None:
 
 @pytest.mark.asyncio
 async def test_transmission_409_lock_respects_monotonic_deadline() -> None:
-    cfg = _ConfiguredClient(
+    cfg = ConfiguredClient(
         id="transmission",
         type="transmission",
         name="Transmission",
@@ -127,26 +121,25 @@ async def test_transmission_409_lock_respects_monotonic_deadline() -> None:
         supports_paused=True,
         supports_save_path=True,
     )
-    state = _get_transmission_session_state(cfg)
+    state = get_transmission_session_state(cfg)
     state.session_id = "stale-sid"
 
     def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(409, headers={"X-Transmission-Session-Id": "fresh-sid"})
 
-    async with state.lock:
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_client:
-            with pytest.raises(TimeoutError):
-                await asyncio.wait_for(
-                    _transmission_rpc_call_shared(
-                        mock_client,
-                        cfg,
-                        {"method": "session-get"},
-                        state,
-                        timeout=5.0,
-                        deadline=time.monotonic() + 0.05,
-                    ),
+    async with state.lock, httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_client:
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(
+                _transmission_rpc_call_shared(
+                    mock_client,
+                    cfg,
+                    {"method": "session-get"},
+                    state,
                     timeout=5.0,
-                )
+                    deadline=time.monotonic() + 0.05,
+                ),
+                timeout=5.0,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -172,40 +165,41 @@ def test_create_app_isolates_circuit_breakers_across_instances(monkeypatch: pyte
         }
     ]
 
-    with TestClient(app_a) as client_a, TestClient(app_b) as client_b:
-        with (
-            patch(
-                "app.api.streaming.ensure_jackett_auth_and_indexers",
-                new=AsyncMock(return_value=("cookie=1", {"idx_iso"})),
-            ),
-            patch(
-                "app.api.routes.load_detailed_indexers",
-                new=AsyncMock(return_value=detailed_payload),
-            ),
-            patch(
-                "app.services.jackett_client.stream._fetch_results_from_jackett",
-                new=AsyncMock(side_effect=httpx.ConnectError("upstream down")),
-            ),
-        ):
-            # Trigger 2 failures on app_a via single-indexer and multi-indexer routes.
-            r1 = client_a.get("/search/idx_iso?query=ubuntu", headers=AUTH_HEADERS)
-            assert r1.status_code == 200
-            r2 = client_a.post(
-                "/search/multiple?query=ubuntu",
-                headers=AUTH_HEADERS,
-                json={"indexer_ids": ["idx_iso"]},
-            )
-            assert r2.status_code == 200
+    with (
+        TestClient(app_a) as client_a,
+        TestClient(app_b) as client_b,
+        patch(
+            "app.api.streaming.generators.ensure_jackett_auth_and_indexers",
+            new=AsyncMock(return_value=("cookie=1", {"idx_iso"})),
+        ),
+        patch(
+            "app.api.routes.load_detailed_indexers",
+            new=AsyncMock(return_value=detailed_payload),
+        ),
+        patch(
+            "app.services.jackett_client.stream._fetch_results_from_jackett",
+            new=AsyncMock(side_effect=httpx.ConnectError("upstream down")),
+        ),
+    ):
+        # Trigger 2 failures on app_a via single-indexer and multi-indexer routes.
+        r1 = client_a.get("/search/idx_iso?query=ubuntu", headers=AUTH_HEADERS)
+        assert r1.status_code == 200
+        r2 = client_a.post(
+            "/search/multiple?query=ubuntu",
+            headers=AUTH_HEADERS,
+            json={"indexer_ids": ["idx_iso"]},
+        )
+        assert r2.status_code == 200
 
-            # app_a's /indexers sees idx_iso as open/degraded.
-            idx_a = client_a.get("/indexers", headers=AUTH_HEADERS)
-            assert idx_a.status_code == 200
-            assert idx_a.json()["indexers"][0]["circuit_state"] == "open"
+        # app_a's /indexers sees idx_iso as open/degraded.
+        idx_a = client_a.get("/indexers", headers=AUTH_HEADERS)
+        assert idx_a.status_code == 200
+        assert idx_a.json()["indexers"][0]["circuit_state"] == "open"
 
-            # app_b's /indexers is completely unaffected (still closed/healthy).
-            idx_b = client_b.get("/indexers", headers=AUTH_HEADERS)
-            assert idx_b.status_code == 200
-            assert idx_b.json()["indexers"][0]["circuit_state"] == "closed"
+        # app_b's /indexers is completely unaffected (still closed/healthy).
+        idx_b = client_b.get("/indexers", headers=AUTH_HEADERS)
+        assert idx_b.status_code == 200
+        assert idx_b.json()["indexers"][0]["circuit_state"] == "closed"
 
 
 @pytest.mark.asyncio
@@ -256,7 +250,7 @@ async def test_perform_jackett_login_flow_bounds_each_step_to_remaining_deadline
     mock_client.__aexit__ = AsyncMock(return_value=None)
 
     deadline = time.monotonic() + 0.5
-    with patch("app.services.auth.httpx.AsyncClient", return_value=mock_client):
+    with patch("app.services.auth.login.httpx.AsyncClient", return_value=mock_client):
         result = await _perform_jackett_login_flow(
             f"{TEST_JACKETT_URL}/UI/Dashboard",
             f"{TEST_JACKETT_URL}/UI/Login",
@@ -268,13 +262,15 @@ async def test_perform_jackett_login_flow_bounds_each_step_to_remaining_deadline
 
     # Already-expired deadline raises httpx.TimeoutException immediately with 0 GETs.
     mock_client.get.reset_mock()
-    with patch("app.services.auth.httpx.AsyncClient", return_value=mock_client):
-        with pytest.raises(httpx.TimeoutException):
-            await _perform_jackett_login_flow(
-                f"{TEST_JACKETT_URL}/UI/Dashboard",
-                f"{TEST_JACKETT_URL}/UI/Login",
-                deadline=time.monotonic() - 0.01,
-            )
+    with (
+        patch("app.services.auth.login.httpx.AsyncClient", return_value=mock_client),
+        pytest.raises(httpx.TimeoutException),
+    ):
+        await _perform_jackett_login_flow(
+            f"{TEST_JACKETT_URL}/UI/Dashboard",
+            f"{TEST_JACKETT_URL}/UI/Login",
+            deadline=time.monotonic() - 0.01,
+        )
     mock_client.get.assert_not_awaited()
 
 
@@ -318,13 +314,13 @@ async def test_close_stream_if_possible_and_proxy_response_build_cleanup(client:
             new=AsyncMock(return_value=TorrentStreamResult(stream=FakeStream2())),
         ),
         patch("app.api.downloads._build_torrent_response", side_effect=RuntimeError("header build boom")),
+        pytest.raises(RuntimeError, match="header build boom"),
     ):
-        with pytest.raises(RuntimeError, match="header build boom"):
-            client.get(
-                "/downloads/torrent",
-                params={"url": f"{TEST_JACKETT_URL}/dl/test.torrent"},
-                headers=AUTH_HEADERS,
-            )
+        client.get(
+            "/downloads/torrent",
+            params={"url": f"{TEST_JACKETT_URL}/dl/test.torrent"},
+            headers=AUTH_HEADERS,
+        )
     assert closed2 is True
 
 
@@ -380,52 +376,64 @@ async def test_download_service_speed_limit_and_action_error_mappings(monkeypatc
         _validate_action_hashes([])
 
     req_speed = DownloadSpeedLimitRequest(client_id="qbittorrent", alt_speed_enabled=True)
-    with patch(
-        "app.services.download_clients.service._qb_set_speed_limit",
-        new=AsyncMock(side_effect=httpx.ReadTimeout("timeout")),
+    with (
+        patch(
+            "app.services.download_clients.service.qb_set_speed_limit",
+            new=AsyncMock(side_effect=httpx.ReadTimeout("timeout")),
+        ),
+        pytest.raises(DownloadClientUpstreamError) as exc_info,
     ):
-        with pytest.raises(DownloadClientUpstreamError) as exc_info:
-            await set_download_speed_limit(req_speed)
+        await set_download_speed_limit(req_speed)
     assert exc_info.value.status_code == 504
 
-    with patch(
-        "app.services.download_clients.service._qb_set_speed_limit",
-        new=AsyncMock(side_effect=RuntimeError("unexpected")),
+    with (
+        patch(
+            "app.services.download_clients.service.qb_set_speed_limit",
+            new=AsyncMock(side_effect=RuntimeError("unexpected")),
+        ),
+        pytest.raises(DownloadClientUpstreamError) as exc_info2,
     ):
-        with pytest.raises(DownloadClientUpstreamError) as exc_info2:
-            await set_download_speed_limit(req_speed)
+        await set_download_speed_limit(req_speed)
     assert exc_info2.value.status_code == 502
 
-    with patch(
-        "app.services.download_clients.service._qb_set_speed_limit",
-        new=AsyncMock(side_effect=DownloadClientUpstreamError("already mapped", status_code=502)),
+    with (
+        patch(
+            "app.services.download_clients.service.qb_set_speed_limit",
+            new=AsyncMock(side_effect=DownloadClientUpstreamError("already mapped", status_code=502)),
+        ),
+        pytest.raises(DownloadClientUpstreamError, match="already mapped"),
     ):
-        with pytest.raises(DownloadClientUpstreamError, match="already mapped"):
-            await set_download_speed_limit(req_speed)
+        await set_download_speed_limit(req_speed)
 
     req_action = DownloadTorrentActionRequest(client_id="qbittorrent", action="pause", hashes=["a" * 40])
-    with patch(
-        "app.services.download_clients.service._qb_perform_action",
-        new=AsyncMock(side_effect=TimeoutError("deadline")),
+    with (
+        patch(
+            "app.services.download_clients.service.qb_perform_action",
+            new=AsyncMock(side_effect=TimeoutError("deadline")),
+        ),
+        pytest.raises(DownloadClientUpstreamError) as exc_info3,
     ):
-        with pytest.raises(DownloadClientUpstreamError) as exc_info3:
-            await perform_download_torrent_action(req_action)
+        await perform_download_torrent_action(req_action)
     assert exc_info3.value.status_code == 504
 
-    with patch(
-        "app.services.download_clients.service._qb_perform_action",
-        new=AsyncMock(side_effect=RuntimeError("boom")),
+    with (
+        patch(
+            "app.services.download_clients.service.qb_perform_action",
+            new=AsyncMock(side_effect=RuntimeError("boom")),
+        ),
+        pytest.raises(DownloadClientUpstreamError) as exc_info4,
     ):
-        with pytest.raises(DownloadClientUpstreamError) as exc_info4:
-            await perform_download_torrent_action(req_action)
+        await perform_download_torrent_action(req_action)
     assert exc_info4.value.status_code == 502
 
-    with patch(
-        "app.services.download_clients.service._qb_perform_action",
-        new=AsyncMock(side_effect=DownloadClientUpstreamError("passthrough", status_code=502)),
+    with (
+        patch(
+            "app.services.download_clients.service.qb_perform_action",
+            new=AsyncMock(side_effect=DownloadClientUpstreamError("passthrough", status_code=502)),
+        ),
+        pytest.raises(DownloadClientUpstreamError, match="passthrough"),
     ):
-        with pytest.raises(DownloadClientUpstreamError, match="passthrough"):
-            await perform_download_torrent_action(req_action)
+        await perform_download_torrent_action(req_action)
 
 
 @pytest.mark.asyncio
@@ -510,9 +518,9 @@ async def test_torrent_proxy_stream_midstream_errors_and_owned_client_cleanup() 
     with (
         patch("app.services.torrent_proxy.stream.get_torrent_proxy_client", return_value=None),
         patch("app.services.torrent_proxy.stream.httpx.AsyncClient", return_value=fake_client),
+        pytest.raises(TorrentFetchError),
     ):
-        with pytest.raises(TorrentFetchError):
-            await open_jackett_torrent_stream(f"{TEST_JACKETT_URL}/dl/x.torrent")
+        await open_jackett_torrent_stream(f"{TEST_JACKETT_URL}/dl/x.torrent")
     fake_client.aclose.assert_awaited_once()
 
 
@@ -536,9 +544,9 @@ async def test_indexers_error_and_fallback_paths() -> None:
     with (
         patch("app.api.indexers.get_jackett_cookie_cached", new=AsyncMock(return_value=None)),
         patch("app.api.indexers.get_stale_detailed_indexers_from_cache", return_value=None),
+        pytest.raises(HTTPException) as exc_info,
     ):
-        with pytest.raises(HTTPException) as exc_info:
-            await _fetch_upstream_detailed_indexers_with_stale_fallback()
+        await _fetch_upstream_detailed_indexers_with_stale_fallback()
     assert exc_info.value.status_code == 500
 
     # Upstream failure re-raises when no stale cache exists
@@ -546,14 +554,16 @@ async def test_indexers_error_and_fallback_paths() -> None:
         patch("app.api.indexers.get_jackett_cookie_cached", new=AsyncMock(return_value="cookie=1")),
         patch("app.api.indexers.get_detailed_configured_indexers", new=AsyncMock(side_effect=RuntimeError("boom"))),
         patch("app.api.indexers.get_stale_detailed_indexers_from_cache", return_value=None),
+        pytest.raises(RuntimeError, match="boom"),
     ):
-        with pytest.raises(RuntimeError, match="boom"):
-            await _fetch_upstream_detailed_indexers_with_stale_fallback()
+        await _fetch_upstream_detailed_indexers_with_stale_fallback()
 
     # ensure_jackett_auth_and_indexers: missing cookie -> AuthError
-    with patch("app.api.indexers.get_jackett_cookie_cached", new=AsyncMock(return_value=None)):
-        with pytest.raises(AuthError, match=AUTHENTICATION_ERROR):
-            await ensure_jackett_auth_and_indexers()
+    with (
+        patch("app.api.indexers.get_jackett_cookie_cached", new=AsyncMock(return_value=None)),
+        pytest.raises(AuthError, match=AUTHENTICATION_ERROR),
+    ):
+        await ensure_jackett_auth_and_indexers()
 
     # ensure_jackett_auth_and_indexers: HTTPException with non-str detail sanitized into AuthError
     from app.services import cache as cache_module
@@ -566,9 +576,9 @@ async def test_indexers_error_and_fallback_paths() -> None:
             "app.api.indexers.load_detailed_indexers",
             new=AsyncMock(side_effect=HTTPException(status_code=502, detail={"msg": "upstream bad"})),
         ),
+        pytest.raises(AuthError) as auth_exc,
     ):
-        with pytest.raises(AuthError) as auth_exc:
-            await ensure_jackett_auth_and_indexers()
+        await ensure_jackett_auth_and_indexers()
     assert json.loads(str(auth_exc.value)) == {"msg": "upstream bad"}
 
     # ensure_jackett_auth_and_indexers: unexpected Exception -> AuthError(INDEXER_FETCH_ERROR)
@@ -576,9 +586,9 @@ async def test_indexers_error_and_fallback_paths() -> None:
         patch("app.api.indexers.get_jackett_cookie_cached", new=AsyncMock(return_value="cookie=1")),
         patch("app.api.indexers.get_indexer_ids_from_cache", return_value=None),
         patch("app.api.indexers.load_detailed_indexers", new=AsyncMock(side_effect=RuntimeError("boom"))),
+        pytest.raises(AuthError, match=INDEXER_FETCH_ERROR),
     ):
-        with pytest.raises(AuthError, match=INDEXER_FETCH_ERROR):
-            await ensure_jackett_auth_and_indexers()
+        await ensure_jackett_auth_and_indexers()
 
 
 # ---------------------------------------------------------------------------

@@ -7,7 +7,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
-from app.api.middleware import _accepts_gzip
+from app.api.middleware import accepts_gzip
 from app.api.security import get_request_settings, require_api_auth
 from app.config import Settings
 from app.services.download_clients import (
@@ -152,7 +152,7 @@ async def _get_download_torrents_handler(
 ) -> Response:
     """List normalized active torrents from a configured download client with ETag/304 and cached gzip support."""
     if_none_match = request.headers.get("if-none-match")
-    accept_gzip = _accepts_gzip(list(request.scope.get("headers", [])))
+    accept_gzip = accepts_gzip(list(request.scope.get("headers", [])))
     payload = await list_download_torrents_payload(
         client_id=client_id,
         if_none_match=if_none_match,

@@ -13,9 +13,9 @@ from app.services import bencode as bencode_module
 from app.services import download_helpers
 from app.services import torznab as torznab_module
 from app.services.bencode import parse_torrent_for_inspection
-from app.services.download_clients.qbittorrent import _prepare_qb_payload
-from app.services.download_clients.schemas import _ConfiguredClient, _ValidatedItem
-from app.services.download_clients.transmission import _send_batch_transmission
+from app.services.download_clients.qbittorrent import prepare_qb_payload
+from app.services.download_clients.schemas import ConfiguredClient, ValidatedItem
+from app.services.download_clients.transmission import send_batch_transmission
 from app.services.torrent_proxy import (
     TorrentFetchError,
     TorrentFetchResult,
@@ -31,7 +31,7 @@ from tests.conftest import TEST_JACKETT_URL, make_tr_cfg
 from tests.conftest import bencode as _bencode
 
 
-def _make_tr_cfg(url: str = "https://tr.test/transmission/rpc") -> _ConfiguredClient:
+def _make_tr_cfg(url: str = "https://tr.test/transmission/rpc") -> ConfiguredClient:
     return make_tr_cfg(url=url)
 
 
@@ -115,7 +115,7 @@ async def test_qb_prepare_payload_reuses_info_span_for_single_bencode_parse() ->
     def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=payload, headers={"content-type": "application/x-bittorrent"})
 
-    item = _ValidatedItem(
+    item = ValidatedItem(
         index=0,
         id="item-1",
         title="SinglePass",
@@ -138,7 +138,7 @@ async def test_qb_prepare_payload_reuses_info_span_for_single_bencode_parse() ->
             patch("app.services.torrent_proxy.validation.find_bencoded_info_span", side_effect=counting_find_span),
             patch("app.services.download_helpers.find_bencoded_info_span", side_effect=counting_find_span),
         ):
-            _form, _files, resolved_hash = await _prepare_qb_payload(
+            _form, _files, resolved_hash = await prepare_qb_payload(
                 item,
                 category=None,
                 tags=[],
@@ -230,7 +230,7 @@ async def test_torrent_bencode_offload_propagates_malformed_bencode_error(
         async with httpx.AsyncClient(
             transport=httpx.MockTransport(lambda _r: httpx.Response(200, content=bad_payload))
         ) as mock_client:
-            with pytest.raises(TorrentFetchError, match="not a valid .torrent file"):
+            with pytest.raises(TorrentFetchError, match=r"not a valid \.torrent file"):
                 await fetch_jackett_torrent(
                     f"{TEST_JACKETT_URL}/dl/bad.torrent",
                     http_client=mock_client,
@@ -263,7 +263,7 @@ async def test_transmission_base64_offloads_large_torrent_payload_to_thread(
         return httpx.Response(200, json={"result": "success", "arguments": {}})
 
     cfg = _make_tr_cfg()
-    item = _ValidatedItem(
+    item = ValidatedItem(
         index=0,
         id="tr-1",
         title="LargeTR",
@@ -280,7 +280,7 @@ async def test_transmission_base64_offloads_large_torrent_payload_to_thread(
 
     with (
         patch(
-            "app.services.download_clients.transmission.batch._acquire_download_http_client",
+            "app.services.download_clients.transmission.batch.acquire_download_http_client",
             side_effect=lambda timeout, client_type="transmission": httpx.AsyncClient(
                 transport=httpx.MockTransport(handler)
             ),
@@ -291,7 +291,7 @@ async def test_transmission_base64_offloads_large_torrent_payload_to_thread(
         ),
         patch("app.services.download_clients.transmission.batch.asyncio.to_thread", side_effect=spy_to_thread),
     ):
-        results = await _send_batch_transmission(
+        results = await send_batch_transmission(
             cfg,
             [item],
             tags=[],

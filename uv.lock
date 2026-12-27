@@ -727,6 +727,7 @@ source = { virtual = "." }
 dependencies = [
     { name = "diskcache" },
     { name = "fastapi" },
+    { name = "httpcore" },
     { name = "httpx" },
     { name = "mcp" },
     { name = "pydantic-settings" },
@@ -748,7 +749,8 @@ dev = [
 requires-dist = [
     { name = "diskcache", specifier = ">=5.6.3" },
     { name = "fastapi", specifier = ">=0.115.0" },
-    { name = "httpx", specifier = ">=0.27.0" },
+    { name = "httpcore", specifier = ">=1.0.0,<2.0" },
+    { name = "httpx", specifier = ">=0.27.0,<1.0" },
     { name = "mcp", specifier = ">=2.4.1" },
     { name = "pydantic-settings", specifier = ">=2.4.0" },
     { name = "uvicorn", specifier = ">=0.30.0" },

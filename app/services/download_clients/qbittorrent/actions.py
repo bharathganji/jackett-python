@@ -6,9 +6,9 @@ from typing import Any, Literal
 import httpx
 
 from app.services.download_clients.http import (
-    _acquire_download_http_client,
-    _acquire_lock_with_deadline,
-    _get_qb_session_state,
+    acquire_download_http_client,
+    acquire_lock_with_deadline,
+    get_qb_session_state,
 )
 from app.services.download_clients.qbittorrent.auth import (
     _qb_ensure_authenticated,
@@ -26,25 +26,25 @@ from app.services.download_clients.qbittorrent.payload import (
     _build_qb_limit_coroutines,
 )
 from app.services.download_clients.schemas import (
+    ConfiguredClient,
     DownloadClientUpstreamError,
+    QbSessionState,
     TorrentAction,
-    _ConfiguredClient,
-    _QbSessionState,
 )
 
 
-async def _qb_set_speed_limit(
-    cfg: _ConfiguredClient,
+async def qb_set_speed_limit(
+    cfg: ConfiguredClient,
     alt_speed_enabled: bool | None,
     timeout: float,
 ) -> bool:
     deadline = time.monotonic() + timeout
-    async with _acquire_download_http_client(timeout, client_type="qbittorrent") as client:
-        state = _get_qb_session_state(cfg, client)
+    async with acquire_download_http_client(timeout, client_type="qbittorrent") as client:
+        state = get_qb_session_state(cfg, client)
         if not await _qb_ensure_authenticated(client, cfg, state, timeout, deadline=deadline):
             raise DownloadClientUpstreamError("Failed to authenticate with qBittorrent", status_code=502)
 
-        async with _acquire_lock_with_deadline(state.speed_limit_lock, deadline, timeout):
+        async with acquire_lock_with_deadline(state.speed_limit_lock, deadline, timeout):
             mode_resp = await _qb_get_authed(
                 client, cfg, state, "/api/v2/transfer/speedLimitsMode", timeout, deadline=deadline
             )
@@ -73,8 +73,8 @@ async def _qb_set_speed_limit(
 
 async def _qb_post_pause_or_resume(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
+    cfg: ConfiguredClient,
+    state: QbSessionState,
     action: Literal["pause", "resume"],
     hashes_param: str,
     timeout: float,
@@ -111,8 +111,8 @@ _QB_SIMPLE_ACTION_PATHS: dict[str, str] = {
 }
 
 
-async def _qb_perform_action(
-    cfg: _ConfiguredClient,
+async def qb_perform_action(
+    cfg: ConfiguredClient,
     action: TorrentAction,
     hashes: list[str],
     delete_files: bool,
@@ -120,8 +120,8 @@ async def _qb_perform_action(
 ) -> None:
     deadline = time.monotonic() + timeout
     hashes_param = "|".join(hashes)
-    async with _acquire_download_http_client(timeout, client_type="qbittorrent") as client:
-        state = _get_qb_session_state(cfg, client)
+    async with acquire_download_http_client(timeout, client_type="qbittorrent") as client:
+        state = get_qb_session_state(cfg, client)
         if not await _qb_ensure_authenticated(client, cfg, state, timeout, deadline=deadline):
             raise DownloadClientUpstreamError("Failed to authenticate with qBittorrent", status_code=502)
 
@@ -159,8 +159,8 @@ async def _qb_perform_action(
 
 async def _qb_post_metadata_step(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
+    cfg: ConfiguredClient,
+    state: QbSessionState,
     path: str,
     data: dict[str, str],
     step_name: str,
@@ -188,8 +188,8 @@ async def _run_chained_steps(steps: list[Coroutine[Any, Any, None]]) -> None:
 
 def _build_qb_metadata_coroutines(
     client: httpx.AsyncClient,
-    cfg: _ConfiguredClient,
-    state: _QbSessionState,
+    cfg: ConfiguredClient,
+    state: QbSessionState,
     hashes_param: str,
     *,
     category: str | None,
@@ -265,8 +265,8 @@ def _build_qb_metadata_coroutines(
     return coros
 
 
-async def _qb_update_metadata(
-    cfg: _ConfiguredClient,
+async def qb_update_metadata(
+    cfg: ConfiguredClient,
     hashes: list[str],
     *,
     category: str | None,
@@ -283,8 +283,8 @@ async def _qb_update_metadata(
     deadline = time.monotonic() + timeout
     hashes_param = "|".join(hashes)
     semaphore = asyncio.Semaphore(max(1, concurrency))
-    async with _acquire_download_http_client(timeout, client_type="qbittorrent") as client:
-        state = _get_qb_session_state(cfg, client)
+    async with acquire_download_http_client(timeout, client_type="qbittorrent") as client:
+        state = get_qb_session_state(cfg, client)
         if not await _qb_ensure_authenticated(client, cfg, state, timeout, deadline=deadline):
             raise DownloadClientUpstreamError("Failed to authenticate with qBittorrent", status_code=502)
 

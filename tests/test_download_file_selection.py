@@ -175,7 +175,10 @@ def test_send_qbittorrent_applies_file_prio_and_respects_paused(
 
     mock_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     monkeypatch.setattr("app.services.download_clients.http.get_download_http_client", lambda *_a, **_kw: mock_http)
-    monkeypatch.setattr("app.services.download_clients.qbittorrent.batch._QB_FILE_PRIO_RETRY_DELAYS", (0.01, 0.01))
+    monkeypatch.setattr(
+        "app.services.download_clients.qbittorrent.batch_helpers._QB_FILE_PRIO_RETRY_DELAYS",
+        (0.01, 0.01),
+    )
 
     with _make_client_with_settings(settings) as client:
         resp = client.post(
@@ -780,10 +783,10 @@ def test_send_qbittorrent_failed_rollback_reports_paused_and_deduplicates_batch(
 
 @pytest.mark.asyncio
 async def test_transmission_supports_labels_does_not_cache_transient_or_malformed_session_get() -> None:
-    from app.services.download_clients.schemas import _ConfiguredClient, _TransmissionSessionState
+    from app.services.download_clients.schemas import ConfiguredClient, TransmissionSessionState
     from app.services.download_clients.transmission.probe import _transmission_supports_labels
 
-    cfg = _ConfiguredClient(
+    cfg = ConfiguredClient(
         id="transmission",
         type="transmission",
         name="Transmission",
@@ -810,7 +813,7 @@ async def test_transmission_supports_labels_does_not_cache_transient_or_malforme
     def handler(_request: httpx.Request) -> httpx.Response:
         return next(responses)
 
-    state = _TransmissionSessionState(session_id="sid-1")
+    state = TransmissionSessionState(session_id="sid-1")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         for _ in range(4):
             assert await _transmission_supports_labels(client, cfg, state, timeout=2.0) is False

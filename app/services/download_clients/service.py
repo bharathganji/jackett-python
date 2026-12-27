@@ -11,13 +11,13 @@ from app.services.download_clients.http import _translate_download_client_errors
 from app.services.download_clients.mutations import _validate_action_hashes as _validate_action_hashes
 from app.services.download_clients.probe_cache import _probe_download_clients_cached
 from app.services.download_clients.qbittorrent import (
-    _list_qb_torrents_json,
-    _list_qb_torrents_payload,
-    _list_qb_torrents_with_telemetry,
-    _probe_qbittorrent,
-    _qb_perform_action,
-    _qb_set_speed_limit,
-    _send_batch_qbittorrent,
+    list_qb_torrents_json,
+    list_qb_torrents_payload,
+    list_qb_torrents_with_telemetry,
+    probe_qbittorrent,
+    qb_perform_action,
+    qb_set_speed_limit,
+    send_batch_qbittorrent,
 )
 from app.services.download_clients.schemas import (
     DownloadClientsResponse,
@@ -29,18 +29,18 @@ from app.services.download_clients.schemas import (
     DownloadSpeedLimitResponse,
     DownloadTorrentActionRequest,
     DownloadTorrentActionResponse,
-    _ValidatedItem,
+    ValidatedItem,
 )
 from app.services.download_clients.state import _validate_non_negative_unique_indices
 from app.services.download_clients.sync_common import CachedTorrentsPayload
 from app.services.download_clients.transmission import (
-    _list_transmission_torrents_json,
-    _list_transmission_torrents_payload,
-    _list_transmission_torrents_with_telemetry,
-    _probe_transmission,
-    _send_batch_transmission,
-    _transmission_perform_action,
-    _transmission_set_speed_limit,
+    list_transmission_torrents_json,
+    list_transmission_torrents_payload,
+    list_transmission_torrents_with_telemetry,
+    probe_transmission,
+    send_batch_transmission,
+    transmission_perform_action,
+    transmission_set_speed_limit,
 )
 from app.services.download_helpers import extract_magnet_infohash, validate_save_path
 from app.services.torrent_proxy import TorrentUrlValidationError, validate_jackett_torrent_url
@@ -61,7 +61,7 @@ async def list_download_clients(settings: Settings | None = None) -> DownloadCli
         configured,
         default_client_id,
         probe_client=lambda cfg, t: (
-            _probe_qbittorrent(cfg, t) if cfg.type == "qbittorrent" else _probe_transmission(cfg, t)
+            probe_qbittorrent(cfg, t) if cfg.type == "qbittorrent" else probe_transmission(cfg, t)
         ),
         timeout=current.DOWNLOAD_CLIENT_TIMEOUT_SECONDS,
         ttl=current.DOWNLOAD_CLIENTS_CACHE_TTL_SECONDS,
@@ -98,9 +98,9 @@ def _validate_send_items(
     default_seeding_time_limit: int | None = None,
     default_download_limit: int | None = None,
     default_upload_limit: int | None = None,
-) -> list[_ValidatedItem]:
+) -> list[ValidatedItem]:
     """Validate every item upfront so invalid magnet URIs, SSRF URLs, or save_paths return HTTP 400."""
-    validated: list[_ValidatedItem] = []
+    validated: list[ValidatedItem] = []
     for index, item in enumerate(items):
         magnet_uri: str | None = None
         if item.magnet_uri is not None and item.magnet_uri.strip() != "":
@@ -135,7 +135,7 @@ def _validate_send_items(
         unwanted_indices = _validate_item_unwanted_indices(item.unwanted_file_indices, index)
 
         validated.append(
-            _ValidatedItem(
+            ValidatedItem(
                 index=index,
                 id=item.id,
                 title=item.title,
@@ -210,7 +210,7 @@ async def send_to_download_client(
     )
 
     if target.type == "qbittorrent":
-        results = await _send_batch_qbittorrent(
+        results = await send_batch_qbittorrent(
             target,
             validated_items,
             effective_category,
@@ -220,7 +220,7 @@ async def send_to_download_client(
             current,
         )
     else:
-        results = await _send_batch_transmission(
+        results = await send_batch_transmission(
             target,
             validated_items,
             effective_tags,
@@ -253,9 +253,9 @@ async def list_download_torrents(
 
     async with _translate_download_client_errors(target.name, "Failed to list torrents from", log=logger):
         if target.type == "qbittorrent":
-            torrents, telemetry = await _list_qb_torrents_with_telemetry(target, timeout)
+            torrents, telemetry = await list_qb_torrents_with_telemetry(target, timeout)
         else:
-            torrents, telemetry = await _list_transmission_torrents_with_telemetry(target, timeout)
+            torrents, telemetry = await list_transmission_torrents_with_telemetry(target, timeout)
         return {"client_id": target.id, "torrents": torrents, **telemetry}
 
 
@@ -271,8 +271,8 @@ async def list_download_torrents_json(
 
     async with _translate_download_client_errors(target.name, "Failed to list torrents from", log=logger):
         if target.type == "qbittorrent":
-            return await _list_qb_torrents_json(target, timeout)
-        return await _list_transmission_torrents_json(target, timeout)
+            return await list_qb_torrents_json(target, timeout)
+        return await list_transmission_torrents_json(target, timeout)
 
 
 async def list_download_torrents_payload(
@@ -296,8 +296,8 @@ async def list_download_torrents_payload(
 
     async with _translate_download_client_errors(target.name, "Failed to list torrents from", log=logger):
         if target.type == "qbittorrent":
-            return await _list_qb_torrents_payload(target, timeout, **payload_kwargs)
-        return await _list_transmission_torrents_payload(target, timeout, **payload_kwargs)
+            return await list_qb_torrents_payload(target, timeout, **payload_kwargs)
+        return await list_transmission_torrents_payload(target, timeout, **payload_kwargs)
 
 
 async def set_download_speed_limit(
@@ -312,9 +312,9 @@ async def set_download_speed_limit(
 
     async with _translate_download_client_errors(target.name, "Failed to update speed limit on", log=logger):
         if target.type == "qbittorrent":
-            enabled = await _qb_set_speed_limit(target, request.alt_speed_enabled, timeout)
+            enabled = await qb_set_speed_limit(target, request.alt_speed_enabled, timeout)
         else:
-            enabled = await _transmission_set_speed_limit(target, request.alt_speed_enabled, timeout)
+            enabled = await transmission_set_speed_limit(target, request.alt_speed_enabled, timeout)
         return DownloadSpeedLimitResponse(client_id=target.id, alt_speed_enabled=enabled)
 
 
@@ -333,9 +333,9 @@ async def perform_download_torrent_action(
         target.name, f"Failed to perform {request.action} action on", log=logger
     ):
         if target.type == "qbittorrent":
-            await _qb_perform_action(target, request.action, validated_hashes, request.delete_files, timeout)
+            await qb_perform_action(target, request.action, validated_hashes, request.delete_files, timeout)
         else:
-            await _transmission_perform_action(target, request.action, validated_hashes, request.delete_files, timeout)
+            await transmission_perform_action(target, request.action, validated_hashes, request.delete_files, timeout)
         return DownloadTorrentActionResponse(
             client_id=target.id,
             action=request.action,
