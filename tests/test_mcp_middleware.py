@@ -15,6 +15,14 @@ from app.api.middleware import (
     build_cors_config,
     build_mcp_cors_config,
 )
+from app.api.middleware.mcp_guard_helpers import (
+    extract_client_ip,
+    extract_host_without_port,
+    host_matches_pattern,
+    ip_in_networks,
+    origin_matches_pattern,
+    parse_trusted_proxy_networks,
+)
 from app.config import Settings
 from app.services.resilience import CircuitBreaker
 from tests.conftest import TEST_API_KEY, TEST_APP_AUTH_TOKEN, TEST_JACKETT_URL, AsyncBarrier
@@ -494,3 +502,48 @@ async def test_path_scoped_mcp_cors_allows_mcp_origins_without_weakening_rest_co
             )
             assert rest_preflight.status_code == 400
             assert "access-control-allow-origin" not in rest_preflight.headers
+
+
+def test_mcp_guard_helpers_host_and_origin_edge_cases() -> None:
+    assert extract_host_without_port("") == ""
+    assert extract_host_without_port("[::1]:8000") == "[::1]"
+    assert extract_host_without_port("[::1") == "[::1"
+
+    assert host_matches_pattern("example.com", "   ") is False
+    assert host_matches_pattern("example.com", "*") is True
+    assert host_matches_pattern("   ", "*") is False
+    assert host_matches_pattern("localhost:8000", "localhost:*") is True
+    assert host_matches_pattern("other:8000", "localhost:*") is False
+
+    assert origin_matches_pattern("", "http://localhost") is False
+    assert origin_matches_pattern("http://localhost", "") is False
+    assert origin_matches_pattern("https://any.example", "*") is True
+    assert origin_matches_pattern("https://a.example", "not-a-url:*") is False
+
+
+def test_mcp_guard_helpers_ip_and_proxy_edge_cases() -> None:
+    networks = parse_trusted_proxy_networks("10.0.0.0/8,not-a-cidr,127.0.0.1/32")
+    assert len(networks) == 2
+
+    assert ip_in_networks("127.0.0.1", ()) is False
+    assert ip_in_networks("not-an-ip", networks) is False
+
+    # All XFF hops are trusted proxies and no CF-Connecting-IP -> fall back to valid XFF IP
+    all_trusted_scope: Scope = {
+        "type": "http",
+        "client": ("127.0.0.1", 1234),
+        "headers": [(b"x-forwarded-for", b"10.0.0.2, 10.0.0.1")],
+    }
+    assert extract_client_ip(all_trusted_scope, networks) == "10.0.0.2"
+
+    # Duplicate CF-Connecting-IP headers are ignored and malformed XFF falls back to peer_ip
+    dup_cf_scope: Scope = {
+        "type": "http",
+        "client": ("127.0.0.1", 1234),
+        "headers": [
+            (b"x-forwarded-for", b"not-an-ip"),
+            (b"cf-connecting-ip", b"198.51.100.1"),
+            (b"cf-connecting-ip", b"198.51.100.2"),
+        ],
+    }
+    assert extract_client_ip(dup_cf_scope, networks) == "127.0.0.1"

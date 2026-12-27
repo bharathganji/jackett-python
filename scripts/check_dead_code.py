@@ -40,6 +40,7 @@ ALLOWLISTED_FUNCTIONS: set[tuple[str, str]] = {
     ("app/services/http_client.py", "reset_http_client_state"),
     ("app/services/jackett_client/pool.py", "get_torznab_xml_pool"),
     ("app/services/jackett_client/pool.py", "reset_jackett_client_state"),
+    ("app/services/mcp_search/search.py", "reset_in_flight_searches"),
     ("app/services/mcp_serializer.py", "reset_inspect_token_store"),
     ("app/services/resilience.py", "reset_indexer_semaphore"),
     ("app/services/utils.py", "create_magnet_link"),
