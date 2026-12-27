@@ -12,7 +12,7 @@ from app.config import Settings, get_settings
 
 logger = logging.getLogger(__name__)
 
-_APIKEY_PARAM_RE = re.compile(r"(?i)(apikey=)([^&\s'\"]+)")
+_APIKEY_PARAM_RE = re.compile(r"(?i)((?:jackett_)?apikey=)([^&\s'\"]+)")
 _POOL_HEADROOM_CONNECTIONS = 5
 _http_client: httpx.AsyncClient | None = None
 _torrent_proxy_client: httpx.AsyncClient | None = None
@@ -39,13 +39,48 @@ def redact_url(url: str | httpx.URL) -> str:
     return parsed.path or "/"
 
 
-def sanitize_error_text(text: str, api_key: str = "", base_url: str = "") -> str:
-    """Scrub API keys, apikey query parameters, internal base URLs, and line breaks from error text."""
+def sanitize_error_text(
+    text: str,
+    api_key: str = "",
+    base_url: str = "",
+    *,
+    settings: Settings | None = None,
+) -> str:
+    """Scrub API keys, apikey/jackett_apikey query params, service secrets, internal URLs, and line breaks."""
     sanitized = _APIKEY_PARAM_RE.sub(r"\1[REDACTED]", text)
+
+    secrets_to_scrub: list[str] = []
+    urls_to_scrub: list[str] = []
+
     if api_key:
-        sanitized = sanitized.replace(api_key, "[REDACTED]")
+        secrets_to_scrub.append(api_key)
     if base_url:
-        sanitized = sanitized.replace(base_url, "[REDACTED_URL]")
+        urls_to_scrub.append(base_url.rstrip("/"))
+
+    if settings is not None:
+        for secret in (
+            settings.API_KEY,
+            settings.APP_AUTH_TOKEN,
+            settings.QBITTORRENT_PASSWORD,
+            settings.TRANSMISSION_PASSWORD,
+        ):
+            stripped = secret.strip()
+            if stripped:
+                secrets_to_scrub.append(stripped)
+        for raw_url in (
+            settings.JACKETT_API_URL,
+            settings.QBITTORRENT_URL,
+            settings.TRANSMISSION_URL,
+        ):
+            stripped_url = raw_url.strip().rstrip("/")
+            if stripped_url:
+                urls_to_scrub.append(stripped_url)
+
+    for secret in sorted(set(secrets_to_scrub), key=len, reverse=True):
+        sanitized = sanitized.replace(secret, "[REDACTED]")
+    for internal_url in sorted(set(urls_to_scrub), key=len, reverse=True):
+        sanitized = sanitized.replace(internal_url, "[REDACTED_URL]")
+
     sanitized = sanitized.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
     return sanitized.strip()
 

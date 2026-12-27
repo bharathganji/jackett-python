@@ -41,6 +41,11 @@ PORT=9889
 - `GET /search`, `GET /search/{indexer_id}`, and `POST /search/multiple` support optional structured Torznab parameters (`search_type`, `imdb_id`, `tmdb_id`, `tvdb_id`, `season`, `ep`, `episode`, `year`) as well as queryless browse mode (`mode=browse`); `GET /search` and `POST /search/multiple` also support `include_mirrors=true` to bypass cross-indexer `InfoHash` deduplication. `POST /indexers/{indexer_id}/test` runs an active reachability probe against a single indexer without tripping its circuit breaker on Jackett auth errors.
 - `GET /downloads/clients` probes configured qBittorrent and Transmission clients for live reachability, categories, and tags/labels; `GET /downloads/torrent` streams validated Jackett `.torrent` files (or returns `302` for validated `magnet:` redirects); `GET /downloads/torrent/inspect` inspects `.torrent` files or `magnet:` URIs for 0-based indexed file lists, suspicious executables, and redacted tracker hosts; `GET /downloads/torrents` lists normalized active torrents with live client telemetry; `GET /downloads/torrents/files` and `POST /downloads/torrents/files` list and update per-file priorities on queued torrents; `POST /downloads/torrents/action` pauses, resumes, `recheck`s, `reannounce`s, moves to `top_prio`, toggles sequential download (`toggle_sequential`), or removes torrents; `POST /downloads/torrents/metadata` updates category, tags/labels, and allowlisted `save_path` on queued torrents; `POST /downloads/speed-limit` toggles alternate speed-limit mode; `POST /downloads/send` submits single or batch magnet/torrent items with optional request-level and per-item `category`, `tags`, `paused`, `save_path`, and `unwanted_file_indices` overrides.
 - `GET /` returns a basic API welcome message and `GET /health` remains unauthenticated and returns `{"status": "ok"}` for container healthchecks.
+- **Public Read-Only MCP Server (`POST /mcp`):** Exposes a stateless Streamable HTTP Model Context Protocol (MCP) endpoint at `/mcp` without requiring `APP_AUTH_TOKEN`, isolating private `/downloads/*` and `/indexers/{indexer_id}/test` routes. It registers exactly three read-only tools:
+  - `list_indexers`: Lists configured indexers, categories, subcategories, tags, search capabilities, and live circuit breaker status (`refresh=False`).
+  - `search_torrents`: Executes bounded, deduplicated, TTL-cached (`force=False`) torrent searches returning secret-scrubbed public metadata (omitting `DownloadLink` and internal `JACKETT_API_URL`/`jackett_apikey` URLs) and short-lived opaque `inspect_token` values for `.torrent` inspection.
+  - `inspect_torrent`: Safely inspects a `magnet:` URI or an opaque `inspect_token` returned by `search_torrents` (rejecting raw HTTP(S) URLs, forged tokens, and expired tokens) with file-list truncation capped by `MCP_INSPECT_MAX_FILES`.
+  - **DNS-Rebinding, CORS & Reverse-Proxy Notes:** `/mcp` validates `Host` against `MCP_ALLOWED_HOSTS` and optional `Origin` against `MCP_ALLOWED_ORIGINS` (returning HTTP `403` on disallowed values; missing `Origin` is permitted for non-browser MCP clients when `Host` is allowed). CORS allows `DELETE` and the Streamable HTTP headers `Mcp-Session-Id`, `MCP-Protocol-Version`, and `Last-Event-ID` (exposing `Mcp-Session-Id`). When deploying behind a reverse proxy (e.g. Cloudflare Pages or nginx), include the public hostname in `MCP_ALLOWED_HOSTS`, configure `MCP_TRUSTED_PROXY_IPS` only for trusted proxy CIDRs if forwarding `X-Forwarded-For`, and ensure the proxy does not inject `APP_AUTH_TOKEN` on `/mcp`.
 - `CORS_ALLOWED_ORIGINS` accepts a comma-separated list of explicit origins. `CORS_ALLOW_CREDENTIALS` defaults to `false` and cannot be `true` when `*` is configured.
 
 Optional tuning environment variables (with defaults):
@@ -94,6 +99,23 @@ Optional tuning environment variables (with defaults):
 | `GZIP_ENABLED` | `true` | Enable selective ASGI gzip compression for eligible JSON/text responses |
 | `GZIP_MIN_BYTES` | `500` | Minimum uncompressed response body size in bytes before applying gzip |
 | `GZIP_COMPRESS_LEVEL` | `5` | Standard library gzip compression level (`1`–`9`) |
+| `MCP_SEARCH_DEFAULT_LIMIT` | `20` | Default maximum results returned by MCP `search_torrents` (`<= MCP_SEARCH_MAX_LIMIT`) |
+| `MCP_SEARCH_MAX_LIMIT` | `50` | Hard upper bound on results returned by MCP `search_torrents` |
+| `MCP_MAX_INDEXER_IDS` | `25` | Maximum indexers queried per MCP `search_torrents` call (`<= MAX_INDEXER_IDS`) |
+| `MCP_SEARCH_DEADLINE_SECONDS` | `30.0` | Total wall-clock deadline in seconds for an MCP `search_torrents` call (`<= SEARCH_DEADLINE_SECONDS`) |
+| `MCP_INSPECT_MAX_FILES` | `100` | Maximum file entries returned by MCP `inspect_torrent` (`1`–`500`) |
+| `MCP_INSPECT_TOKEN_TTL_SECONDS` | `900.0` | Lifetime in seconds for opaque `inspect_token` values issued by MCP `search_torrents` |
+| `MCP_INSPECT_TOKEN_MAX_ENTRIES` | `4096` | Maximum entries retained in the LRU-bounded opaque `inspect_token` store |
+| `MCP_SEARCH_CACHE_TTL_SECONDS` | `60.0` | TTL in seconds for normalized MCP search result caching (`0.0` disables caching) |
+| `MCP_SEARCH_CACHE_MAX_ENTRIES` | `256` | Maximum entries retained in the LRU-bounded MCP search result cache (`0` disables caching) |
+| `MCP_RATE_LIMIT_RPS` | `2.0` | Per-IP token-bucket refill rate (requests/second) on `/mcp` |
+| `MCP_RATE_LIMIT_BURST` | `10` | Per-IP token-bucket burst capacity on `/mcp` |
+| `MCP_MAX_CONCURRENT_REQUESTS_PER_IP` | `4` | Maximum concurrent in-flight `/mcp` requests allowed per client IP |
+| `MCP_IP_TRACKER_MAX_ENTRIES` | `4096` | Maximum distinct client IPs tracked in the LRU-bounded `/mcp` rate/concurrency maps |
+| `MCP_MAX_REQUEST_BODY_BYTES` | `65536` | Maximum allowed request body size in bytes on `/mcp` (returns HTTP `413` when exceeded) |
+| `MCP_TRUSTED_PROXY_IPS` | `""` | Comma-separated trusted proxy IP/CIDR allowlist permitted to supply `X-Forwarded-For` on `/mcp` |
+| `MCP_ALLOWED_HOSTS` | `localhost,127.0.0.1,[::1]` | Comma-separated allowed `Host` header values/patterns for `/mcp` DNS-rebinding protection |
+| `MCP_ALLOWED_ORIGINS` | `http://localhost,http://localhost:*,http://127.0.0.1,http://127.0.0.1:*` | Comma-separated allowed `Origin` header values/patterns for browser `/mcp` requests |
 
 #### 4. Run the API
 

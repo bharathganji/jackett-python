@@ -92,6 +92,35 @@ async def _load_cached_capabilities_snapshot(
     return await asyncio.to_thread(get_all_indexer_search_capabilities_from_cache, settings=settings)
 
 
+async def _build_indexer_task_kwargs(
+    *,
+    categories: list[str] | None,
+    force: bool,
+    preframe_sse: bool,
+    structured: StructuredSearchParams | None,
+    search_deadline: float | None,
+    circuit_breaker: CircuitBreaker | None,
+    settings: Settings | None,
+) -> dict[str, Any]:
+    extra_kwargs: dict[str, Any] = {}
+    if categories:
+        extra_kwargs["categories"] = categories
+    if force:
+        extra_kwargs["force"] = True
+    if not preframe_sse:
+        extra_kwargs["preframe_sse"] = False
+    if structured is not None and structured.is_structured:
+        extra_kwargs["structured"] = structured
+        extra_kwargs["capabilities_snapshot"] = await _load_cached_capabilities_snapshot(settings=settings)
+    if search_deadline is not None:
+        extra_kwargs["search_deadline"] = search_deadline
+    if circuit_breaker is not None:
+        extra_kwargs["circuit_breaker"] = circuit_breaker
+    if settings is not None:
+        extra_kwargs["settings"] = settings
+    return extra_kwargs
+
+
 @asynccontextmanager
 async def managed_indexer_tasks(
     indexer_ids: Iterable[str],
@@ -104,6 +133,7 @@ async def managed_indexer_tasks(
     search_deadline: float | None = None,
     circuit_breaker: CircuitBreaker | None = None,
     settings: Settings | None = None,
+    preframe_sse: bool = True,
 ) -> AsyncIterator[asyncio.Queue[dict[str, Any]]]:
     """
     Shared async context manager owning indexer search tasks.
@@ -111,20 +141,15 @@ async def managed_indexer_tasks(
     GeneratorExit, or asyncio.CancelledError so zero tasks leak.
     """
     result_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=max_queue_size)
-    extra_kwargs: dict[str, Any] = {}
-    if categories:
-        extra_kwargs["categories"] = categories
-    if force:
-        extra_kwargs["force"] = True
-    if structured is not None and structured.is_structured:
-        extra_kwargs["structured"] = structured
-        extra_kwargs["capabilities_snapshot"] = await _load_cached_capabilities_snapshot(settings=settings)
-    if search_deadline is not None:
-        extra_kwargs["search_deadline"] = search_deadline
-    if circuit_breaker is not None:
-        extra_kwargs["circuit_breaker"] = circuit_breaker
-    if settings is not None:
-        extra_kwargs["settings"] = settings
+    extra_kwargs = await _build_indexer_task_kwargs(
+        categories=categories,
+        force=force,
+        preframe_sse=preframe_sse,
+        structured=structured,
+        search_deadline=search_deadline,
+        circuit_breaker=circuit_breaker,
+        settings=settings,
+    )
     tasks: list[asyncio.Task[None]] = [
         asyncio.create_task(
             stream_jackett_results_for_indexer(indexer_id, query, result_queue, jackett_cookie, **extra_kwargs)

@@ -98,6 +98,7 @@ def _companion_overrides_for(field_name: str, value: float | int) -> dict[str, A
     elif field_name == "SEARCH_DEADLINE_SECONDS":
         overrides["INDEXER_REQUEST_TIMEOUT_SECONDS"] = float(value)
         overrides["INDEXER_TOTAL_TIMEOUT_SECONDS"] = float(value)
+        overrides["MCP_SEARCH_DEADLINE_SECONDS"] = min(30.0, float(value))
     elif field_name == "INDEXER_TOTAL_TIMEOUT_SECONDS":
         overrides["INDEXER_REQUEST_TIMEOUT_SECONDS"] = float(value)
         overrides["SEARCH_DEADLINE_SECONDS"] = max(120.0, float(value))
@@ -108,6 +109,10 @@ def _companion_overrides_for(field_name: str, value: float | int) -> dict[str, A
         overrides["DOWNLOAD_CLIENT_TIMEOUT_SECONDS"] = float(value)
     elif field_name == "DOWNLOAD_CLIENT_TIMEOUT_SECONDS":
         overrides["DOWNLOAD_BATCH_DEADLINE_SECONDS"] = max(60.0, float(value))
+    elif field_name == "MAX_INDEXER_IDS":
+        overrides["MCP_MAX_INDEXER_IDS"] = min(25, int(value))
+    elif field_name == "MCP_SEARCH_MAX_LIMIT":
+        overrides["MCP_SEARCH_DEFAULT_LIMIT"] = min(20, int(value))
     return overrides
 
 
@@ -190,6 +195,20 @@ def test_numeric_settings_preserve_defaults() -> None:
         "TORRENT_PROXY_MAX_BYTES": 10 * 1024 * 1024,
         "GZIP_MIN_BYTES": 500,
         "GZIP_COMPRESS_LEVEL": 5,
+        "MCP_SEARCH_DEFAULT_LIMIT": 20,
+        "MCP_SEARCH_MAX_LIMIT": 50,
+        "MCP_MAX_INDEXER_IDS": 25,
+        "MCP_SEARCH_DEADLINE_SECONDS": 30.0,
+        "MCP_INSPECT_MAX_FILES": 100,
+        "MCP_INSPECT_TOKEN_TTL_SECONDS": 900.0,
+        "MCP_INSPECT_TOKEN_MAX_ENTRIES": 4096,
+        "MCP_SEARCH_CACHE_TTL_SECONDS": 60.0,
+        "MCP_SEARCH_CACHE_MAX_ENTRIES": 256,
+        "MCP_RATE_LIMIT_RPS": 2.0,
+        "MCP_RATE_LIMIT_BURST": 10,
+        "MCP_MAX_CONCURRENT_REQUESTS_PER_IP": 4,
+        "MCP_IP_TRACKER_MAX_ENTRIES": 4096,
+        "MCP_MAX_REQUEST_BODY_BYTES": 65536,
     }
     numeric_fields = set(_numeric_settings_fields().keys())
     assert set(expected_defaults.keys()) == numeric_fields
@@ -209,6 +228,9 @@ def test_numeric_settings_preserve_defaults() -> None:
             "SEARCH_DEADLINE_SECONDS": 30.0,
         },
         {"DOWNLOAD_CLIENT_TIMEOUT_SECONDS": 15.0, "DOWNLOAD_BATCH_DEADLINE_SECONDS": 15.0},
+        {"MCP_SEARCH_DEFAULT_LIMIT": 25, "MCP_SEARCH_MAX_LIMIT": 25},
+        {"MCP_MAX_INDEXER_IDS": 10, "MAX_INDEXER_IDS": 10},
+        {"MCP_SEARCH_DEADLINE_SECONDS": 120.0, "SEARCH_DEADLINE_SECONDS": 120.0},
     ],
 )
 def test_settings_cross_field_invariants_accept_equal_boundaries(valid_kwargs: dict[str, Any]) -> None:
@@ -224,6 +246,9 @@ def test_settings_cross_field_invariants_accept_equal_boundaries(valid_kwargs: d
         {"INDEXER_REQUEST_TIMEOUT_SECONDS": 61.0, "INDEXER_TOTAL_TIMEOUT_SECONDS": 60.0},
         {"INDEXER_TOTAL_TIMEOUT_SECONDS": 121.0, "SEARCH_DEADLINE_SECONDS": 120.0},
         {"DOWNLOAD_CLIENT_TIMEOUT_SECONDS": 61.0, "DOWNLOAD_BATCH_DEADLINE_SECONDS": 60.0},
+        {"MCP_SEARCH_DEFAULT_LIMIT": 51, "MCP_SEARCH_MAX_LIMIT": 50},
+        {"MCP_MAX_INDEXER_IDS": 101, "MAX_INDEXER_IDS": 100},
+        {"MCP_SEARCH_DEADLINE_SECONDS": 121.0, "SEARCH_DEADLINE_SECONDS": 120.0},
     ],
 )
 def test_settings_cross_field_invariants_reject_mismatched_values(invalid_kwargs: dict[str, Any]) -> None:

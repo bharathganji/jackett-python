@@ -54,6 +54,7 @@ def _format_single_line_text(text: str, *, settings: Settings | None = None) -> 
         text,
         api_key=current_settings.API_KEY,
         base_url=current_settings.JACKETT_API_URL.rstrip("/"),
+        settings=current_settings,
     )
 
 
