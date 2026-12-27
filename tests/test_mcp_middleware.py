@@ -7,13 +7,17 @@ import httpx
 import pytest
 from starlette.types import Message, Receive, Scope, Send
 
+from app.api import create_app
 from app.api.middleware import (
     McpAbuseProtectionMiddleware,
     McpHostOriginMiddleware,
     SelectiveGZipMiddleware,
     build_cors_config,
+    build_mcp_cors_config,
 )
-from tests.conftest import AsyncBarrier
+from app.config import Settings
+from app.services.resilience import CircuitBreaker
+from tests.conftest import TEST_API_KEY, TEST_APP_AUTH_TOKEN, TEST_JACKETT_URL, AsyncBarrier
 
 
 def test_build_cors_config_includes_mcp_streamable_http_headers_and_delete() -> None:
@@ -254,3 +258,239 @@ async def test_selective_gzip_bypasses_sse_on_mcp() -> None:
     start_headers = dict(chunks_sent[0]["headers"])
     assert b"content-encoding" not in start_headers
     assert chunks_sent[1]["body"] == b"data: hello\n\n"
+
+
+async def test_mcp_abuse_middleware_multi_tuple_xff_malformed_ips_and_cf_connecting_ip() -> None:
+    wrapped = McpAbuseProtectionMiddleware(
+        _echo_ok_app,
+        rate_limit_rps=1.0,
+        rate_limit_burst=1,
+        trusted_proxy_ips="10.0.0.0/8",
+        clock=lambda: 100.0,
+    )
+
+    async def send_raw(headers: list[tuple[bytes, bytes]]) -> int:
+        sent: list[Message] = []
+
+        async def recv() -> Message:
+            return {"type": "http.request", "body": b"{}", "more_body": False}
+
+        async def capture(msg: Message) -> None:
+            sent.append(msg)
+
+        scope: Scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/mcp",
+            "headers": headers,
+            "client": ("10.1.2.3", 443),
+        }
+        await wrapped(scope, recv, capture)
+        return int(sent[0]["status"])
+
+    # Two X-Forwarded-For tuples: spoofed leading tuple + proxy-appended real IP
+    assert await send_raw([(b"x-forwarded-for", b"198.51.100.99"), (b"x-forwarded-for", b"203.0.113.5")]) == 200
+    assert await send_raw([(b"x-forwarded-for", b"198.51.100.88"), (b"x-forwarded-for", b"203.0.113.5")]) == 429
+    assert "203.0.113.5" in wrapped._buckets
+    assert "198.51.100.99" not in wrapped._buckets
+
+    # Malformed X-Forwarded-For tokens are ignored and never stored as bucket keys
+    assert await send_raw([(b"x-forwarded-for", b"not-an-ip, 203.0.113.6, bad-token")]) == 200
+    assert "not-an-ip" not in wrapped._buckets
+    assert "bad-token" not in wrapped._buckets
+    assert "203.0.113.6" in wrapped._buckets
+
+    # Single-valued valid CF-Connecting-IP works when peer is in trusted_proxies
+    assert await send_raw([(b"cf-connecting-ip", b"203.0.113.7")]) == 200
+    assert await send_raw([(b"cf-connecting-ip", b"203.0.113.7")]) == 429
+    assert "203.0.113.7" in wrapped._buckets
+
+
+async def test_mcp_host_origin_rejects_duplicate_host_and_origin_headers() -> None:
+    wrapped = McpHostOriginMiddleware(
+        _echo_ok_app,
+        allowed_hosts="localhost",
+        allowed_origins="http://localhost:*",
+    )
+
+    async def send_headers(headers: list[tuple[bytes, bytes]]) -> int:
+        sent: list[Message] = []
+
+        async def recv() -> Message:
+            return {"type": "http.request", "body": b"{}", "more_body": False}
+
+        async def capture(msg: Message) -> None:
+            sent.append(msg)
+
+        scope: Scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/mcp",
+            "headers": headers,
+            "client": ("127.0.0.1", 1234),
+        }
+        await wrapped(scope, recv, capture)
+        return int(sent[0]["status"])
+
+    # Duplicate Host headers -> 403
+    assert await send_headers([(b"host", b"localhost"), (b"host", b"evil.example")]) == 403
+    # Duplicate Origin headers -> 403
+    assert (
+        await send_headers(
+            [
+                (b"host", b"localhost"),
+                (b"origin", b"http://localhost:6274"),
+                (b"origin", b"https://evil.example"),
+            ]
+        )
+        == 403
+    )
+
+
+async def test_mcp_abuse_middleware_rejects_conflicting_content_length() -> None:
+    wrapped = McpAbuseProtectionMiddleware(_echo_ok_app, max_request_body_bytes=1024, clock=lambda: 100.0)
+    sent: list[Message] = []
+
+    async def recv() -> Message:
+        return {"type": "http.request", "body": b"{}", "more_body": False}
+
+    async def capture(msg: Message) -> None:
+        sent.append(msg)
+
+    scope: Scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/mcp",
+        "headers": [(b"content-length", b"2"), (b"content-length", b"10")],
+        "client": ("198.51.100.40", 1234),
+    }
+    await wrapped(scope, recv, capture)
+    assert sent[0]["status"] == 400
+
+
+async def test_create_app_chunked_oversized_post_returns_413_and_normal_mcp_requests_succeed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    settings = Settings(
+        JACKETT_API_URL=TEST_JACKETT_URL,
+        API_KEY=TEST_API_KEY,
+        APP_AUTH_TOKEN=TEST_APP_AUTH_TOKEN,
+        MCP_MAX_REQUEST_BODY_BYTES=64,
+    )
+    app = create_app(settings=settings, circuit_breaker_instance=CircuitBreaker(settings=settings))
+
+    async with app.router.lifespan_context(app):
+        # 1. Chunked POST /mcp exceeding 64 bytes returns HTTP 413 JSON directly with zero tracebacks
+        chunks = [
+            {"type": "http.request", "body": b'{"jsonrpc":"2.0","method":"initialize",', "more_body": True},
+            {"type": "http.request", "body": b'"params":{"padding":"' + b"a" * 80 + b'"}}', "more_body": False},
+        ]
+        chunk_iter = iter(chunks)
+        sent: list[Message] = []
+
+        async def chunked_receive() -> Message:
+            return next(chunk_iter)
+
+        async def capture_send(msg: Message) -> None:
+            sent.append(msg)
+
+        scope: Scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/mcp",
+            "raw_path": b"/mcp",
+            "query_string": b"",
+            "headers": [
+                (b"host", b"localhost:9889"),
+                (b"content-type", b"application/json"),
+                (b"accept", b"application/json, text/event-stream"),
+                (b"transfer-encoding", b"chunked"),
+            ],
+            "client": ("127.0.0.1", 5555),
+        }
+        caplog.clear()
+        with caplog.at_level("ERROR"):
+            await app(scope, chunked_receive, capture_send)
+
+        assert sent[0]["status"] == 413
+        assert b'{"detail":"Request body too large"}' in sent[1]["body"]
+        assert not caplog.records
+
+        # 2. Normal POST /mcp JSON-RPC and GET /mcp SSE passthrough work against create_app()
+        transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 5556))
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost:9889") as client:
+            ok_resp = await client.post(
+                "/mcp",
+                headers={
+                    "Host": "localhost:9889",
+                    "Accept": "application/json, text/event-stream",
+                    "Content-Type": "application/json",
+                },
+                content=b'{"jsonrpc":"2.0","id":1,"method":"ping"}',
+            )
+            assert ok_resp.status_code == 200
+            assert ok_resp.json()["result"] == {}
+
+            # GET /mcp passes through without body pre-buffering (stateless mode returns 405 Method Not Allowed)
+            get_resp = await client.get(
+                "/mcp",
+                headers={"Host": "localhost:9889", "Accept": "text/event-stream"},
+            )
+            assert get_resp.status_code in (200, 405)
+
+
+async def test_path_scoped_mcp_cors_allows_mcp_origins_without_weakening_rest_cors() -> None:
+    cfg = build_mcp_cors_config("http://localhost,http://localhost:*,http://127.0.0.1:*,http://[::1]:*")
+    assert cfg["allow_credentials"] is False
+    assert cfg["allow_origin_regex"] is not None
+
+    settings = Settings(
+        JACKETT_API_URL=TEST_JACKETT_URL,
+        API_KEY=TEST_API_KEY,
+        APP_AUTH_TOKEN=TEST_APP_AUTH_TOKEN,
+        CORS_ALLOWED_ORIGINS="",
+    )
+    app = create_app(settings=settings, circuit_breaker_instance=CircuitBreaker(settings=settings))
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 5557))
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost:9889") as client:
+            # 1. Default MCP_ALLOWED_ORIGINS allows MCP Inspector preflight on /mcp
+            mcp_preflight = await client.options(
+                "/mcp",
+                headers={
+                    "Host": "localhost:9889",
+                    "Origin": "http://localhost:6274",
+                    "Access-Control-Request-Method": "POST",
+                    "Access-Control-Request-Headers": "content-type,mcp-protocol-version",
+                },
+            )
+            assert mcp_preflight.status_code == 200
+            assert mcp_preflight.headers.get("access-control-allow-origin") == "http://localhost:6274"
+            assert "mcp-protocol-version" in mcp_preflight.headers.get("access-control-allow-headers", "").lower()
+
+            # 2. Disallowed origin on /mcp still returns HTTP 403
+            mcp_denied = await client.options(
+                "/mcp",
+                headers={
+                    "Host": "localhost:9889",
+                    "Origin": "https://evil.example",
+                    "Access-Control-Request-Method": "POST",
+                },
+            )
+            assert mcp_denied.status_code == 403
+
+            # 3. REST route /health still rejects cross-origin preflight when CORS_ALLOWED_ORIGINS is empty
+            rest_preflight = await client.options(
+                "/health",
+                headers={
+                    "Host": "localhost:9889",
+                    "Origin": "http://localhost:6274",
+                    "Access-Control-Request-Method": "GET",
+                },
+            )
+            assert rest_preflight.status_code == 400
+            assert "access-control-allow-origin" not in rest_preflight.headers

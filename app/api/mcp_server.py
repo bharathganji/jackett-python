@@ -73,17 +73,21 @@ def create_mcp_server(fastapi_app: FastAPI) -> tuple[MCPServer, Starlette]:
         name="search_torrents",
         description=(
             "Search configured Jackett torrent indexers by query, optional indexer IDs, "
-            "Torznab categories, or structured media IDs (IMDb/TMDb/TVDB, season/episode, year). "
+            "Torznab categories, or structured media filters (IMDb/TMDb/TVDB, season/episode, year, "
+            "music artist/album/track/label/genre, and book author/title/publisher). "
             "Returns bounded, deduplicated, secret-scrubbed results sorted by seeders."
         ),
         annotations=_READ_ONLY_ANNOTATIONS,
     )
     async def search_torrents(
-        query: str = Field(default="", description="Free-text search query (optional if categories or media IDs set)"),
+        query: str = Field(
+            default="",
+            description="Free-text search query (optional if categories, media IDs, or music/book filters are set)",
+        ),
         indexer_ids: list[str] | None = Field(default=None, description="Optional list of specific indexer IDs"),
         categories: list[str] | None = Field(default=None, description="Optional Torznab numeric category IDs"),
-        search_type: Literal["search", "movie", "tvsearch"] | None = Field(
-            default=None, description="Optional Torznab search mode: search, movie, or tvsearch"
+        search_type: Literal["search", "movie", "tvsearch", "music", "book"] | None = Field(
+            default=None, description="Optional Torznab search mode: search, movie, tvsearch, music, or book"
         ),
         imdb_id: str | None = Field(default=None, description="Optional IMDb ID (e.g. tt0468569)"),
         tmdb_id: str | None = Field(default=None, description="Optional positive integer TMDb ID"),
@@ -91,8 +95,21 @@ def create_mcp_server(fastapi_app: FastAPI) -> tuple[MCPServer, Starlette]:
         season: int | None = Field(default=None, ge=0, description="Optional TV season number"),
         episode: int | None = Field(default=None, ge=0, description="Optional TV episode number"),
         year: int | None = Field(default=None, ge=1870, le=2100, description="Optional release year"),
+        artist: str | None = Field(default=None, description="Optional music artist filter"),
+        album: str | None = Field(default=None, description="Optional music album filter"),
+        track: str | None = Field(default=None, description="Optional music track filter"),
+        label: str | None = Field(default=None, description="Optional music record label filter"),
+        genre: str | None = Field(default=None, description="Optional genre filter"),
+        author: str | None = Field(default=None, description="Optional book author filter"),
+        title: str | None = Field(default=None, description="Optional book title filter"),
+        publisher: str | None = Field(default=None, description="Optional book publisher filter"),
         include_mirrors: bool = Field(default=False, description="Include duplicate InfoHash mirrors across indexers"),
-        limit: int | None = Field(default=None, ge=1, description="Maximum number of results to return"),
+        limit: int | None = Field(
+            default=None,
+            ge=1,
+            le=50,
+            description="Maximum number of results to return (default 20, max 50)",
+        ),
     ) -> McpSearchOutput:
         settings, active_cb = _resolve_runtime_deps(fastapi_app)
         return await mcp_search_torrents(
@@ -106,6 +123,14 @@ def create_mcp_server(fastapi_app: FastAPI) -> tuple[MCPServer, Starlette]:
             season=season,
             episode=episode,
             year=year,
+            artist=artist,
+            album=album,
+            track=track,
+            label=label,
+            genre=genre,
+            author=author,
+            title=title,
+            publisher=publisher,
             include_mirrors=include_mirrors,
             limit=limit,
             settings=settings,

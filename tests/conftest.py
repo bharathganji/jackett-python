@@ -21,6 +21,7 @@ from app.services.jackett_client import (
     reset_indexer_semaphore,
     reset_indexer_test_locks,
 )
+from app.services.mcp_search.search import reset_in_flight_searches
 from app.services.mcp_serializer import reset_inspect_token_store
 
 TEST_APP_AUTH_TOKEN = "test-app-auth-token"
@@ -206,6 +207,7 @@ def hermetic_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Ite
     reset_indexers_http_cache()
     reset_download_client_state()
     reset_inspect_token_store()
+    reset_in_flight_searches()
     close_cpu_pool()
 
     yield
@@ -220,4 +222,5 @@ def hermetic_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Ite
     reset_indexers_http_cache()
     reset_download_client_state()
     reset_inspect_token_store()
+    reset_in_flight_searches()
     close_cpu_pool()

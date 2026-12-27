@@ -71,7 +71,7 @@ def _sanitize_description(value: Any) -> str | None:
     return stripped
 
 
-def _sanitize_string_list(
+def sanitize_string_list(
     value: Any,
     *,
     max_items: int = MAX_METADATA_LIST_ITEMS,
@@ -104,6 +104,9 @@ def _sanitize_string_list(
         if len(sanitized) >= max_items:
             break
     return sanitized or None
+
+
+_sanitize_string_list = sanitize_string_list
 
 
 def _resolve_magnet_link(

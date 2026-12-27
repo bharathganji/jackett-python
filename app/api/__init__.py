@@ -5,7 +5,6 @@ from dataclasses import dataclass
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.indexers import (
@@ -22,9 +21,11 @@ from app.api.middleware import (
     SECURITY_HEADERS,
     McpAbuseProtectionMiddleware,
     McpHostOriginMiddleware,
+    PathScopedCORSMiddleware,
     SecurityHeadersMiddleware,
     SelectiveGZipMiddleware,
     build_cors_config,
+    build_mcp_cors_config,
 )
 from app.api.routes import build_router
 from app.api.security import (
@@ -86,11 +87,13 @@ __all__ = [
     "McpAbuseProtectionMiddleware",
     "McpHostOriginMiddleware",
     "MultipleIndexerSearchRequest",
+    "PathScopedCORSMiddleware",
     "SearchCompletePayload",
     "SecurityHeadersMiddleware",
     "SelectiveGZipMiddleware",
     "app",
     "build_cors_config",
+    "build_mcp_cors_config",
     "create_app",
     "ensure_jackett_auth_and_indexers",
     "event_generator",
@@ -178,6 +181,7 @@ def create_app(
         current_settings.CORS_ALLOWED_ORIGINS,
         allow_credentials=current_settings.CORS_ALLOW_CREDENTIALS,
     )
+    mcp_cors_config = build_mcp_cors_config(current_settings.MCP_ALLOWED_ORIGINS)
 
     fastapi_app = FastAPI(
         title="Jackett Python API",
@@ -207,7 +211,11 @@ def create_app(
         max_request_body_bytes=current_settings.MCP_MAX_REQUEST_BODY_BYTES,
         trusted_proxy_ips=current_settings.MCP_TRUSTED_PROXY_IPS,
     )
-    fastapi_app.add_middleware(CORSMiddleware, **cors_config)
+    fastapi_app.add_middleware(
+        PathScopedCORSMiddleware,
+        rest_cors_config=cors_config,
+        mcp_cors_config=mcp_cors_config,
+    )
     fastapi_app.add_middleware(
         McpHostOriginMiddleware,
         allowed_hosts=current_settings.MCP_ALLOWED_HOSTS,

@@ -33,24 +33,13 @@ def test_all_settings_fields_documented_in_env_example_and_readme() -> None:
     assert not missing_in_readme, f"Settings missing from README.md: {missing_in_readme}"
 
 
-def test_core_and_download_settings_present_in_docker_compose() -> None:
+def test_all_settings_present_in_docker_compose() -> None:
     compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     compose_keys = _extract_compose_env_keys(compose)
 
-    required_keys = {
-        "JACKETT_API_URL",
-        "API_KEY",
-        "APP_AUTH_TOKEN",
-        "QBITTORRENT_URL",
-        "TRANSMISSION_URL",
-        "TRANSMISSION_DEFAULT_LABELS",
-        "DOWNLOAD_ALLOWED_SAVE_PATHS",
-        "TORZNAB_UNSUPPORTED_CACHE_TTL_SECONDS",
-        "TORZNAB_XML_PARSE_WORKERS",
-        "TORZNAB_XML_PROCESS_POOL_MIN_BYTES",
-    }
-    missing = sorted(required_keys - compose_keys)
-    assert not missing, f"Required settings missing from docker-compose.yml: {missing}"
+    settings_fields = set(Settings.model_fields.keys())
+    missing = sorted(settings_fields - compose_keys)
+    assert not missing, f"Settings missing from docker-compose.yml: {missing}"
 
 
 def test_all_openapi_routes_documented_in_readme() -> None:

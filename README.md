@@ -43,9 +43,9 @@ PORT=9889
 - `GET /` returns a basic API welcome message and `GET /health` remains unauthenticated and returns `{"status": "ok"}` for container healthchecks.
 - **Public Read-Only MCP Server (`POST /mcp`):** Exposes a stateless Streamable HTTP Model Context Protocol (MCP) endpoint at `/mcp` without requiring `APP_AUTH_TOKEN`, isolating private `/downloads/*` and `/indexers/{indexer_id}/test` routes. It registers exactly three read-only tools:
   - `list_indexers`: Lists configured indexers, categories, subcategories, tags, search capabilities, and live circuit breaker status (`refresh=False`).
-  - `search_torrents`: Executes bounded, deduplicated, TTL-cached (`force=False`) torrent searches returning secret-scrubbed public metadata (omitting `DownloadLink` and internal `JACKETT_API_URL`/`jackett_apikey` URLs) and short-lived opaque `inspect_token` values for `.torrent` inspection.
+  - `search_torrents`: Executes bounded, deduplicated, single-flight coalesced, TTL-cached (`force=False`) torrent searches across `search`, `movie`, `tvsearch`, `music` (`artist`, `album`, `track`, `label`, `genre`), and `book` (`author`, `title`, `publisher`) modes, returning secret-scrubbed public metadata (including sanitized `Genres`, `Tags`, and public `Comments`, while omitting `DownloadLink`, tracker passkeys, and internal `JACKETT_API_URL`/`jackett_apikey` URLs) and short-lived opaque `inspect_token` values for `.torrent` inspection.
   - `inspect_torrent`: Safely inspects a `magnet:` URI or an opaque `inspect_token` returned by `search_torrents` (rejecting raw HTTP(S) URLs, forged tokens, and expired tokens) with file-list truncation capped by `MCP_INSPECT_MAX_FILES`.
-  - **DNS-Rebinding, CORS & Reverse-Proxy Notes:** `/mcp` validates `Host` against `MCP_ALLOWED_HOSTS` and optional `Origin` against `MCP_ALLOWED_ORIGINS` (returning HTTP `403` on disallowed values; missing `Origin` is permitted for non-browser MCP clients when `Host` is allowed). CORS allows `DELETE` and the Streamable HTTP headers `Mcp-Session-Id`, `MCP-Protocol-Version`, and `Last-Event-ID` (exposing `Mcp-Session-Id`). When deploying behind a reverse proxy (e.g. Cloudflare Pages or nginx), include the public hostname in `MCP_ALLOWED_HOSTS`, configure `MCP_TRUSTED_PROXY_IPS` only for trusted proxy CIDRs if forwarding `X-Forwarded-For`, and ensure the proxy does not inject `APP_AUTH_TOKEN` on `/mcp`.
+  - **DNS-Rebinding, CORS & Reverse-Proxy Notes:** `/mcp` validates `Host` against `MCP_ALLOWED_HOSTS` and optional `Origin` against `MCP_ALLOWED_ORIGINS` (returning HTTP `403` on disallowed or duplicate values; missing `Origin` is permitted for non-browser MCP clients when `Host` is allowed). Path-scoped CORS applies `MCP_ALLOWED_ORIGINS` (with `allow_credentials=False`) to `/mcp` while keeping `CORS_ALLOWED_ORIGINS` isolated to REST routes, allowing `DELETE` and the Streamable HTTP headers `Mcp-Session-Id`, `MCP-Protocol-Version`, and `Last-Event-ID` (exposing `Mcp-Session-Id`). All `Settings` and `MCP_*` environment variables are forwarded in `docker-compose.yml`. When deploying behind a reverse proxy (e.g. Cloudflare Pages or nginx), include the public hostname in `MCP_ALLOWED_HOSTS`, configure `MCP_TRUSTED_PROXY_IPS` only for trusted proxy CIDRs if forwarding `X-Forwarded-For` or `CF-Connecting-IP`, and ensure the proxy does not inject `APP_AUTH_TOKEN` on `/mcp`.
 - `CORS_ALLOWED_ORIGINS` accepts a comma-separated list of explicit origins. `CORS_ALLOW_CREDENTIALS` defaults to `false` and cannot be `true` when `*` is configured.
 
 Optional tuning environment variables (with defaults):
@@ -155,19 +155,22 @@ app/
         __init__.py         # FastAPI app factory, lifespan, and AppState
         downloads.py        # /downloads/* routes (clients, torrent, torrent/inspect, torrents, torrents/action, speed-limit, send)
         indexers.py         # Singleflight indexer catalog loading & cooldown
-        middleware.py       # SecurityHeadersMiddleware and CORS configuration
+        mcp_server.py       # Stateless Streamable HTTP MCPServer (/mcp) with read-only tools
+        middleware/         # ASGI middlewares (security.py, gzip.py, mcp_guard.py)
         routes.py           # HTTP & SSE route handlers (/, /health, /indexers, /indexers/{indexer_id}/test, /search*)
         security.py         # Bearer token auth, request settings DI, and input validation
         streaming.py        # SSE framing, coalesced queue draining, and event generators
     services/
         auth.py             # Jackett cookie login flow, budget-bounded refresh, & auth-retry wrapper
         bencode.py          # Strict bounds- and depth-checked single-pass bencode parser
-        cache.py            # In-memory & diskcache-based caching, O(1) capability map, negative Torznab/browse cache
+        cache/              # In-memory & diskcache-based caching, O(1) capability map, negative Torznab/browse cache, MCP search cache
         cpu_pool.py         # Self-healing ProcessPoolExecutor with thread fallback for XML & bencode parsing
         download_clients/   # Isolated qBittorrent/ & Transmission/ subpackages (schemas, config, http, adapters, service)
         download_helpers.py # Save-path validation, infohash extraction, shared telemetry & torrent normalization
         http_client.py      # Pooled httpx.AsyncClient & URL/error sanitization
         jackett_client/     # Jackett API client package (pool, retry, torznab_search, search, indexers, probe, stream)
+        mcp_search/         # MCP search aggregation, single-flight coalescing, schemas, and torrent/magnet inspection
+        mcp_serializer.py   # Public MCP result serializer, magnet/URL scrubbing, and opaque inspect_token store
         resilience.py       # CircuitBreaker, semaphore, execution budgets, and retry backoff
         torrent_proxy/      # SSRF-hardened torrent proxy package (validation, fetch, stream, inspect)
         torznab.py          # Expat-hardened Torznab XML parsing, capabilities, and fallback query synthesis
