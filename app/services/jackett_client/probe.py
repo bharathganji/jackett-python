@@ -18,13 +18,45 @@ from app.services.jackett_client.pool import (
 )
 
 
+class IndexerProbeResult(tuple[bool, float, str | None]):
+    """3-tuple (ok, latency_ms, error) carrying circuit-breaker failure policy."""
+
+    should_record_circuit_failure: bool
+
+    def __new__(
+        cls,
+        ok: bool,
+        latency_ms: float,
+        error: str | None,
+        *,
+        should_record_circuit_failure: bool | None = None,
+    ) -> "IndexerProbeResult":
+        instance = super().__new__(cls, (ok, latency_ms, error))
+        instance.should_record_circuit_failure = (
+            (not ok) if should_record_circuit_failure is None else should_record_circuit_failure
+        )
+        return instance
+
+
+def _parse_probe_error_detail(response: httpx.Response, *, api_key: str, base_url: str) -> str:
+    raw_detail = ""
+    try:
+        body = json.loads(response.content)
+        if isinstance(body, dict):
+            raw_detail = str(body.get("error") or body.get("result") or body.get("message") or "")
+    except (json.JSONDecodeError, ValueError, TypeError):
+        raw_detail = response.text[:300]
+    safe_detail = sanitize_error_text(raw_detail, api_key=api_key, base_url=base_url)
+    return safe_detail or f"Upstream indexer test failed (HTTP {response.status_code})"
+
+
 async def test_jackett_indexer(
     indexer_id: str,
     jackett_cookie: str,
     *,
     client: httpx.AsyncClient | None = None,
     settings: Settings | None = None,
-) -> tuple[bool, float, str | None]:
+) -> IndexerProbeResult:
     """
     Probe a single configured Jackett indexer via `/api/v2.0/indexers/{indexer_id}/test`
     with bounded timeout and per-indexer concurrency guard.
@@ -81,27 +113,42 @@ async def test_jackett_indexer(
                     )
             latency_ms = round((time.monotonic() - started) * 1000.0, 1)
             if 200 <= response.status_code < 300:
-                return True, latency_ms, None
+                return IndexerProbeResult(True, latency_ms, None, should_record_circuit_failure=False)
 
-            raw_detail = ""
-            try:
-                body = json.loads(response.content)
-                if isinstance(body, dict):
-                    raw_detail = str(body.get("error") or body.get("result") or body.get("message") or "")
-            except (json.JSONDecodeError, ValueError, TypeError):
-                raw_detail = response.text[:300]
-            safe_detail = sanitize_error_text(raw_detail, api_key=api_key, base_url=base_url)
-            error_msg = safe_detail or f"Upstream indexer test failed (HTTP {response.status_code})"
-            return False, latency_ms, error_msg
+            error_msg = _parse_probe_error_detail(response, api_key=api_key, base_url=base_url)
+            return IndexerProbeResult(False, latency_ms, error_msg, should_record_circuit_failure=True)
         except (HTTPException, JackettAuthError):
             raise
+        except httpx.PoolTimeout:
+            latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+            return IndexerProbeResult(
+                False,
+                latency_ms,
+                "HTTP connection pool timeout while testing upstream indexer",
+                should_record_circuit_failure=False,
+            )
         except (httpx.TimeoutException, IndexerQueueTimeoutError):
             latency_ms = round((time.monotonic() - started) * 1000.0, 1)
-            return False, latency_ms, "Timeout testing upstream indexer"
+            return IndexerProbeResult(
+                False,
+                latency_ms,
+                "Timeout testing upstream indexer",
+                should_record_circuit_failure=True,
+            )
         except httpx.HTTPError:
             latency_ms = round((time.monotonic() - started) * 1000.0, 1)
-            return False, latency_ms, "Error connecting to upstream indexer"
+            return IndexerProbeResult(
+                False,
+                latency_ms,
+                "Error connecting to upstream indexer",
+                should_record_circuit_failure=True,
+            )
         except Exception as exc:  # noqa: BLE001
             latency_ms = round((time.monotonic() - started) * 1000.0, 1)
             safe_msg = sanitize_error_text(str(exc), api_key=api_key, base_url=base_url)
-            return False, latency_ms, safe_msg or "Unexpected error testing upstream indexer"
+            return IndexerProbeResult(
+                False,
+                latency_ms,
+                safe_msg or "Unexpected error testing upstream indexer",
+                should_record_circuit_failure=True,
+            )

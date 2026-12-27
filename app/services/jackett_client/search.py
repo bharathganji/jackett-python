@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from typing import Any
+from typing import Any, Literal, overload
 
 import httpx
 
@@ -10,17 +10,24 @@ from app.services.cache import (
     clear_browse_backend_unsupported_in_cache,
     clear_torznab_unsupported_in_cache,
     get_indexer_search_capabilities_from_cache,
-    is_browse_backend_unsupported_in_cache,
     is_torznab_query_unsupported_in_cache,
-    record_browse_backend_unsupported_in_cache,
     record_torznab_unsupported_in_cache,
+)
+from app.services.jackett_client.browse import (
+    _check_browse_negative_cache,
+    _fetch_browse_torznab_fallback,
+    _handle_browse_json_status_error,
+    _normalize_browse_category_scope,
 )
 from app.services.jackett_client.pool import _build_jackett_headers
 from app.services.jackett_client.retry import (
     _execute_indexer_fetch,
+    _fetch_framed_results_once,
     _fetch_results_once,
 )
-from app.services.jackett_client.torznab_search import _fetch_torznab_results_from_jackett
+from app.services.jackett_client.torznab_search import (
+    _dispatch_torznab_structured_fetch,
+)
 from app.services.resilience import get_indexer_semaphore
 from app.services.torznab import (
     IndexerSearchCapabilities,
@@ -31,96 +38,9 @@ from app.services.torznab import (
     resolve_torznab_function,
     synthesize_fallback_text_query,
 )
+from app.services.utils import FramedSearchResult
 
 logger = logging.getLogger(__name__)
-
-
-def _normalize_browse_category_scope(categories: list[str] | None) -> tuple[str, ...]:
-    if not categories:
-        return ()
-    return tuple(sorted({c.strip() for c in categories if c and c.strip()}))
-
-
-async def _fetch_browse_torznab_fallback(
-    indexer_id: str,
-    jackett_cookie: str,
-    category_scope: tuple[str, ...],
-    *,
-    client: httpx.AsyncClient | None = None,
-    categories: list[str] | None = None,
-    search_deadline: float | None = None,
-    force: bool = False,
-    settings: Settings | None = None,
-) -> list[dict[str, Any]]:
-    try:
-        results = await _fetch_torznab_results_from_jackett(
-            indexer_id,
-            "",
-            jackett_cookie,
-            StructuredSearchParams(),
-            client=client,
-            categories=categories,
-            search_deadline=search_deadline,
-            settings=settings,
-        )
-        if force:
-            clear_browse_backend_unsupported_in_cache(indexer_id, "torznab", category_scope)
-        return results
-    except TorznabUnsupportedError as exc:
-        cache_scope = () if exc.is_function_level else category_scope
-        record_browse_backend_unsupported_in_cache(indexer_id, "torznab", cache_scope, settings=settings)
-        return []
-
-
-def _check_browse_negative_cache(
-    indexer_id: str,
-    cleaned_query: str,
-    category_scope: tuple[str, ...],
-    *,
-    force: bool,
-) -> str | None:
-    """Return 'empty' if both backends are negatively cached, 'torznab' if only JSON is cached, else None."""
-    if cleaned_query or force:
-        return None
-    json_neg = is_browse_backend_unsupported_in_cache(indexer_id, "json", category_scope)
-    if not json_neg:
-        return None
-    if is_browse_backend_unsupported_in_cache(indexer_id, "torznab", category_scope):
-        return "empty"
-    return "torznab"
-
-
-async def _handle_browse_json_status_error(
-    exc: httpx.HTTPStatusError,
-    indexer_id: str,
-    jackett_cookie: str,
-    category_scope: tuple[str, ...],
-    *,
-    client: httpx.AsyncClient | None,
-    categories: list[str] | None,
-    search_deadline: float | None,
-    force: bool,
-    settings: Settings | None = None,
-) -> list[dict[str, Any]]:
-    json_scope = () if exc.response.status_code == 501 else category_scope
-    record_browse_backend_unsupported_in_cache(indexer_id, "json", json_scope, settings=settings)
-    if not force and is_browse_backend_unsupported_in_cache(indexer_id, "torznab", category_scope):
-        return []
-    logger.info(
-        "JSON queryless browse rejected by indexer %r (HTTP %s); falling back to Torznab XML browse",
-        indexer_id,
-        exc.response.status_code,
-    )
-    return await _fetch_browse_torznab_fallback(
-        indexer_id,
-        jackett_cookie,
-        category_scope,
-        client=client,
-        categories=categories,
-        search_deadline=search_deadline,
-        force=force,
-        settings=settings,
-    )
 
 
 def _build_jackett_search_params(
@@ -136,6 +56,7 @@ def _build_jackett_search_params(
     return params
 
 
+@overload
 async def _fetch_results_from_jackett(
     indexer_id: str,
     query: str,
@@ -146,7 +67,37 @@ async def _fetch_results_from_jackett(
     search_deadline: float | None = None,
     force: bool = False,
     settings: Settings | None = None,
-) -> list[dict[str, Any]]:
+    preframe_sse: Literal[False] = False,
+) -> list[dict[str, Any]]: ...
+
+
+@overload
+async def _fetch_results_from_jackett(
+    indexer_id: str,
+    query: str,
+    jackett_cookie: str,
+    client: httpx.AsyncClient | None = None,
+    categories: list[str] | None = None,
+    *,
+    search_deadline: float | None = None,
+    force: bool = False,
+    settings: Settings | None = None,
+    preframe_sse: Literal[True],
+) -> list[FramedSearchResult]: ...
+
+
+async def _fetch_results_from_jackett(
+    indexer_id: str,
+    query: str,
+    jackett_cookie: str,
+    client: httpx.AsyncClient | None = None,
+    categories: list[str] | None = None,
+    *,
+    search_deadline: float | None = None,
+    force: bool = False,
+    settings: Settings | None = None,
+    preframe_sse: bool = False,
+) -> list[dict[str, Any]] | list[FramedSearchResult]:
     """
     Fetch results from the Jackett API for a single indexer with bounded retries,
     per-attempt concurrency semaphore acquisition, and a post-acquire per-indexer timeout budget.
@@ -173,6 +124,7 @@ async def _fetch_results_from_jackett(
             categories=categories,
             search_deadline=search_deadline,
             settings=settings,
+            preframe_sse=preframe_sse,
         )
 
     current_settings = settings or get_settings()
@@ -187,7 +139,20 @@ async def _fetch_results_from_jackett(
         active_client: httpx.AsyncClient,
         attempt_timeout: float,
         budget: IndexerExecutionBudget,
-    ) -> list[dict[str, Any]]:
+    ) -> list[dict[str, Any]] | list[FramedSearchResult]:
+        if preframe_sse:
+            return await _fetch_framed_results_once(
+                active_client,
+                indexer_id,
+                url,
+                params,
+                headers,
+                cookie,
+                timeout=attempt_timeout,
+                semaphore=semaphore,
+                budget=budget,
+                settings=current_settings,
+            )
         return await _fetch_results_once(
             active_client,
             url,
@@ -224,6 +189,7 @@ async def _fetch_results_from_jackett(
                 search_deadline=search_deadline,
                 force=force,
                 settings=current_settings,
+                preframe_sse=preframe_sse,
             )
         raise
 
@@ -238,6 +204,7 @@ async def _resolve_indexer_capabilities(
     return await asyncio.to_thread(get_indexer_search_capabilities_from_cache, indexer_id, settings=settings)
 
 
+@overload
 async def _fetch_structured_with_fallback(
     indexer_id: str,
     query: str,
@@ -250,7 +217,41 @@ async def _fetch_structured_with_fallback(
     search_deadline: float | None = None,
     force: bool = False,
     settings: Settings | None = None,
-) -> list[dict[str, Any]]:
+    preframe_sse: Literal[False] = False,
+) -> list[dict[str, Any]]: ...
+
+
+@overload
+async def _fetch_structured_with_fallback(
+    indexer_id: str,
+    query: str,
+    jackett_cookie: str,
+    structured: StructuredSearchParams,
+    *,
+    client: httpx.AsyncClient | None = None,
+    categories: list[str] | None = None,
+    capabilities_snapshot: dict[str, IndexerSearchCapabilities] | None = None,
+    search_deadline: float | None = None,
+    force: bool = False,
+    settings: Settings | None = None,
+    preframe_sse: Literal[True],
+) -> list[FramedSearchResult]: ...
+
+
+async def _fetch_structured_with_fallback(
+    indexer_id: str,
+    query: str,
+    jackett_cookie: str,
+    structured: StructuredSearchParams,
+    *,
+    client: httpx.AsyncClient | None = None,
+    categories: list[str] | None = None,
+    capabilities_snapshot: dict[str, IndexerSearchCapabilities] | None = None,
+    search_deadline: float | None = None,
+    force: bool = False,
+    settings: Settings | None = None,
+    preframe_sse: bool = False,
+) -> list[dict[str, Any]] | list[FramedSearchResult]:
     """
     Dispatch a structured search to Torznab XML when supported, falling back gracefully to
     Jackett's JSON manual search with a synthesized text query when unsupported.
@@ -268,7 +269,7 @@ async def _fetch_structured_with_fallback(
         )
     elif indexer_supports_structured_search(caps, structured, query):
         try:
-            results = await _fetch_torznab_results_from_jackett(
+            results = await _dispatch_torznab_structured_fetch(
                 indexer_id,
                 query,
                 jackett_cookie,
@@ -277,6 +278,7 @@ async def _fetch_structured_with_fallback(
                 categories=categories,
                 search_deadline=search_deadline,
                 settings=settings,
+                preframe_sse=preframe_sse,
             )
             if force:
                 clear_torznab_unsupported_in_cache(indexer_id, torznab_func, param_scope)
@@ -297,18 +299,25 @@ async def _fetch_structured_with_fallback(
     fallback_query = synthesize_fallback_text_query(query, structured)
     if not fallback_query:
         return []
-    extra_kwargs: dict[str, Any] = {}
-    if force:
-        extra_kwargs["force"] = True
-    if settings is not None:
-        extra_kwargs["settings"] = settings
-    if categories:
-        extra_kwargs["categories"] = categories
+    if preframe_sse:
+        return await _fetch_results_from_jackett(
+            indexer_id,
+            fallback_query,
+            jackett_cookie,
+            client=client,
+            categories=categories or None,
+            search_deadline=search_deadline,
+            force=force,
+            settings=settings,
+            preframe_sse=True,
+        )
     return await _fetch_results_from_jackett(
         indexer_id,
         fallback_query,
         jackett_cookie,
         client=client,
+        categories=categories or None,
         search_deadline=search_deadline,
-        **extra_kwargs,
+        force=force,
+        settings=settings,
     )

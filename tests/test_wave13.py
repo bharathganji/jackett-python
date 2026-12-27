@@ -411,6 +411,13 @@ async def test_qb_incremental_rid_sync_merges_deltas_and_normalizes_only_changed
             wraps=__import__("app.services.download_helpers", fromlist=["normalize_qb_torrent"]).normalize_qb_torrent,
         ) as spy_norm,
         patch(
+            "app.services.download_clients.sync_common.assemble_torrents_response_json_from_fragments",
+            wraps=__import__(
+                "app.services.download_clients.sync_common",
+                fromlist=["assemble_torrents_response_json_from_fragments"],
+            ).assemble_torrents_response_json_from_fragments,
+        ) as spy_assemble,
+        patch(
             "app.services.download_clients.qbittorrent.sync_state._encode_torrents_response_json",
             wraps=__import__(
                 "app.services.download_clients.qbittorrent.sync_state",
@@ -418,13 +425,14 @@ async def test_qb_incremental_rid_sync_merges_deltas_and_normalizes_only_changed
             )._encode_torrents_response_json,
         ) as spy_encode,
     ):
-        # Poll 1: full snapshot (2 torrents normalized, 1 encode)
+        # Poll 1: full snapshot (2 torrents normalized, 1 fragment assembly, 0 full-list fallback encodes)
         raw1 = await list_download_torrents_json("qbittorrent")
         data1 = json.loads(raw1)
         assert len(data1["torrents"]) == 2
         assert data1["free_space_bytes"] == 50000
         assert spy_norm.call_count == 2
-        assert spy_encode.call_count == 1
+        assert spy_assemble.call_count == 1
+        assert spy_encode.call_count == 0
 
         # Poll 2: delta (only h1 and h3 normalized -> +2 calls, not all existing; h2 removed)
         raw2 = await list_download_torrents_json("qbittorrent")
@@ -436,13 +444,15 @@ async def test_qb_incremental_rid_sync_merges_deltas_and_normalizes_only_changed
         assert data2["download_speed"] == 300
         assert data2["free_space_bytes"] == 50000
         assert spy_norm.call_count == 4
-        assert spy_encode.call_count == 2
+        assert spy_assemble.call_count == 2
+        assert spy_encode.call_count == 0
 
-        # Poll 3: unchanged delta -> 0 normalizations, 0 re-encodes (reuses cached JSON bytes!)
+        # Poll 3: unchanged delta -> 0 normalizations, 0 re-assemblies (reuses cached JSON bytes!)
         raw3 = await list_download_torrents_json("qbittorrent")
         assert raw3 is raw2
         assert spy_norm.call_count == 4
-        assert spy_encode.call_count == 2
+        assert spy_assemble.call_count == 2
+        assert spy_encode.call_count == 0
 
         # Poll 4: full_update=True replaces entire catalog
         raw4 = await list_download_torrents_json("qbittorrent")

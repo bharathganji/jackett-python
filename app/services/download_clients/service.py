@@ -1,4 +1,3 @@
-import asyncio
 import logging
 from typing import Any
 
@@ -10,6 +9,7 @@ from app.services.download_clients.config import (
 )
 from app.services.download_clients.http import _translate_download_client_errors
 from app.services.download_clients.mutations import _validate_action_hashes as _validate_action_hashes
+from app.services.download_clients.probe_cache import _probe_download_clients_cached
 from app.services.download_clients.qbittorrent import (
     _list_qb_torrents_json,
     _list_qb_torrents_payload,
@@ -56,15 +56,15 @@ async def list_download_clients(settings: Settings | None = None) -> DownloadCli
     if not configured:
         return DownloadClientsResponse(clients=[], default_client_id=None)
 
-    timeout = current.DOWNLOAD_CLIENT_TIMEOUT_SECONDS
-    tasks = [
-        _probe_qbittorrent(cfg, timeout) if cfg.type == "qbittorrent" else _probe_transmission(cfg, timeout)
-        for cfg in configured
-    ]
-    probed = await asyncio.gather(*tasks)
-    return DownloadClientsResponse(
-        clients=list(probed),
-        default_client_id=resolve_default_client_id(configured, current),
+    default_client_id = resolve_default_client_id(configured, current)
+    return await _probe_download_clients_cached(
+        configured,
+        default_client_id,
+        probe_client=lambda cfg, t: (
+            _probe_qbittorrent(cfg, t) if cfg.type == "qbittorrent" else _probe_transmission(cfg, t)
+        ),
+        timeout=current.DOWNLOAD_CLIENT_TIMEOUT_SECONDS,
+        ttl=current.DOWNLOAD_CLIENTS_CACHE_TTL_SECONDS,
     )
 
 

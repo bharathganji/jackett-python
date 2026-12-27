@@ -200,6 +200,7 @@ class _QbSessionState:
     sync_updated_at: float = 0.0
     sync_raw_torrents: dict[str, dict[str, Any]] = field(default_factory=dict)
     sync_normalized_torrents: dict[str, dict[str, Any]] = field(default_factory=dict)
+    sync_torrent_json_fragments: dict[str, bytes] = field(default_factory=dict)
     sync_server_state: dict[str, Any] = field(default_factory=dict)
     sync_telemetry: dict[str, Any] = field(default_factory=dict)
     sync_cached_client_id: str | None = None
@@ -223,6 +224,7 @@ class _QbSessionState:
         self.sync_updated_at = 0.0
         self.sync_raw_torrents.clear()
         self.sync_normalized_torrents.clear()
+        self.sync_torrent_json_fragments.clear()
         self.sync_server_state.clear()
         self.sync_telemetry.clear()
         self.invalidate_sync_response_cache()
@@ -239,12 +241,15 @@ class _TransmissionSessionState:
     cached_labels: list[str] = field(default_factory=list)
     labels_cached_until: float = 0.0
     labels_flight: _LabelsFlight | None = None
+    sync_generation: int = 0
     sync_initialized: bool = False
     sync_session_id: str | None = None
     sync_last_updated_at: float = 0.0
     sync_last_full_at: float = 0.0
     sync_id_to_hash: dict[int, str] = field(default_factory=dict)
     sync_normalized_torrents: dict[str, dict[str, Any]] = field(default_factory=dict)
+    sync_torrent_json_fragments: dict[str, bytes] = field(default_factory=dict)
+    sync_label_counts: dict[str, int] = field(default_factory=dict)
     sync_telemetry: dict[str, Any] = field(default_factory=dict)
     sync_cached_client_id: str | None = None
     sync_cached_json: bytes | None = None
@@ -264,12 +269,15 @@ class _TransmissionSessionState:
         self.sync_cached_gzip_level = None
 
     def reset_sync_cache(self) -> None:
+        self.sync_generation += 1
         self.sync_initialized = False
         self.sync_session_id = None
         self.sync_last_updated_at = 0.0
         self.sync_last_full_at = 0.0
         self.sync_id_to_hash.clear()
         self.sync_normalized_torrents.clear()
+        self.sync_torrent_json_fragments.clear()
+        self.sync_label_counts.clear()
         self.sync_telemetry.clear()
         self.invalidate_sync_response_cache()
 

@@ -21,6 +21,7 @@ from app.services.jackett_client.pool import (
     _is_retryable_exception,
 )
 from app.services.resilience import compute_retry_delay
+from app.services.utils import FramedSearchResult, frame_search_results
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +57,27 @@ async def _parse_jackett_search_json_offloaded(
     )
 
 
+def _parse_and_frame_jackett_search_json(content: bytes, indexer_id: str) -> list[FramedSearchResult]:
+    return frame_search_results(_parse_jackett_search_json(content), indexer_id)
+
+
+async def _parse_and_frame_jackett_search_json_offloaded(
+    content: bytes,
+    indexer_id: str,
+    settings: Settings | None = None,
+) -> list[FramedSearchResult]:
+    current = settings or get_settings()
+    if current.TORZNAB_XML_PARSE_WORKERS <= 0 or len(content) < current.JACKETT_JSON_PROCESS_POOL_MIN_BYTES:
+        return _parse_and_frame_jackett_search_json(content, indexer_id)
+
+    return await run_in_cpu_pool_with_fallback(
+        _parse_and_frame_jackett_search_json,
+        content,
+        indexer_id,
+        settings=current,
+    )
+
+
 async def _fetch_results_once(
     client: httpx.AsyncClient,
     url: str,
@@ -83,10 +105,38 @@ async def _fetch_results_once(
     return await _parse_jackett_search_json_offloaded(response.content, settings=settings)
 
 
-async def _run_indexer_fetch_with_retries(
+async def _fetch_framed_results_once(
+    client: httpx.AsyncClient,
+    indexer_id: str,
+    url: str,
+    params: dict[str, Any],
+    headers: dict[str, str],
+    cookie: str,
+    timeout: float = 30.0,
+    semaphore: asyncio.Semaphore | None = None,
+    budget: IndexerExecutionBudget | None = None,
+    *,
+    settings: Settings | None = None,
+) -> list[FramedSearchResult]:
+    response = await _get_with_auth_retry(
+        client,
+        url,
+        params,
+        headers,
+        cookie,
+        timeout=timeout,
+        semaphore=semaphore,
+        budget=budget,
+        settings=settings,
+    )
+    response.raise_for_status()
+    return await _parse_and_frame_jackett_search_json_offloaded(response.content, indexer_id, settings=settings)
+
+
+async def _run_indexer_fetch_with_retries[T](
     active_client: httpx.AsyncClient,
     indexer_id: str,
-    fetch_once: Callable[[httpx.AsyncClient, float, IndexerExecutionBudget], Awaitable[list[dict[str, Any]]]],
+    fetch_once: Callable[[httpx.AsyncClient, float, IndexerExecutionBudget], Awaitable[T]],
     *,
     mode_label: str,
     max_retries: int,
@@ -94,7 +144,7 @@ async def _run_indexer_fetch_with_retries(
     request_timeout: float,
     total_timeout: float,
     search_deadline: float,
-) -> list[dict[str, Any]]:
+) -> T:
     budget = IndexerExecutionBudget(total_timeout=total_timeout, search_deadline=search_deadline)
     attempt = 0
 
@@ -129,15 +179,15 @@ async def _run_indexer_fetch_with_retries(
             await asyncio.sleep(delay)
 
 
-async def _execute_indexer_fetch(
+async def _execute_indexer_fetch[T](
     indexer_id: str,
-    fetch_once: Callable[[httpx.AsyncClient, float, IndexerExecutionBudget], Awaitable[list[dict[str, Any]]]],
+    fetch_once: Callable[[httpx.AsyncClient, float, IndexerExecutionBudget], Awaitable[T]],
     *,
     mode_label: str,
     client: httpx.AsyncClient | None = None,
     settings: Settings | None = None,
     search_deadline: float | None = None,
-) -> list[dict[str, Any]]:
+) -> T:
     current_settings = settings or get_settings()
     request_timeout = current_settings.INDEXER_REQUEST_TIMEOUT_SECONDS
     total_timeout = current_settings.INDEXER_TOTAL_TIMEOUT_SECONDS

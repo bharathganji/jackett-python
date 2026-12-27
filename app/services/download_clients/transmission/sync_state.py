@@ -11,6 +11,7 @@ from app.services.download_clients.sync_common import (
     SYNC_JSON_OFFLOAD_MIN_BYTES,
     SYNC_NORMALIZE_OFFLOAD_MIN_ITEMS,
     decode_json_bytes,
+    encode_torrent_fragment_json,
     encode_torrents_response_json,
     ensure_cached_sync_json,
 )
@@ -65,18 +66,55 @@ async def _decode_tr_sync_body(response: httpx.Response) -> dict[str, Any] | Non
     return body
 
 
+def _extract_entry_labels(entry: dict[str, Any]) -> set[str]:
+    raw_tags = entry.get("tags")
+    if not isinstance(raw_tags, list):
+        return set()
+    labels: set[str] = set()
+    for tag in raw_tags:
+        if isinstance(tag, str):
+            cleaned = tag.strip()
+            if cleaned:
+                labels.add(cleaned)
+    return labels
+
+
+def _update_label_counts_for_torrent(
+    label_counts: dict[str, int],
+    old_entry: dict[str, Any] | None,
+    new_entry: dict[str, Any] | None,
+) -> bool:
+    """Update reference-counted labels for one torrent; return True if label membership changed."""
+    old_labels = _extract_entry_labels(old_entry) if old_entry is not None else set()
+    new_labels = _extract_entry_labels(new_entry) if new_entry is not None else set()
+    if old_labels == new_labels:
+        return False
+
+    membership_changed = False
+    for lbl in old_labels - new_labels:
+        remaining = label_counts.get(lbl, 0) - 1
+        if remaining <= 0:
+            if lbl in label_counts:
+                del label_counts[lbl]
+                membership_changed = True
+        else:
+            label_counts[lbl] = remaining
+
+    for lbl in new_labels - old_labels:
+        prev = label_counts.get(lbl, 0)
+        label_counts[lbl] = prev + 1
+        if prev <= 0:
+            membership_changed = True
+
+    return membership_changed
+
+
 def _derive_sorted_labels_from_normalized(
     normalized_map: dict[str, dict[str, Any]],
 ) -> list[str]:
     labels: set[str] = set()
     for entry in normalized_map.values():
-        raw_tags = entry.get("tags")
-        if isinstance(raw_tags, list):
-            for tag in raw_tags:
-                if isinstance(tag, str):
-                    cleaned = tag.strip()
-                    if cleaned:
-                        labels.add(cleaned)
+        labels.update(_extract_entry_labels(entry))
     return sorted(labels)
 
 
@@ -101,9 +139,15 @@ def _build_full_tr_sync_maps(
 
 def _build_full_tr_sync_maps_with_labels(
     raw_torrents: list[Any],
-) -> tuple[dict[int, str], dict[str, dict[str, Any]], list[str]]:
+) -> tuple[dict[int, str], dict[str, dict[str, Any]], dict[str, bytes], dict[str, int], list[str]]:
     id_to_hash, normalized_map = _build_full_tr_sync_maps(raw_torrents)
-    return id_to_hash, normalized_map, _derive_sorted_labels_from_normalized(normalized_map)
+    fragments_map: dict[str, bytes] = {}
+    label_counts: dict[str, int] = {}
+    for info_hash, normalized in normalized_map.items():
+        fragments_map[info_hash] = encode_torrent_fragment_json(normalized)
+        for lbl in _extract_entry_labels(normalized):
+            label_counts[lbl] = label_counts.get(lbl, 0) + 1
+    return id_to_hash, normalized_map, fragments_map, label_counts, sorted(label_counts)
 
 
 async def _apply_tr_full_snapshot(
@@ -115,15 +159,19 @@ async def _apply_tr_full_snapshot(
     synced_at: float | None = None,
 ) -> None:
     if offload or len(raw_torrents) >= _TR_SYNC_NORMALIZE_OFFLOAD_MIN_ITEMS:
-        id_to_hash, normalized_map, sorted_labels = await asyncio.to_thread(
+        id_to_hash, normalized_map, fragments_map, label_counts, sorted_labels = await asyncio.to_thread(
             _build_full_tr_sync_maps_with_labels, raw_torrents
         )
     else:
-        id_to_hash, normalized_map, sorted_labels = _build_full_tr_sync_maps_with_labels(raw_torrents)
+        id_to_hash, normalized_map, fragments_map, label_counts, sorted_labels = _build_full_tr_sync_maps_with_labels(
+            raw_torrents
+        )
 
     ts = synced_at if synced_at is not None else time.monotonic()
     state.sync_id_to_hash = id_to_hash
     state.sync_normalized_torrents = normalized_map
+    state.sync_torrent_json_fragments = fragments_map
+    state.sync_label_counts = label_counts
     state.sync_telemetry = dict(telemetry)
     state.sync_initialized = True
     state.sync_session_id = state.session_id
@@ -138,16 +186,29 @@ def _commit_tr_delta_maps(
     state: _TransmissionSessionState,
     id_to_hash: dict[int, str],
     normalized_map: dict[str, dict[str, Any]],
-) -> bool:
+) -> tuple[bool, bool]:
     changed = False
+    labels_changed = False
     if id_to_hash:
         state.sync_id_to_hash.update(id_to_hash)
     for info_hash, normalized in normalized_map.items():
         existing = state.sync_normalized_torrents.get(info_hash)
         if existing != normalized:
             state.sync_normalized_torrents[info_hash] = normalized
+            state.sync_torrent_json_fragments[info_hash] = encode_torrent_fragment_json(normalized)
+            if _update_label_counts_for_torrent(state.sync_label_counts, existing, normalized):
+                labels_changed = True
             changed = True
-    return changed
+    return changed, labels_changed
+
+
+def _is_tr_sync_generation_stale(
+    state: _TransmissionSessionState,
+    expected_sync_generation: int | None,
+) -> bool:
+    return expected_sync_generation is not None and (
+        state.sync_generation != expected_sync_generation or not state.sync_initialized
+    )
 
 
 async def _merge_tr_delta_entries(
@@ -155,25 +216,54 @@ async def _merge_tr_delta_entries(
     raw_torrents: list[Any],
     *,
     offload: bool = False,
-) -> bool:
+    expected_sync_generation: int | None = None,
+) -> tuple[bool, bool] | None:
     if offload or len(raw_torrents) >= _TR_SYNC_NORMALIZE_OFFLOAD_MIN_ITEMS:
         id_to_hash, normalized_map = await asyncio.to_thread(_build_full_tr_sync_maps, raw_torrents)
     else:
         id_to_hash, normalized_map = _build_full_tr_sync_maps(raw_torrents)
+    if _is_tr_sync_generation_stale(state, expected_sync_generation):
+        return None
     return _commit_tr_delta_maps(state, id_to_hash, normalized_map)
 
 
-def _remove_tr_delta_ids(state: _TransmissionSessionState, removed_ids: list[Any]) -> bool:
+def _remove_tr_delta_ids(state: _TransmissionSessionState, removed_ids: list[Any]) -> tuple[bool, bool]:
     changed = False
+    labels_changed = False
     for raw_id in removed_ids:
         tid = _valid_torrent_id(raw_id)
         if tid is None:
             continue
         info_hash = state.sync_id_to_hash.pop(tid, None)
         if info_hash is not None:
-            state.sync_normalized_torrents.pop(info_hash, None)
+            removed_entry = state.sync_normalized_torrents.pop(info_hash, None)
+            state.sync_torrent_json_fragments.pop(info_hash, None)
+            if removed_entry is not None and _update_label_counts_for_torrent(
+                state.sync_label_counts, removed_entry, None
+            ):
+                labels_changed = True
             changed = True
-    return changed
+    return changed, labels_changed
+
+
+def _finalize_tr_delta_state(
+    state: _TransmissionSessionState,
+    telemetry: dict[str, Any],
+    *,
+    changed: bool,
+    labels_changed: bool,
+    synced_at: float | None,
+) -> None:
+    if telemetry != state.sync_telemetry:
+        state.sync_telemetry = dict(telemetry)
+        changed = True
+    ts = synced_at if synced_at is not None else time.monotonic()
+    state.sync_last_updated_at = ts
+    if labels_changed or state.labels_cached_until <= 0.0:
+        state.cached_labels = sorted(state.sync_label_counts)
+    state.labels_cached_until = ts + _TRANSMISSION_LABELS_CACHE_TTL_SECONDS
+    if changed:
+        state.invalidate_sync_response_cache()
 
 
 async def _apply_tr_delta(
@@ -184,20 +274,36 @@ async def _apply_tr_delta(
     *,
     offload: bool = False,
     synced_at: float | None = None,
-) -> None:
-    changed = await _merge_tr_delta_entries(state, raw_torrents, offload=offload) if raw_torrents else False
-    if removed_ids and _remove_tr_delta_ids(state, removed_ids):
-        changed = True
-    if telemetry != state.sync_telemetry:
-        state.sync_telemetry = dict(telemetry)
-        changed = True
-    ts = synced_at if synced_at is not None else time.monotonic()
-    state.sync_last_updated_at = ts
-    if changed or state.labels_cached_until <= 0.0:
-        state.cached_labels = _derive_sorted_labels_from_normalized(state.sync_normalized_torrents)
-    state.labels_cached_until = ts + _TRANSMISSION_LABELS_CACHE_TTL_SECONDS
-    if changed:
-        state.invalidate_sync_response_cache()
+    expected_sync_generation: int | None = None,
+) -> bool:
+    if _is_tr_sync_generation_stale(state, expected_sync_generation):
+        return False
+    changed = False
+    labels_changed = False
+    if raw_torrents:
+        merge_result = await _merge_tr_delta_entries(
+            state,
+            raw_torrents,
+            offload=offload,
+            expected_sync_generation=expected_sync_generation,
+        )
+        if merge_result is None:
+            return False
+        changed, labels_changed = merge_result
+    if _is_tr_sync_generation_stale(state, expected_sync_generation):
+        return False
+    if removed_ids:
+        rem_changed, rem_labels_changed = _remove_tr_delta_ids(state, removed_ids)
+        changed = changed or rem_changed
+        labels_changed = labels_changed or rem_labels_changed
+    _finalize_tr_delta_state(
+        state,
+        telemetry,
+        changed=changed,
+        labels_changed=labels_changed,
+        synced_at=synced_at,
+    )
+    return True
 
 
 async def _ensure_cached_tr_sync_json(
@@ -205,11 +311,21 @@ async def _ensure_cached_tr_sync_json(
     client_id: str,
     torrents: list[dict[str, Any]],
     telemetry: dict[str, Any],
+    *,
+    expected_sync_generation: int | None = None,
 ) -> bytes:
+    can_store = (
+        (lambda: state.sync_generation == expected_sync_generation and state.sync_initialized)
+        if expected_sync_generation is not None
+        else None
+    )
     return await ensure_cached_sync_json(
         state,
         client_id,
         torrents,
         telemetry,
         encoder=_encode_tr_torrents_response_json,
+        normalized_torrents=state.sync_normalized_torrents,
+        fragments=state.sync_torrent_json_fragments,
+        can_store=can_store,
     )

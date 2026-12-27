@@ -10,7 +10,6 @@ from app.services.download_clients.http import (
     _run_primary_with_telemetry,
 )
 from app.services.download_clients.schemas import (
-    _TRANSMISSION_TORRENT_FIELDS,
     DownloadClientUpstreamError,
     _ConfiguredClient,
     _TransmissionSessionState,
@@ -21,7 +20,11 @@ from app.services.download_clients.sync_common import (
     finalize_torrents_http_payload,
     run_sync_singleflight,
 )
-from app.services.download_clients.transmission.rpc import _transmission_rpc_call_shared
+from app.services.download_clients.transmission.rpc import (
+    _build_tr_torrent_get_payload,
+    _raise_for_bad_tr_response,
+    _transmission_rpc_call_shared,
+)
 from app.services.download_clients.transmission.sync_state import (
     _TR_SYNC_JSON_OFFLOAD_MIN_BYTES,
     _TRANSMISSION_SESSION_TELEMETRY_TTL_SECONDS,
@@ -128,30 +131,24 @@ async def _transmission_fetch_and_cache_session_telemetry(
     return alt_speed, free_space
 
 
-def _build_tr_torrent_get_payload(*, recently_active: bool) -> dict[str, Any]:
-    arguments: dict[str, Any] = {"fields": _TRANSMISSION_TORRENT_FIELDS}
-    if recently_active:
-        arguments["ids"] = "recently-active"
-    return {"method": "torrent-get", "arguments": arguments}
-
-
-def _raise_for_bad_tr_response(response: httpx.Response, body: dict[str, Any] | None) -> dict[str, Any]:
-    if response.status_code != 200:
-        raise DownloadClientUpstreamError(
-            f"Transmission returned HTTP {response.status_code} while listing torrents",
-            status_code=502,
-        )
-    if body is None:
-        try:
-            parsed = json.loads(response.content)
-        except (json.JSONDecodeError, ValueError, TypeError) as exc:
-            raise DownloadClientUpstreamError(
-                "Invalid torrent list response from Transmission", status_code=502
-            ) from exc
-        if not isinstance(parsed, dict) or parsed.get("result") != "success":
-            raise DownloadClientUpstreamError("Transmission rejected torrent-get request", status_code=502)
-        return parsed
-    return body
+async def _decode_and_apply_tr_full_snapshot(
+    state: _TransmissionSessionState,
+    response: httpx.Response,
+    telemetry: dict[str, Any],
+    *,
+    synced_at: float,
+) -> None:
+    body = _raise_for_bad_tr_response(response, await _decode_tr_sync_body(response))
+    raw_torrents = body.get("arguments", {}).get("torrents", [])
+    if not isinstance(raw_torrents, list):
+        raise DownloadClientUpstreamError("Invalid torrent list response from Transmission", status_code=502)
+    await _apply_tr_full_snapshot(
+        state,
+        raw_torrents,
+        telemetry,
+        offload=len(response.content) >= _TR_SYNC_JSON_OFFLOAD_MIN_BYTES,
+        synced_at=synced_at,
+    )
 
 
 async def _fetch_tr_full_snapshot(
@@ -172,31 +169,24 @@ async def _fetch_tr_full_snapshot(
         timeout=timeout,
         deadline=deadline,
     )
-    body = _raise_for_bad_tr_response(response, await _decode_tr_sync_body(response))
-    raw_torrents = body.get("arguments", {}).get("torrents", [])
-    if not isinstance(raw_torrents, list):
-        raise DownloadClientUpstreamError("Invalid torrent list response from Transmission", status_code=502)
-    await _apply_tr_full_snapshot(
-        state,
-        raw_torrents,
-        telemetry,
-        offload=len(response.content) >= _TR_SYNC_JSON_OFFLOAD_MIN_BYTES,
-        synced_at=synced_at,
-    )
+    await _decode_and_apply_tr_full_snapshot(state, response, telemetry, synced_at=synced_at)
 
 
 async def _try_apply_tr_delta_response(
     response: httpx.Response,
     state: _TransmissionSessionState,
     session_id_before: str | None,
+    sync_gen_before: int,
     telemetry: dict[str, Any],
     *,
     synced_at: float,
 ) -> bool:
-    if state.session_id != session_id_before:
+    if state.session_id != session_id_before or state.sync_generation != sync_gen_before or not state.sync_initialized:
         return False
     body = await _decode_tr_sync_body(response)
     if body is None:
+        return False
+    if state.session_id != session_id_before or state.sync_generation != sync_gen_before or not state.sync_initialized:
         return False
     args = body.get("arguments")
     if not isinstance(args, dict):
@@ -207,15 +197,15 @@ async def _try_apply_tr_delta_response(
         return False
     if removed_ids is not None and not isinstance(removed_ids, list):
         return False
-    await _apply_tr_delta(
+    return await _apply_tr_delta(
         state,
         raw_torrents,
         removed_ids,
         telemetry,
         offload=len(response.content) >= _TR_SYNC_JSON_OFFLOAD_MIN_BYTES,
         synced_at=synced_at,
+        expected_sync_generation=sync_gen_before,
     )
-    return True
 
 
 async def _execute_transmission_sync_flight(
@@ -233,6 +223,7 @@ async def _execute_transmission_sync_flight(
 
         use_delta = state.sync_initialized
         session_id_before = state.session_id
+        sync_gen_before = state.sync_generation
         session_cache_valid = poll_started_at < state.session_telemetry_cached_until
 
         telemetry_specs: list[tuple[Any, Any]] = [
@@ -269,7 +260,7 @@ async def _execute_transmission_sync_flight(
 
         if use_delta:
             applied_delta = await _try_apply_tr_delta_response(
-                response, state, session_id_before, telemetry, synced_at=poll_started_at
+                response, state, session_id_before, sync_gen_before, telemetry, synced_at=poll_started_at
             )
             if not applied_delta:
                 state.reset_sync_cache()
@@ -277,22 +268,19 @@ async def _execute_transmission_sync_flight(
                     client, cfg, state, timeout, deadline, telemetry, synced_at=poll_started_at
                 )
         else:
-            body = _raise_for_bad_tr_response(response, await _decode_tr_sync_body(response))
-            raw_torrents = body.get("arguments", {}).get("torrents", [])
-            if not isinstance(raw_torrents, list):
-                raise DownloadClientUpstreamError("Invalid torrent list response from Transmission", status_code=502)
-            await _apply_tr_full_snapshot(
-                state,
-                raw_torrents,
-                telemetry,
-                offload=len(response.content) >= _TR_SYNC_JSON_OFFLOAD_MIN_BYTES,
-                synced_at=poll_started_at,
-            )
+            await _decode_and_apply_tr_full_snapshot(state, response, telemetry, synced_at=poll_started_at)
 
+        sync_gen_after = state.sync_generation
         torrents = list(state.sync_normalized_torrents.values())
         final_telemetry = dict(state.sync_telemetry)
         encoded = (
-            await _ensure_cached_tr_sync_json(state, cfg.id, torrents, final_telemetry)
+            await _ensure_cached_tr_sync_json(
+                state,
+                cfg.id,
+                torrents,
+                final_telemetry,
+                expected_sync_generation=sync_gen_after,
+            )
             if encode_json
             else state.sync_cached_json
         )
