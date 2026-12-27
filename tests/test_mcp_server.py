@@ -327,3 +327,110 @@ def test_mcp_search_torrents_and_inspect_token_end_to_end(monkeypatch: pytest.Mo
             assert TEST_API_KEY not in json.dumps(bad_result)
             assert TEST_JACKETT_URL not in json.dumps(bad_result)
         assert len(fetched_urls) == 1
+
+
+def test_mcp_search_torrents_schema_and_music_book_metadata_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = Settings(
+        JACKETT_API_URL=TEST_JACKETT_URL,
+        API_KEY=TEST_API_KEY,
+        APP_AUTH_TOKEN=TEST_APP_AUTH_TOKEN,
+    )
+    set_detailed_configured_indexers_in_cache(_make_sample_indexers(), settings=settings)
+
+    captured_structured: list[Any] = []
+
+    async def fake_ensure_auth(*, settings: Settings | None = None) -> tuple[str, frozenset[str]]:
+        return "cookie-123", frozenset({"alpha"})
+
+    async def fake_stream(
+        indexer_id: str,
+        query: str,
+        result_queue: asyncio.Queue[dict[str, Any]],
+        jackett_cookie: str,
+        **kwargs: Any,
+    ) -> None:
+        captured_structured.append(kwargs.get("structured"))
+        await result_queue.put(
+            {
+                "type": "result_batch",
+                "indexer_id": "alpha",
+                "data": [
+                    {
+                        "Title": "Pink Floyd - Dark Side of the Moon FLAC",
+                        "Size": 450_000_000,
+                        "Seeders": 90,
+                        "InfoHash": "d" * 40,
+                        "Genres": ["Progressive Rock", "Rock", "rock"],
+                        "Tags": ["flac", "24bit"],
+                        "Comments": "https://alpha.example/torrent/42#comments",
+                    },
+                    {
+                        "Title": "Internal Comment Release",
+                        "Size": 100_000_000,
+                        "Seeders": 10,
+                        "InfoHash": "e" * 40,
+                        "Comments": f"{TEST_JACKETT_URL}/comments/1?apikey={TEST_API_KEY}",
+                    },
+                ],
+            }
+        )
+        await result_queue.put({"type": "indexer_complete", "indexer_id": "alpha", "data": None})
+
+    monkeypatch.setattr(mcp_search_module, "ensure_jackett_auth_and_indexers", fake_ensure_auth)
+    monkeypatch.setattr("app.api.streaming.queue.stream_jackett_results_for_indexer", fake_stream)
+
+    mcp_app = create_app(settings=settings, circuit_breaker_instance=CircuitBreaker(settings=settings))
+    with TestClient(mcp_app, follow_redirects=False) as client:
+        # 1. tools/list exposes music, book, all 8 structured filters, and limit bounds
+        list_resp = client.post("/mcp", headers=MCP_HEADERS, json=_rpc("tools/list", {}, req_id=20))
+        assert list_resp.status_code == 200
+        tools = {tool["name"]: tool for tool in list_resp.json()["result"]["tools"]}
+        search_schema = tools["search_torrents"]["inputSchema"]["properties"]
+
+        for field_name in ("artist", "album", "track", "label", "genre", "author", "title", "publisher"):
+            assert field_name in search_schema, f"Missing {field_name} in search_torrents inputSchema"
+
+        search_type_schema = json.dumps(search_schema["search_type"])
+        for mode in ("search", "movie", "tvsearch", "music", "book"):
+            assert mode in search_type_schema
+
+        limit_schema = json.dumps(search_schema["limit"])
+        assert '"maximum": 50' in limit_schema or '"maximum":50' in limit_schema
+        assert '"minimum": 1' in limit_schema or '"minimum":1' in limit_schema
+
+        # 2. Queryless music search using artist/album works and returns Genres, Tags, and public Comments
+        search_resp = client.post(
+            "/mcp",
+            headers=MCP_HEADERS,
+            json=_rpc(
+                "tools/call",
+                {
+                    "name": "search_torrents",
+                    "arguments": {
+                        "search_type": "music",
+                        "artist": "Pink Floyd",
+                        "album": "Dark Side of the Moon",
+                        "limit": 10,
+                    },
+                },
+                req_id=21,
+            ),
+        )
+        assert search_resp.status_code == 200
+        result = search_resp.json()["result"]
+        assert result.get("isError") is not True
+        structured = result["structuredContent"]
+        assert len(structured["results"]) == 2
+
+        first = structured["results"][0]
+        assert first["Genres"] == ["Progressive Rock", "Rock"]
+        assert first["Tags"] == ["flac", "24bit"]
+        assert first["Comments"] == "https://alpha.example/torrent/42#comments"
+
+        second = structured["results"][1]
+        assert second.get("Comments") is None
+
+        assert captured_structured[0] is not None
+        assert captured_structured[0].search_type == "music"
+        assert captured_structured[0].artist == "Pink Floyd"
+        assert captured_structured[0].album == "Dark Side of the Moon"

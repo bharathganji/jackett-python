@@ -48,6 +48,9 @@ class McpSearchResultItem(BaseModel):
     MagnetUri: str | None = None
     Details: str | None = None
     Poster: str | None = None
+    Comments: str | None = None
+    Genres: list[str] | None = None
+    Tags: list[str] | None = None
     Description: str | None = None
     inspect_token: str | None = None
 

@@ -5,6 +5,7 @@ import threading
 import time
 from collections import OrderedDict
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from app.config import Settings, get_settings
 from app.services.http_client import sanitize_error_text
@@ -18,6 +19,7 @@ from app.services.utils import (
     MAX_DESCRIPTION_LENGTH,
     sanitize_http_url,
     sanitize_magnet_uri,
+    sanitize_string_list,
     validate_infohash,
 )
 
@@ -25,6 +27,22 @@ _TOKEN_PREFIX = "itok_"
 _token_lock = threading.Lock()
 # Bounded LRU + TTL store: opaque_token -> (validated_internal_dl_url, expires_at_monotonic)
 _inspect_token_store: OrderedDict[str, tuple[str, float]] = OrderedDict()
+
+_SECRET_QUERY_PARAMS: frozenset[str] = frozenset(
+    {
+        "passkey",
+        "authkey",
+        "torrent_pass",
+        "rsskey",
+        "token",
+        "auth",
+        "key",
+        "secret",
+        "apikey",
+        "jackett_apikey",
+    }
+)
+_MAGNET_STRIPPED_PARAMS: frozenset[str] = frozenset({"tr", "xs", "as"})
 
 _MCP_PASSTHROUGH_FIELDS: tuple[tuple[str, str], ...] = (
     ("Title", "Title"),
@@ -116,10 +134,41 @@ def resolve_inspect_token(
         return url
 
 
+def is_inspect_token_live(token: str, *, now: float | None = None) -> bool:
+    """Return True if an opaque inspect_token is currently present in memory and unexpired."""
+    stripped = token.strip()
+    if not stripped or not stripped.startswith(_TOKEN_PREFIX):
+        return False
+    current_time = time.monotonic() if now is None else now
+    with _token_lock:
+        entry = _inspect_token_store.get(stripped)
+        if entry is None:
+            return False
+        _, expires_at = entry
+        if current_time >= expires_at:
+            _inspect_token_store.pop(stripped, None)
+            return False
+        return True
+
+
+def _has_secret_query_param(url: str) -> bool:
+    parsed = urlsplit(url)
+    if not parsed.query:
+        return False
+    return any(key.lower() in _SECRET_QUERY_PARAMS for key, _ in parse_qsl(parsed.query, keep_blank_values=True))
+
+
 def is_internal_or_secret_url(url: str, jackett_api_url: str) -> bool:
-    """Return True if url contains apikey/jackett_apikey query params or matches JACKETT_API_URL origin."""
-    lower = url.lower()
-    if "jackett_apikey=" in lower or "apikey=" in lower:
+    """
+    Return True if url contains secret query params, fails origin validation (e.g. embedded
+    credentials or invalid ports), or matches the JACKETT_API_URL origin.
+    """
+    if _has_secret_query_param(url):
+        return True
+
+    try:
+        candidate_origin = extract_origin(url)
+    except TorrentUrlValidationError:
         return True
 
     stripped_base = jackett_api_url.strip()
@@ -128,7 +177,6 @@ def is_internal_or_secret_url(url: str, jackett_api_url: str) -> bool:
 
     try:
         expected_origin = extract_origin(stripped_base)
-        candidate_origin = extract_origin(url)
     except TorrentUrlValidationError:
         return False
     return candidate_origin == expected_origin
@@ -141,6 +189,23 @@ def _sanitize_public_http_url(raw_url: Any, jackett_api_url: str) -> str | None:
     if is_internal_or_secret_url(sanitized, jackett_api_url):
         return None
     return sanitized
+
+
+def _sanitize_public_magnet_uri(raw_magnet: Any) -> str | None:
+    """Strip tracker (tr) and external-source (xs/as) params from a magnet URI; require xt."""
+    sanitized = sanitize_magnet_uri(raw_magnet)
+    if sanitized is None:
+        return None
+    parsed = urlsplit(sanitized)
+    filtered_params = [
+        (key, value)
+        for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+        if key.lower() not in _MAGNET_STRIPPED_PARAMS
+    ]
+    if not any(key.lower() == "xt" and value.strip() for key, value in filtered_params):
+        return None
+    encoded_query = urlencode(filtered_params, safe=":")
+    return f"magnet:?{encoded_query}"
 
 
 def _sanitize_public_description(raw_description: Any, settings: Settings) -> str | None:
@@ -159,7 +224,8 @@ def _sanitize_public_description(raw_description: Any, settings: Settings) -> st
     return cleaned
 
 
-def _extract_candidate_dl_url(raw_result: dict[str, Any]) -> str | None:
+def extract_candidate_dl_url(raw_result: dict[str, Any]) -> str | None:
+    """Extract a sanitized HTTP(S) candidate download URL from raw Jackett result fields."""
     for key in ("DownloadLink", "Link"):
         candidate = raw_result.get(key)
         if isinstance(candidate, str) and candidate.strip():
@@ -173,8 +239,8 @@ def _resolve_public_links(
     raw_result: dict[str, Any],
     jackett_api_url: str,
 ) -> tuple[str | None, str | None]:
-    """Return (public_magnet_uri, public_link) with zero internal URLs or API keys."""
-    sanitized_magnet = sanitize_magnet_uri(raw_result.get("MagnetUri"))
+    """Return (public_magnet_uri, public_link) with zero internal URLs, API keys, or tracker passkeys."""
+    sanitized_magnet = _sanitize_public_magnet_uri(raw_result.get("MagnetUri"))
     if sanitized_magnet is None:
         valid_hash = validate_infohash(raw_result.get("InfoHash"))
         if valid_hash is not None:
@@ -184,7 +250,7 @@ def _resolve_public_links(
     if sanitized_magnet is not None:
         return sanitized_magnet, sanitized_magnet
 
-    magnet_from_link = sanitize_magnet_uri(raw_link)
+    magnet_from_link = _sanitize_public_magnet_uri(raw_link)
     if magnet_from_link is not None:
         return magnet_from_link, magnet_from_link
 
@@ -197,11 +263,16 @@ def _assign_public_optional_fields(
     raw_result: dict[str, Any],
     settings: Settings,
     now: float | None,
+    *,
+    include_inspect_token: bool = True,
 ) -> None:
     jackett_api_url = settings.JACKETT_API_URL
     optional_values: tuple[tuple[str, Any], ...] = (
         ("Details", _sanitize_public_http_url(raw_result.get("Details"), jackett_api_url)),
         ("Poster", _sanitize_public_http_url(raw_result.get("Poster"), jackett_api_url)),
+        ("Comments", _sanitize_public_http_url(raw_result.get("Comments"), jackett_api_url)),
+        ("Genres", sanitize_string_list(raw_result.get("Genres"))),
+        ("Tags", sanitize_string_list(raw_result.get("Tags"))),
         ("Imdb", normalize_imdb_id(raw_result.get("Imdb")) if raw_result.get("Imdb") is not None else None),
         ("Description", _sanitize_public_description(raw_result.get("Description"), settings)),
     )
@@ -209,11 +280,12 @@ def _assign_public_optional_fields(
         if value is not None:
             serialized[key] = value
 
-    dl_url = _extract_candidate_dl_url(raw_result)
-    if dl_url is not None:
-        token = issue_inspect_token(dl_url, settings=settings, now=now)
-        if token is not None:
-            serialized["inspect_token"] = token
+    if include_inspect_token:
+        dl_url = extract_candidate_dl_url(raw_result)
+        if dl_url is not None:
+            token = issue_inspect_token(dl_url, settings=settings, now=now)
+            if token is not None:
+                serialized["inspect_token"] = token
 
 
 def serialize_mcp_result(
@@ -222,12 +294,13 @@ def serialize_mcp_result(
     indexer_id: str,
     settings: Settings | None = None,
     now: float | None = None,
+    include_inspect_token: bool = True,
 ) -> dict[str, Any]:
     """
     Serialize a raw Jackett result into a public, secret-free MCP result dict.
-    Never emits DownloadLink, strips internal JACKETT_API_URL or jackett_apikey URLs,
-    preserves validated MagnetUri/InfoHash magnets and safe external Details/Poster URLs,
-    and attaches a short-lived opaque inspect_token when a valid Jackett /dl/ URL is present.
+    Never emits DownloadLink, strips internal JACKETT_API_URL or secret query URLs,
+    scrubs tracker/external-source params from magnet URIs, preserves safe external metadata,
+    and optionally attaches a short-lived opaque inspect_token when a valid Jackett /dl/ URL is present.
     """
     current = settings or get_settings()
 
@@ -250,5 +323,11 @@ def serialize_mcp_result(
     if public_link is not None:
         serialized["Link"] = public_link
 
-    _assign_public_optional_fields(serialized, raw_result, current, now)
+    _assign_public_optional_fields(
+        serialized,
+        raw_result,
+        current,
+        now,
+        include_inspect_token=include_inspect_token,
+    )
     return serialized

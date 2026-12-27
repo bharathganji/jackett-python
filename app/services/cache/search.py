@@ -122,6 +122,18 @@ def get_search_results_from_cache(
     return raw_val
 
 
+def _strip_ephemeral_tokens_for_disk(payload: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of payload with memory-only inspect_token values omitted for diskcache."""
+    raw_results = payload.get("results")
+    if not isinstance(raw_results, list):
+        return payload
+    cleaned_results = [
+        {k: v for k, v in item.items() if k != "inspect_token"} if isinstance(item, dict) else item
+        for item in raw_results
+    ]
+    return {**payload, "results": cleaned_results}
+
+
 def set_search_results_in_cache(
     cache_key: str,
     payload: dict[str, Any],
@@ -146,8 +158,9 @@ def set_search_results_in_cache(
 
     disk_cache = get_disk_cache(settings=current)
     if disk_cache is not None:
+        disk_payload = _strip_ephemeral_tokens_for_disk(payload)
         try:
-            disk_cache.set(f"{SEARCH_CACHE_DISK_PREFIX}{cache_key}", payload, expire=effective_ttl)
+            disk_cache.set(f"{SEARCH_CACHE_DISK_PREFIX}{cache_key}", disk_payload, expire=effective_ttl)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Failed writing MCP search cache to diskcache (%s)", type(exc).__name__)
 
