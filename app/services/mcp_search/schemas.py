@@ -100,6 +100,8 @@ class McpInspectOutput(BaseModel):
     total_size: int = Field(ge=0)
     total_files: int = Field(ge=0)
     truncated: bool = False
+    extensions_truncated: bool = False
+    cached: bool = False
     files: list[McpInspectFileItem]
     extensions: list[McpInspectExtensionItem]
     suspicious_files: list[str]

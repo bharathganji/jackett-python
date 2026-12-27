@@ -1,7 +1,12 @@
 """MCP indexer listing and safe torrent/magnet inspection."""
 
+import asyncio
 import logging
+import threading
+import time
+from collections import OrderedDict
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import httpx
 from fastapi import HTTPException
@@ -31,11 +36,109 @@ from app.services.utils import sanitize_magnet_uri
 
 logger = logging.getLogger(__name__)
 
+_inspect_cache_lock = threading.Lock()
+# Bounded LRU + TTL store: opaque inspect_token -> (sanitized McpInspectOutput, expires_at_monotonic)
+_inspect_result_cache: OrderedDict[str, tuple[McpInspectOutput, float]] = OrderedDict()
+_in_flight_inspects: dict[str, asyncio.Task[McpInspectOutput]] = {}
+_inspect_semaphores: WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[int, asyncio.Semaphore]] = WeakKeyDictionary()
+
+
+def reset_mcp_inspect_state() -> None:
+    """Clear inspect cache, cancel pending single-flight inspect tasks, and reset semaphores."""
+    with _inspect_cache_lock:
+        _inspect_result_cache.clear()
+    tasks = list(_in_flight_inspects.values())
+    _in_flight_inspects.clear()
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    _inspect_semaphores.clear()
+
+
+async def close_in_flight_inspects() -> None:
+    """Cancel and await any detached in-flight MCP torrent inspect tasks during shutdown."""
+    tasks = list(_in_flight_inspects.values())
+    _in_flight_inspects.clear()
+    pending = [task for task in tasks if not task.done()]
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
+def _consume_inspect_task_exception(task: asyncio.Task[McpInspectOutput]) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+def _get_inspect_semaphore(settings: Settings) -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    limit = settings.MCP_INSPECT_MAX_CONCURRENT_FETCHES
+    existing = _inspect_semaphores.get(loop)
+    if existing is None or existing[0] != limit:
+        sem = asyncio.Semaphore(limit)
+        _inspect_semaphores[loop] = (limit, sem)
+        return sem
+    return existing[1]
+
+
+def _prune_inspect_cache_locked(now: float, max_entries: int) -> None:
+    expired = [tok for tok, (_, exp) in _inspect_result_cache.items() if now >= exp]
+    for tok in expired:
+        _inspect_result_cache.pop(tok, None)
+    while len(_inspect_result_cache) > max_entries:
+        _inspect_result_cache.popitem(last=False)
+
+
+def _get_cached_inspect_result(
+    token: str,
+    *,
+    settings: Settings,
+    now: float | None = None,
+) -> McpInspectOutput | None:
+    if settings.MCP_INSPECT_CACHE_TTL_SECONDS <= 0.0 or settings.MCP_INSPECT_CACHE_MAX_ENTRIES <= 0:
+        return None
+    current_time = time.monotonic() if now is None else now
+    with _inspect_cache_lock:
+        entry = _inspect_result_cache.get(token)
+        if entry is None:
+            return None
+        cached_output, expires_at = entry
+        if current_time >= expires_at:
+            _inspect_result_cache.pop(token, None)
+            return None
+        _inspect_result_cache.move_to_end(token)
+        return cached_output.model_copy(deep=True, update={"cached": True})
+
+
+def _set_cached_inspect_result(
+    token: str,
+    output: McpInspectOutput,
+    *,
+    settings: Settings,
+    now: float | None = None,
+) -> None:
+    ttl = settings.MCP_INSPECT_CACHE_TTL_SECONDS
+    max_entries = settings.MCP_INSPECT_CACHE_MAX_ENTRIES
+    if ttl <= 0.0 or max_entries <= 0:
+        return
+    current_time = time.monotonic() if now is None else now
+    expires_at = current_time + ttl
+    snapshot = output.model_copy(deep=True, update={"cached": False})
+    with _inspect_cache_lock:
+        _inspect_result_cache[token] = (snapshot, expires_at)
+        _inspect_result_cache.move_to_end(token)
+        _prune_inspect_cache_locked(current_time, max_entries)
+
 
 def _sanitize_indexer_item(raw_indexer: dict[str, Any], settings: Settings) -> dict[str, Any]:
     cleaned = dict(raw_indexer)
     site_link = cleaned.get("site_link")
-    if isinstance(site_link, str) and is_internal_or_secret_url(site_link, settings.JACKETT_API_URL):
+    if isinstance(site_link, str) and is_internal_or_secret_url(
+        site_link,
+        settings.JACKETT_API_URL,
+        extra_internal_urls=(settings.QBITTORRENT_URL, settings.TRANSMISSION_URL),
+    ):
         cleaned["site_link"] = ""
     last_error = cleaned.get("last_error")
     if isinstance(last_error, str) and last_error:
@@ -79,13 +182,24 @@ async def mcp_list_indexers(
     return McpIndexerListOutput(indexers=items, total=len(items))
 
 
-def _apply_mcp_inspect_caps(raw_meta: dict[str, Any], settings: Settings) -> McpInspectOutput:
+def _apply_mcp_inspect_caps(
+    raw_meta: dict[str, Any],
+    settings: Settings,
+    *,
+    cached: bool = False,
+) -> McpInspectOutput:
     max_files = settings.MCP_INSPECT_MAX_FILES
     files = list(raw_meta.get("files", []))
     truncated = bool(raw_meta.get("truncated", False))
     if len(files) > max_files:
         files = files[:max_files]
         truncated = True
+
+    max_extensions = settings.MCP_INSPECT_MAX_EXTENSIONS
+    raw_extensions = list(raw_meta.get("extensions", []))
+    extensions_truncated = len(raw_extensions) > max_extensions
+    if extensions_truncated:
+        raw_extensions = raw_extensions[:max_extensions]
 
     suspicious = list(raw_meta.get("suspicious_files", []))[:max_files]
     comment = raw_meta.get("comment")
@@ -97,8 +211,10 @@ def _apply_mcp_inspect_caps(raw_meta: dict[str, Any], settings: Settings) -> Mcp
         total_size=int(raw_meta.get("total_size", 0)),
         total_files=int(raw_meta.get("total_files", 0)),
         truncated=truncated,
+        extensions_truncated=extensions_truncated,
+        cached=cached,
         files=[McpInspectFileItem.model_validate(entry) for entry in files],
-        extensions=[McpInspectExtensionItem.model_validate(entry) for entry in raw_meta.get("extensions", [])],
+        extensions=[McpInspectExtensionItem.model_validate(entry) for entry in raw_extensions],
         suspicious_files=suspicious,
         is_private=bool(raw_meta.get("is_private", False)),
         comment=safe_comment,
@@ -108,6 +224,24 @@ def _apply_mcp_inspect_caps(raw_meta: dict[str, Any], settings: Settings) -> Mcp
         trackers=list(raw_meta.get("trackers", [])),
         info_hash=raw_meta.get("info_hash"),
     )
+
+
+async def _fetch_and_sanitize_torrent(
+    validated_url: str,
+    *,
+    settings: Settings,
+    http_client: httpx.AsyncClient | None,
+) -> McpInspectOutput:
+    semaphore = _get_inspect_semaphore(settings)
+    async with semaphore:
+        try:
+            raw_meta = await inspect_jackett_torrent(validated_url, settings=settings, http_client=http_client)
+        except (TorrentUrlValidationError, TorrentTooLargeError, TorrentTimeoutError, TorrentFetchError) as exc:
+            raise RuntimeError(_safe_error(str(exc), settings)) from exc
+        except Exception as exc:
+            logger.error("MCP inspect_torrent failed (%s)", type(exc).__name__)
+            raise RuntimeError("Failed to inspect torrent") from exc
+    return _apply_mcp_inspect_caps(raw_meta, settings, cached=False)
 
 
 async def mcp_inspect_torrent(
@@ -133,10 +267,11 @@ async def mcp_inspect_torrent(
         validated_magnet = sanitize_magnet_uri(magnet_uri)
         if validated_magnet is None:
             raise ValueError("Invalid magnet_uri: expected a valid magnet: URI")
-        return _apply_mcp_inspect_caps(inspect_magnet_uri(validated_magnet), current)
+        return _apply_mcp_inspect_caps(inspect_magnet_uri(validated_magnet), current, cached=False)
 
     assert inspect_token is not None
-    resolved_url = resolve_inspect_token(inspect_token)
+    normalized_token = inspect_token.strip()
+    resolved_url = resolve_inspect_token(normalized_token)
     if resolved_url is None:
         raise ValueError("Invalid or expired inspect_token")
 
@@ -145,12 +280,29 @@ async def mcp_inspect_torrent(
     except TorrentUrlValidationError as exc:
         raise ValueError("Invalid or expired inspect_token") from exc
 
-    try:
-        raw_meta = await inspect_jackett_torrent(validated_url, settings=current, http_client=http_client)
-    except (TorrentUrlValidationError, TorrentTooLargeError, TorrentTimeoutError, TorrentFetchError) as exc:
-        raise RuntimeError(_safe_error(str(exc), current)) from exc
-    except Exception as exc:
-        logger.error("MCP inspect_torrent failed (%s)", type(exc).__name__)
-        raise RuntimeError("Failed to inspect torrent") from exc
+    cached_output = _get_cached_inspect_result(normalized_token, settings=current)
+    if cached_output is not None:
+        return cached_output
 
-    return _apply_mcp_inspect_caps(raw_meta, current)
+    in_flight = _in_flight_inspects.get(normalized_token)
+    if in_flight is None or in_flight.done():
+
+        async def _single_flight_inspect_runner() -> McpInspectOutput:
+            try:
+                output = await _fetch_and_sanitize_torrent(
+                    validated_url,
+                    settings=current,
+                    http_client=http_client,
+                )
+                _set_cached_inspect_result(normalized_token, output, settings=current)
+                return output
+            finally:
+                if _in_flight_inspects.get(normalized_token) is asyncio.current_task():
+                    _in_flight_inspects.pop(normalized_token, None)
+
+        in_flight = asyncio.create_task(_single_flight_inspect_runner())
+        in_flight.add_done_callback(_consume_inspect_task_exception)
+        _in_flight_inspects[normalized_token] = in_flight
+
+    result = await asyncio.shield(in_flight)
+    return result.model_copy(deep=True, update={"cached": False})

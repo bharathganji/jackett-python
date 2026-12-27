@@ -47,8 +47,23 @@ _in_flight_searches: dict[str, asyncio.Task[dict[str, Any]]] = {}
 
 
 def reset_in_flight_searches() -> None:
-    """Clear the in-memory single-flight search table (for tests and shutdown)."""
+    """Cancel and clear the in-memory single-flight search table (for tests and shutdown)."""
+    tasks = list(_in_flight_searches.values())
     _in_flight_searches.clear()
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+
+
+async def close_in_flight_searches() -> None:
+    """Cancel and await any detached in-flight MCP search tasks during application shutdown."""
+    tasks = list(_in_flight_searches.values())
+    _in_flight_searches.clear()
+    pending = [task for task in tasks if not task.done()]
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
 
 
 def _consume_task_exception(task: asyncio.Task[dict[str, Any]]) -> None:
@@ -283,7 +298,8 @@ async def mcp_search_torrents(
                     circuit_breaker=active_cb,
                 )
             finally:
-                _in_flight_searches.pop(cache_key, None)
+                if _in_flight_searches.get(cache_key) is asyncio.current_task():
+                    _in_flight_searches.pop(cache_key, None)
 
         in_flight = asyncio.create_task(_single_flight_runner())
         in_flight.add_done_callback(_consume_task_exception)

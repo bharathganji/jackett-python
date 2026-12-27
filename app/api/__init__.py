@@ -67,6 +67,11 @@ from app.services.jackett_client import (
     init_torznab_xml_pool,
     reset_indexer_test_locks,
 )
+from app.services.mcp_search import (
+    close_in_flight_inspects,
+    close_in_flight_searches,
+    reset_mcp_inspect_state,
+)
 from app.services.mcp_serializer import reset_inspect_token_store
 from app.services.resilience import CircuitBreaker, circuit_breaker, get_indexer_semaphore
 
@@ -161,12 +166,15 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
         else:
             yield
     finally:
+        await close_in_flight_searches()
+        await close_in_flight_inspects()
         await close_auth_tasks()
         await asyncio.to_thread(close_torznab_xml_pool)
         await close_download_http_client()
         await close_http_client()
         await asyncio.to_thread(close_cache)
         reset_inspect_token_store()
+        reset_mcp_inspect_state()
         reset_indexer_test_locks()
 
 
