@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+from collections.abc import Callable
 from typing import Any
 
 from app.services.torznab import normalize_imdb_id
@@ -10,6 +11,8 @@ logger = logging.getLogger(__name__)
 FramedSearchResult = tuple[str | None, bytes]
 
 MAX_DESCRIPTION_LENGTH = 1024
+MAX_METADATA_LIST_ITEMS = 32
+MAX_METADATA_ITEM_LENGTH = 100
 
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 _INFOHASH_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[A-Za-z2-7]{32}|[0-9a-fA-F]{64})$")
@@ -66,6 +69,41 @@ def _sanitize_description(value: Any) -> str | None:
     if len(stripped) > MAX_DESCRIPTION_LENGTH:
         return stripped[:MAX_DESCRIPTION_LENGTH]
     return stripped
+
+
+def _sanitize_string_list(
+    value: Any,
+    *,
+    max_items: int = MAX_METADATA_LIST_ITEMS,
+    max_length: int = MAX_METADATA_ITEM_LENGTH,
+) -> list[str] | None:
+    """
+    Sanitize a list of metadata strings (e.g. Genres, Tags): ignore non-strings, drop blank or
+    ASCII control-character entries, trim whitespace, deduplicate case-insensitively, and cap
+    item count and per-item length. Returns None when empty or not a list.
+    """
+    if not isinstance(value, list):
+        return None
+    sanitized: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, str) or _CONTROL_CHARS_RE.search(item):
+            continue
+        cleaned = item.strip()
+        if not cleaned:
+            continue
+        if len(cleaned) > max_length:
+            cleaned = cleaned[:max_length].strip()
+            if not cleaned:
+                continue
+        key = cleaned.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        sanitized.append(cleaned)
+        if len(sanitized) >= max_items:
+            break
+    return sanitized or None
 
 
 def _resolve_magnet_link(
@@ -134,30 +172,24 @@ def _is_magnet_scheme(value: Any) -> bool:
     return isinstance(value, str) and value.lstrip()[:7].lower() == "magnet:"
 
 
+_OPTIONAL_FIELD_SANITIZERS: tuple[tuple[str, Callable[[Any], Any]], ...] = (
+    ("Details", sanitize_http_url),
+    ("Poster", sanitize_http_url),
+    ("Comments", sanitize_http_url),
+    ("Genres", _sanitize_string_list),
+    ("Tags", _sanitize_string_list),
+    ("Imdb", normalize_imdb_id),
+    ("Description", _sanitize_description),
+)
+
+
 def _assign_sanitized_optional_fields(trimmed: dict[str, Any], result: dict[str, Any]) -> None:
-    raw_details = result.get("Details")
-    if raw_details is not None:
-        sanitized_details = sanitize_http_url(raw_details)
-        if sanitized_details is not None:
-            trimmed["Details"] = sanitized_details
-
-    raw_imdb = result.get("Imdb")
-    if raw_imdb is not None:
-        normalized_imdb = normalize_imdb_id(raw_imdb)
-        if normalized_imdb is not None:
-            trimmed["Imdb"] = normalized_imdb
-
-    raw_poster = result.get("Poster")
-    if raw_poster is not None:
-        sanitized_poster = sanitize_http_url(raw_poster)
-        if sanitized_poster is not None:
-            trimmed["Poster"] = sanitized_poster
-
-    raw_description = result.get("Description")
-    if raw_description is not None:
-        sanitized_description = _sanitize_description(raw_description)
-        if sanitized_description is not None:
-            trimmed["Description"] = sanitized_description
+    for key, sanitizer in _OPTIONAL_FIELD_SANITIZERS:
+        raw_value = result.get(key)
+        if raw_value is not None:
+            sanitized_value = sanitizer(raw_value)
+            if sanitized_value is not None:
+                trimmed[key] = sanitized_value
 
 
 def trimmed_result(result: dict[str, Any]) -> dict[str, Any]:

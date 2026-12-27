@@ -15,9 +15,11 @@ from app.services.torznab import (
     TorznabParseError,
     TorznabUnsupportedError,
     build_torznab_query_params,
+    get_torznab_param_scope,
     indexer_supports_structured_search,
     parse_indexer_search_capabilities,
     parse_torznab_xml,
+    resolve_torznab_function,
     synthesize_fallback_text_query,
 )
 from app.services.utils import trimmed_result
@@ -789,3 +791,338 @@ async def test_force_structured_search_bypasses_negative_cache_evicts_on_success
             settings=custom_settings,
         )
     spy_caps.assert_called_once_with("idx_force", settings=custom_settings)
+
+
+# ---------------------------------------------------------------------------
+# Genres, Tags, Comments XML parsing & Details fallback tests
+# ---------------------------------------------------------------------------
+
+
+def test_parse_torznab_xml_genres_tags_comments_and_details_fallback() -> None:
+    xml_payload = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Order A: Comments before HTTP guid</title>
+      <comments>https://tracker.test/comments/1</comments>
+      <guid isPermaLink="true">https://tracker.test/details/1</guid>
+      <torznab:attr name="genre" value="Action, Sci-Fi, " />
+      <torznab:attr name="genre" value="sci-fi, Thriller" />
+      <torznab:attr name="tag" value="freeleech, internal" />
+      <torznab:attr name="tag" value="INTERNAL, 4K" />
+    </item>
+    <item>
+      <title>Order B: Non-permalink guid falls back to comments</title>
+      <guid isPermaLink="false">abc123hash</guid>
+      <comments>https://tracker.test/details/2#comments</comments>
+    </item>
+    <item>
+      <title>Order C: Non-HTTP guid and malformed comments dropped</title>
+      <guid>urn:uuid:1234</guid>
+      <comments>javascript:alert(1)</comments>
+    </item>
+  </channel>
+</rss>
+"""
+    items = parse_torznab_xml(xml_payload, "meta_idx")
+    assert len(items) == 3
+
+    first = trimmed_result(items[0])
+    assert first["Details"] == "https://tracker.test/details/1"
+    assert first["Comments"] == "https://tracker.test/comments/1"
+    assert first["Genres"] == ["Action", "Sci-Fi", "Thriller"]
+    assert first["Tags"] == ["freeleech", "internal", "4K"]
+
+    second = trimmed_result(items[1])
+    assert second["Comments"] == "https://tracker.test/details/2#comments"
+    assert second["Details"] == "https://tracker.test/details/2#comments"
+    assert "Genres" not in second
+    assert "Tags" not in second
+
+    third = trimmed_result(items[2])
+    assert "Comments" not in third
+    assert "Details" not in third
+
+
+# ---------------------------------------------------------------------------
+# Music & Book structured search capabilities, params, validation & routes
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_parse_capabilities_and_get_indexers_expose_music_and_book_search(client: TestClient) -> None:
+    audio_caps = parse_indexer_search_capabilities({}, ["Audio"])
+    assert audio_caps.get("music_search") == ["album", "artist", "genre", "label", "q", "track", "year"]
+    assert "book_search" not in audio_caps
+
+    book_caps = parse_indexer_search_capabilities({}, ["Books"])
+    assert book_caps.get("book_search") == ["author", "publisher", "q", "title", "year"]
+    assert "music_search" not in book_caps
+
+    explicit_caps = parse_indexer_search_capabilities(
+        {
+            "torznab_caps": {
+                "search": ["q"],
+                "audio-search": "q,artist,album,year",
+                "book-search": ["q", "author", "title"],
+            }
+        },
+        ["Audio", "Books"],
+    )
+    assert explicit_caps == {
+        "search": ["q"],
+        "movie_search": [],
+        "tv_search": [],
+        "music_search": ["album", "artist", "q", "year"],
+        "book_search": ["author", "q", "title"],
+    }
+
+    sample_indexers = [
+        {
+            "id": "media_idx",
+            "name": "Audio & Books Tracker",
+            "type": "private",
+            "configured": True,
+            "site_link": "https://media.test/",
+            "caps": [{"ID": "3000", "Name": "Audio"}, {"ID": "7000", "Name": "Books"}],
+        }
+    ]
+    with patch("app.services.jackett_client.indexers.fetch_indexers_data", return_value=sample_indexers):
+        detailed = await get_detailed_configured_indexers("cookie")
+    cache_module.set_detailed_configured_indexers_in_cache(detailed)
+
+    response = client.get("/indexers", headers=AUTH_HEADERS)
+    assert response.status_code == 200
+    caps = response.json()["indexers"][0]["search_capabilities"]
+    assert caps["music_search"] == ["album", "artist", "genre", "label", "q", "track", "year"]
+    assert caps["book_search"] == ["author", "publisher", "q", "title", "year"]
+
+
+def test_music_and_book_torznab_resolution_params_scope_and_fallback() -> None:
+    music_params = StructuredSearchParams(
+        search_type="music",
+        artist="Radiohead",
+        album="OK Computer",
+        track="Paranoid Android",
+        label="Parlophone",
+        genre="Alternative Rock",
+        year=1997,
+    )
+    assert music_params.is_structured
+    assert music_params.allows_empty_query
+    assert resolve_torznab_function(music_params) == "music"
+    assert resolve_torznab_function(StructuredSearchParams(artist="Radiohead")) == "music"
+
+    music_query = build_torznab_query_params(api_key="k", query="", params=music_params, categories=["3000"])
+    assert music_query == {
+        "apikey": "k",
+        "t": "music",
+        "cat": "3000",
+        "artist": "Radiohead",
+        "album": "OK Computer",
+        "track": "Paranoid Android",
+        "label": "Parlophone",
+        "genre": "Alternative Rock",
+        "year": "1997",
+    }
+    assert get_torznab_param_scope(music_params, "") == ("album", "artist", "genre", "label", "track", "year")
+    assert (
+        synthesize_fallback_text_query(
+            "",
+            StructuredSearchParams(search_type="music", artist="Radiohead", album="OK Computer", year=1997),
+        )
+        == "Radiohead OK Computer 1997"
+    )
+
+    book_params = StructuredSearchParams(
+        search_type="book",
+        author="Frank Herbert",
+        title="Dune",
+        publisher="Chilton Books",
+        year=1965,
+    )
+    assert book_params.is_structured
+    assert book_params.allows_empty_query
+    assert resolve_torznab_function(book_params) == "book"
+    assert resolve_torznab_function(StructuredSearchParams(author="Frank Herbert")) == "book"
+
+    book_query = build_torznab_query_params(api_key="k", query="", params=book_params)
+    assert book_query == {
+        "apikey": "k",
+        "t": "book",
+        "author": "Frank Herbert",
+        "title": "Dune",
+        "publisher": "Chilton Books",
+        "year": "1965",
+    }
+    assert get_torznab_param_scope(book_params, "") == ("author", "publisher", "title", "year")
+    assert synthesize_fallback_text_query("Dune", book_params) == "Dune Frank Herbert Chilton Books 1965"
+
+    audio_caps = parse_indexer_search_capabilities({}, ["Audio"])
+    book_caps = parse_indexer_search_capabilities({}, ["Books"])
+    assert indexer_supports_structured_search(audio_caps, music_params, "")
+    assert not indexer_supports_structured_search(book_caps, music_params, "")
+    assert indexer_supports_structured_search(book_caps, book_params, "")
+    assert not indexer_supports_structured_search(audio_caps, book_params, "")
+    # Limited music caps without requested param and empty query returns False
+    assert not indexer_supports_structured_search(
+        {"search": ["q"], "music_search": ["q", "artist"]},
+        StructuredSearchParams(search_type="music", label="Warp"),
+        "",
+    )
+
+
+@pytest.mark.parametrize(
+    "query_string",
+    [
+        "search_type=music",
+        "search_type=book",
+        "search_type=music&artist=Bad%00Artist",
+        "search_type=music&album=Bad%0AAlbum",
+        "search_type=music&track=Bad%0DTrack",
+        "search_type=music&label=Bad%7FLabel",
+        "search_type=music&genre=Bad%09Genre",
+        "search_type=book&author=Bad%00Author",
+        "search_type=book&title=Bad%0ATitle",
+        "search_type=book&publisher=Bad%0DPub",
+        f"search_type=music&artist={'a' * 201}",
+        f"search_type=book&author={'b' * 201}",
+    ],
+)
+def test_search_rejects_invalid_music_and_book_params_with_400(client: TestClient, query_string: str) -> None:
+    response = client.get(f"/search?{query_string}", headers=AUTH_HEADERS)
+    assert response.status_code == 400
+
+
+def test_search_music_and_book_routes_dispatch_torznab_and_negative_cache_fallback(client: TestClient) -> None:
+    captured_requests: list[tuple[str, dict[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_requests.append((request.url.path, dict(request.url.params)))
+        if request.url.path == "/api/v2.0/indexers/music_idx/results/torznab/api":
+            return httpx.Response(200, content=SAMPLE_TORZNAB_RSS, headers={"Content-Type": "application/rss+xml"})
+        if request.url.path == "/api/v2.0/indexers/book_idx/results/torznab/api":
+            return httpx.Response(200, content=SAMPLE_TORZNAB_RSS, headers={"Content-Type": "application/rss+xml"})
+        if request.url.path == "/api/v2.0/indexers/music_501_idx/results/torznab/api":
+            return httpx.Response(501, text="Not Implemented")
+        if request.url.path.endswith("/results"):
+            return httpx.Response(
+                200,
+                json={
+                    "Results": [
+                        {
+                            "Title": "Radiohead - OK Computer [FLAC]",
+                            "MagnetUri": "magnet:?xt=urn:btih:2222222222222222222222222222222222222222",
+                            "InfoHash": "2222222222222222222222222222222222222222",
+                            "Seeders": 25,
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    cache_module.set_detailed_configured_indexers_in_cache(
+        [
+            {
+                "id": "music_idx",
+                "site_link": "https://music.test",
+                "categories": ["Audio"],
+                "search_capabilities": {
+                    "search": ["q"],
+                    "movie_search": [],
+                    "tv_search": [],
+                    "music_search": ["album", "artist", "genre", "label", "q", "track", "year"],
+                },
+            },
+            {
+                "id": "music_501_idx",
+                "site_link": "https://music501.test",
+                "categories": ["Audio"],
+                "search_capabilities": {
+                    "search": ["q"],
+                    "movie_search": [],
+                    "tv_search": [],
+                    "music_search": ["album", "artist", "q", "year"],
+                },
+            },
+            {
+                "id": "book_idx",
+                "site_link": "https://books.test",
+                "categories": ["Books"],
+                "search_capabilities": {
+                    "search": ["q"],
+                    "movie_search": [],
+                    "tv_search": [],
+                    "book_search": ["author", "publisher", "q", "title", "year"],
+                },
+            },
+        ]
+    )
+
+    with (
+        patch(
+            "app.api.streaming.ensure_jackett_auth_and_indexers",
+            new_callable=AsyncMock,
+            return_value=("cookie", {"music_idx", "music_501_idx", "book_idx"}),
+        ),
+        patch("app.services.jackett_client.retry.get_http_client", return_value=mock_http),
+    ):
+        music_resp = client.get(
+            "/search?search_type=music&artist=Radiohead&album=OK+Computer&year=1997",
+            headers=AUTH_HEADERS,
+        )
+        assert music_resp.status_code == 200
+        assert any(
+            path == "/api/v2.0/indexers/music_idx/results/torznab/api"
+            and params.get("t") == "music"
+            and params.get("artist") == "Radiohead"
+            and params.get("album") == "OK Computer"
+            and params.get("year") == "1997"
+            for path, params in captured_requests
+        )
+        # music_501_idx returned 501 -> fell back to JSON with synthesized query and recorded negative cache
+        assert any(
+            path == "/api/v2.0/indexers/music_501_idx/results" and params.get("Query") == "Radiohead OK Computer 1997"
+            for path, params in captured_requests
+        )
+        assert cache_module.is_torznab_query_unsupported_in_cache("music_501_idx", "music", ("album", "artist", "year"))
+
+        # Second call to music_501_idx via single-indexer route skips Torznab due to negative cache
+        captured_requests.clear()
+        single_resp = client.get(
+            "/search/music_501_idx?search_type=music&artist=Radiohead&album=OK+Computer",
+            headers=AUTH_HEADERS,
+        )
+        assert single_resp.status_code == 200
+        assert [path for path, _ in captured_requests] == ["/api/v2.0/indexers/music_501_idx/results"]
+
+        # Book search via /search and /search/multiple dispatches t=book
+        captured_requests.clear()
+        book_resp = client.get(
+            "/search?search_type=book&author=Frank+Herbert&title=Dune",
+            headers=AUTH_HEADERS,
+        )
+        assert book_resp.status_code == 200
+        assert any(
+            path == "/api/v2.0/indexers/book_idx/results/torznab/api"
+            and params.get("t") == "book"
+            and params.get("author") == "Frank Herbert"
+            and params.get("title") == "Dune"
+            for path, params in captured_requests
+        )
+
+        captured_requests.clear()
+        multi_book_resp = client.post(
+            "/search/multiple?search_type=book&author=Frank+Herbert&publisher=Chilton",
+            json={"indexer_ids": ["book_idx"]},
+            headers=AUTH_HEADERS,
+        )
+        assert multi_book_resp.status_code == 200
+        assert any(
+            path == "/api/v2.0/indexers/book_idx/results/torznab/api"
+            and params.get("t") == "book"
+            and params.get("author") == "Frank Herbert"
+            and params.get("publisher") == "Chilton"
+            for path, params in captured_requests
+        )

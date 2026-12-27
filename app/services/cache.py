@@ -746,6 +746,18 @@ def build_search_cache_key(
             "ep": structured.ep,
             "year": structured.year,
         }
+        for key, value in (
+            ("artist", structured.artist),
+            ("album", structured.album),
+            ("track", structured.track),
+            ("label", structured.label),
+            ("genre", structured.genre),
+            ("author", structured.author),
+            ("title", structured.title),
+            ("publisher", structured.publisher),
+        ):
+            if value is not None:
+                structured_payload[key] = value
 
     canonical = {
         "q": _normalize_search_query(query),

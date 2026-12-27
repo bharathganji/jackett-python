@@ -1,6 +1,9 @@
 from app.services.utils import (
     MAX_DESCRIPTION_LENGTH,
+    MAX_METADATA_ITEM_LENGTH,
+    MAX_METADATA_LIST_ITEMS,
     ResultDeduplicator,
+    _sanitize_string_list,
     create_magnet_link,
     sanitize_http_url,
     sanitize_magnet_uri,
@@ -360,3 +363,62 @@ def test_result_deduplicator() -> None:
     # Test reset
     dedup.reset()
     assert not dedup.is_duplicate(res1)
+
+
+def test_sanitize_string_list_trims_deduplicates_filters_and_caps() -> None:
+    assert _sanitize_string_list("not-a-list") is None
+    assert _sanitize_string_list([]) is None
+    assert _sanitize_string_list([None, 42, "   ", "\x00bad", "line\nbreak", "\ttab"]) is None
+
+    raw_items: list[object] = [
+        "  Sci-Fi  ",
+        "sci-fi",
+        "ACTION",
+        "Action",
+        123,
+        None,
+        "   ",
+        "bad\x07genre",
+        "Drama\r\n",
+        "Thriller",
+    ]
+    assert _sanitize_string_list(raw_items) == ["Sci-Fi", "ACTION", "Thriller"]
+
+    # Enforces per-item length cap and total item count cap
+    overlong = "  " + ("X" * (MAX_METADATA_ITEM_LENGTH + 25)) + "  "
+    capped_len = _sanitize_string_list([overlong])
+    assert capped_len == ["X" * MAX_METADATA_ITEM_LENGTH]
+
+    many = [f"tag-{i}" for i in range(MAX_METADATA_LIST_ITEMS + 10)]
+    capped_count = _sanitize_string_list(many)
+    assert capped_count is not None
+    assert len(capped_count) == MAX_METADATA_LIST_ITEMS
+    assert capped_count[0] == "tag-0"
+    assert capped_count[-1] == f"tag-{MAX_METADATA_LIST_ITEMS - 1}"
+
+
+def test_trimmed_result_passes_sanitized_genres_tags_and_comments() -> None:
+    raw = {
+        "Title": "Example Release",
+        "Genres": ["  Sci-Fi ", "sci-fi", "Adventure", "bad\x00value", 99],
+        "Tags": [" 4K ", "HDR10", "hdr10", "   ", "bad\ntag"],
+        "Comments": "  https://tracker.test/comments/42  ",
+    }
+    trimmed = trimmed_result(raw)
+    assert trimmed["Genres"] == ["Sci-Fi", "Adventure"]
+    assert trimmed["Tags"] == ["4K", "HDR10"]
+    assert trimmed["Comments"] == "https://tracker.test/comments/42"
+
+    # Malformed Comments URLs and empty/invalid lists are omitted
+    bad_raw = {
+        "Title": "Bad Metadata",
+        "Genres": ["   ", "ctrl\x1fchar", 123],
+        "Tags": "not-a-list",
+        "Comments": "javascript:alert(1)",
+    }
+    bad_trimmed = trimmed_result(bad_raw)
+    assert bad_trimmed == {"Title": "Bad Metadata"}
+
+    # Results without Genres, Tags, or Comments keep identical payloads
+    plain = trimmed_result({"Title": "Plain", "Seeders": 10})
+    assert plain == {"Title": "Plain", "Seeders": 10}

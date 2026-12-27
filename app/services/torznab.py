@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, TypedDict
 from xml.parsers import expat
 
-SearchType = Literal["search", "movie", "tvsearch"]
+SearchType = Literal["search", "movie", "tvsearch", "music", "book"]
 
 _XML_FORBIDDEN_DECL_RE = re.compile(rb"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _IMDB_DIGITS_RE = re.compile(r"^(?:tt)?([0-9]{5,10})$", re.IGNORECASE)
@@ -16,6 +16,8 @@ class IndexerSearchCapabilities(TypedDict, total=False):
     search: list[str]
     movie_search: list[str]
     tv_search: list[str]
+    music_search: list[str]
+    book_search: list[str]
 
 
 class TorznabAuthError(Exception):
@@ -65,16 +67,36 @@ class StructuredSearchParams:
     season: int | None = None
     ep: int | None = None
     year: int | None = None
+    artist: str | None = None
+    album: str | None = None
+    track: str | None = None
+    label: str | None = None
+    genre: str | None = None
+    author: str | None = None
+    title: str | None = None
+    publisher: str | None = None
 
     @property
     def has_media_id(self) -> bool:
         return bool(self.imdb_id or self.tmdb_id or self.tvdb_id)
 
     @property
+    def has_music_fields(self) -> bool:
+        return bool(self.artist or self.album or self.track or self.label or self.genre)
+
+    @property
+    def has_book_fields(self) -> bool:
+        return bool(self.author or self.title or self.publisher)
+
+    @property
+    def allows_empty_query(self) -> bool:
+        return self.has_media_id or self.has_music_fields or self.has_book_fields
+
+    @property
     def is_structured(self) -> bool:
         return (
-            self.search_type in ("movie", "tvsearch")
-            or self.has_media_id
+            self.search_type in ("movie", "tvsearch", "music", "book")
+            or self.allows_empty_query
             or self.season is not None
             or self.ep is not None
             or self.year is not None
@@ -100,6 +122,8 @@ def _extract_explicit_caps(indexer: dict[str, Any]) -> IndexerSearchCapabilities
             ("search", ("search", "search_params")),
             ("movie_search", ("movie_search", "movie-search", "movie_search_params")),
             ("tv_search", ("tv_search", "tv-search", "tv_search_params")),
+            ("music_search", ("music_search", "music-search", "audio_search", "audio-search", "music_search_params")),
+            ("book_search", ("book_search", "book-search", "book_search_params")),
         ):
             for alias in aliases:
                 if alias in nested:
@@ -112,6 +136,8 @@ def _extract_explicit_caps(indexer: dict[str, Any]) -> IndexerSearchCapabilities
         ("search", "search_params"),
         ("movie_search", "movie_search_params"),
         ("tv_search", "tv_search_params"),
+        ("music_search", "music_search_params"),
+        ("book_search", "book_search_params"),
     )
     top_result: IndexerSearchCapabilities = {}
     for target_key, source_key in top_map:
@@ -131,11 +157,16 @@ def parse_indexer_search_capabilities(
     """
     explicit = _extract_explicit_caps(indexer)
     if explicit is not None:
-        return {
+        caps: IndexerSearchCapabilities = {
             "search": explicit.get("search", ["q"]),
             "movie_search": explicit.get("movie_search", []),
             "tv_search": explicit.get("tv_search", []),
         }
+        if "music_search" in explicit:
+            caps["music_search"] = explicit["music_search"]
+        if "book_search" in explicit:
+            caps["book_search"] = explicit["book_search"]
+        return caps
 
     movie_params: list[str] = []
     if "Movies" in categories or bool(indexer.get("potatoenabled")):
@@ -145,22 +176,68 @@ def parse_indexer_search_capabilities(
     if "TV" in categories:
         tv_params = ["ep", "imdbid", "q", "season", "tmdbid", "tvdbid"]
 
-    return {
+    derived: IndexerSearchCapabilities = {
         "search": ["q"],
         "movie_search": movie_params,
         "tv_search": tv_params,
     }
+    if "Audio" in categories:
+        derived["music_search"] = ["album", "artist", "genre", "label", "q", "track", "year"]
+    if "Books" in categories:
+        derived["book_search"] = ["author", "publisher", "q", "title", "year"]
+    return derived
 
 
 def resolve_torznab_function(params: StructuredSearchParams) -> SearchType:
     """Determine the Torznab `t` function to invoke for the given structured search parameters."""
-    if params.search_type in ("movie", "tvsearch"):
+    if params.search_type in ("movie", "tvsearch", "music", "book"):
         return params.search_type
+    if params.has_music_fields:
+        return "music"
+    if params.has_book_fields:
+        return "book"
     if params.tvdb_id or params.season is not None or params.ep is not None:
         return "tvsearch"
     if params.imdb_id or params.tmdb_id:
         return "movie"
     return "search"
+
+
+def _get_supported_params(caps: IndexerSearchCapabilities, func: SearchType) -> set[str]:
+    if func == "movie":
+        return set(caps.get("movie_search", []))
+    if func == "tvsearch":
+        return set(caps.get("tv_search", []))
+    if func == "music":
+        return set(caps.get("music_search", []))
+    if func == "book":
+        return set(caps.get("book_search", []))
+    return set(caps.get("search", []))
+
+
+def _requested_structured_field_names(params: StructuredSearchParams, func: SearchType) -> list[str]:
+    if func == "music":
+        pairs: tuple[tuple[str, str | None], ...] = (
+            ("artist", params.artist),
+            ("album", params.album),
+            ("track", params.track),
+            ("label", params.label),
+            ("genre", params.genre),
+        )
+        return [name for name, val in pairs if val]
+    if func == "book":
+        pairs = (
+            ("author", params.author),
+            ("title", params.title),
+            ("publisher", params.publisher),
+        )
+        return [name for name, val in pairs if val]
+    pairs = (
+        ("imdbid", params.imdb_id),
+        ("tmdbid", params.tmdb_id),
+        ("tvdbid", params.tvdb_id),
+    )
+    return [name for name, val in pairs if val]
 
 
 def indexer_supports_structured_search(
@@ -176,22 +253,12 @@ def indexer_supports_structured_search(
         return True
 
     func = resolve_torznab_function(params)
-    if func == "movie":
-        supported_list = caps.get("movie_search", [])
-    elif func == "tvsearch":
-        supported_list = caps.get("tv_search", [])
-    else:
-        supported_list = caps.get("search", [])
-    supported = set(supported_list)
+    supported = _get_supported_params(caps, func)
     if not supported:
         return False
 
-    requested_ids = [
-        name
-        for name, val in (("imdbid", params.imdb_id), ("tmdbid", params.tmdb_id), ("tvdbid", params.tvdb_id))
-        if val
-    ]
-    if requested_ids and not any(param in supported for param in requested_ids):
+    requested_fields = _requested_structured_field_names(params, func)
+    if requested_fields and not any(param in supported for param in requested_fields):
         if not query.strip():
             return False
 
@@ -202,6 +269,33 @@ def indexer_supports_structured_search(
             return False
 
     return True
+
+
+def _iter_structured_torznab_params(params: StructuredSearchParams) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    for key, str_val in (
+        ("imdbid", params.imdb_id),
+        ("tmdbid", params.tmdb_id),
+        ("tvdbid", params.tvdb_id),
+        ("artist", params.artist),
+        ("album", params.album),
+        ("track", params.track),
+        ("label", params.label),
+        ("genre", params.genre),
+        ("author", params.author),
+        ("title", params.title),
+        ("publisher", params.publisher),
+    ):
+        if str_val:
+            pairs.append((key, str_val))
+    for key, int_val in (
+        ("season", params.season),
+        ("ep", params.ep),
+        ("year", params.year),
+    ):
+        if int_val is not None:
+            pairs.append((key, str(int_val)))
+    return pairs
 
 
 def build_torznab_query_params(
@@ -222,18 +316,8 @@ def build_torznab_query_params(
         result["q"] = cleaned_query
     if categories:
         result["cat"] = ",".join(categories)
-    if params.imdb_id:
-        result["imdbid"] = params.imdb_id
-    if params.tmdb_id:
-        result["tmdbid"] = params.tmdb_id
-    if params.tvdb_id:
-        result["tvdbid"] = params.tvdb_id
-    if params.season is not None:
-        result["season"] = str(params.season)
-    if params.ep is not None:
-        result["ep"] = str(params.ep)
-    if params.year is not None:
-        result["year"] = str(params.year)
+    for key, val in _iter_structured_torznab_params(params):
+        result[key] = val
     return result
 
 
@@ -242,37 +326,53 @@ def get_torznab_param_scope(params: StructuredSearchParams, query: str) -> tuple
     scope: list[str] = []
     if query.strip():
         scope.append("q")
-    if params.imdb_id:
-        scope.append("imdbid")
-    if params.tmdb_id:
-        scope.append("tmdbid")
-    if params.tvdb_id:
-        scope.append("tvdbid")
-    if params.season is not None:
-        scope.append("season")
-    if params.ep is not None:
-        scope.append("ep")
-    if params.year is not None:
-        scope.append("year")
+    for key, _ in _iter_structured_torznab_params(params):
+        scope.append(key)
     return tuple(sorted(scope))
+
+
+def _collect_fallback_text_tokens(query: str, params: StructuredSearchParams) -> list[str]:
+    cleaned_query = query.strip()
+    text_fields = [
+        val
+        for val in (
+            params.artist,
+            params.album,
+            params.track,
+            params.label,
+            params.author,
+            params.title,
+            params.publisher,
+            params.genre,
+        )
+        if val
+    ]
+    if cleaned_query:
+        parts = [cleaned_query]
+        base_lower = cleaned_query.lower()
+        for field in text_fields:
+            if field.lower() not in base_lower:
+                parts.append(field)
+        return parts
+    if text_fields:
+        return text_fields
+    if params.imdb_id:
+        return [params.imdb_id.strip()]
+    return []
 
 
 def synthesize_fallback_text_query(query: str, params: StructuredSearchParams) -> str:
     """
     Build a fallback free-text query for indexers that do not support structured Torznab search.
-    Combines title text (or imdb_id when query is empty) with year and formatted SxxEyy / Sxx / Exx tokens.
-    Returns an empty string when query is empty and only numeric tmdb_id / tvdb_id or filter tokens are present.
+    Combines title text (or music/book fields, or imdb_id when query is empty) with year and
+    formatted SxxEyy / Sxx / Exx tokens. Returns an empty string when query is empty and only
+    numeric tmdb_id / tvdb_id or filter tokens are present.
     """
-    cleaned_query = query.strip()
-    if cleaned_query:
-        base = cleaned_query
-    elif params.imdb_id:
-        base = params.imdb_id.strip()
-    else:
+    parts = _collect_fallback_text_tokens(query, params)
+    if not parts:
         return ""
 
-    parts: list[str] = [base]
-
+    base = " ".join(parts)
     if params.year is not None:
         year_str = str(params.year)
         if year_str not in base:
@@ -376,11 +476,16 @@ _STR_TORZNAB_ATTRS: dict[str, str] = {
     "coverurl": "Poster",
 }
 
+_LIST_TORZNAB_ATTRS: dict[str, str] = {
+    "genre": "Genres",
+    "tag": "Tags",
+}
+
 
 _RSS_TEXT_FIELDS: dict[str, str] = {
     "title": "Title",
     "link": "Link",
-    "comments": "Details",
+    "comments": "Comments",
     "pubdate": "PublishDate",
     "description": "Description",
 }
@@ -390,6 +495,19 @@ def _append_category(categories: list[int], raw_val: str) -> None:
     cat_id = _parse_int(raw_val)
     if cat_id is not None and cat_id not in categories:
         categories.append(cat_id)
+
+
+def _append_delimited_values(item_dict: dict[str, Any], field: str, raw_val: str) -> None:
+    tokens = [token.strip() for token in raw_val.split(",") if token.strip()]
+    if not tokens:
+        return
+    target: list[str] = item_dict.setdefault(field, [])
+    existing_lower = {entry.lower() for entry in target}
+    for token in tokens:
+        lowered = token.lower()
+        if lowered not in existing_lower:
+            existing_lower.add(lowered)
+            target.append(token)
 
 
 def _apply_typed_attr(item_dict: dict[str, Any], key: str, val: str) -> None:
@@ -403,6 +521,8 @@ def _apply_typed_attr(item_dict: dict[str, Any], key: str, val: str) -> None:
             item_dict[_FLOAT_TORZNAB_ATTRS[key]] = parsed_float
     elif key in _STR_TORZNAB_ATTRS:
         item_dict[_STR_TORZNAB_ATTRS[key]] = val
+    elif key in _LIST_TORZNAB_ATTRS:
+        _append_delimited_values(item_dict, _LIST_TORZNAB_ATTRS[key], val)
 
 
 def _apply_torznab_attr(
@@ -539,6 +659,8 @@ class _TorznabStreamParser:
             self._saw_nested_in_field = False
             self._text_chunks.clear()
         elif self.depth == 3 and self._in_item and self._current_item is not None:
+            if "Details" not in self._current_item and "Comments" in self._current_item:
+                self._current_item["Details"] = self._current_item["Comments"]
             if self._current_categories:
                 self._current_item["Category"] = self._current_categories
             self.results.append(self._current_item)
