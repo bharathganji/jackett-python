@@ -13,12 +13,14 @@ INDEXER_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 CATEGORY_ID_PATTERN = re.compile(r"^[0-9]{1,10}$")
 IMDB_ID_PATTERN = re.compile(r"^(?:tt)?([0-9]{5,10})$", re.IGNORECASE)
 POSITIVE_INT_ID_PATTERN = re.compile(r"^[0-9]{1,10}$")
-VALID_SEARCH_TYPES: frozenset[str] = frozenset({"search", "movie", "tvsearch"})
+VALID_SEARCH_TYPES: frozenset[str] = frozenset({"search", "movie", "tvsearch", "music", "book"})
 MIN_YEAR = 1870
 MAX_YEAR = 2100
 MAX_SEASON = 9999
 MAX_EPISODE = 99999
 MAX_CATEGORY_IDS = 50
+MAX_STRUCTURED_TEXT_LENGTH = 200
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 _bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -70,7 +72,7 @@ def _validate_search_type(raw_search_type: str | None) -> SearchType:
     if normalized not in VALID_SEARCH_TYPES:
         raise HTTPException(
             status_code=400,
-            detail="Invalid search_type: must be one of 'search', 'movie', or 'tvsearch'",
+            detail="Invalid search_type: must be one of 'search', 'movie', 'tvsearch', 'music', or 'book'",
         )
     return normalized  # type: ignore[return-value]
 
@@ -124,6 +126,30 @@ def _validate_bounded_int(
     return parsed
 
 
+def _validate_structured_text_param(
+    raw_value: str | None,
+    field_name: str,
+    *,
+    max_length: int = MAX_STRUCTURED_TEXT_LENGTH,
+) -> str | None:
+    if raw_value is None:
+        return None
+    if _CONTROL_CHARS_RE.search(raw_value):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid {field_name}: contains control characters",
+        )
+    stripped = raw_value.strip()
+    if not stripped:
+        return None
+    if len(stripped) > max_length:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid {field_name}: exceeds maximum length of {max_length} characters",
+        )
+    return stripped
+
+
 def _validate_structured_search_params(
     *,
     search_type: str | None = None,
@@ -134,8 +160,16 @@ def _validate_structured_search_params(
     ep: int | str | None = None,
     episode: int | str | None = None,
     year: int | str | None = None,
+    artist: str | None = None,
+    album: str | None = None,
+    track: str | None = None,
+    label: str | None = None,
+    genre: str | None = None,
+    author: str | None = None,
+    title: str | None = None,
+    publisher: str | None = None,
 ) -> StructuredSearchParams:
-    """Validate and normalize optional structured movie/TV search parameters."""
+    """Validate and normalize optional structured movie/TV/music/book search parameters."""
     validated_type = _validate_search_type(search_type)
     validated_imdb = _validate_imdb_id(imdb_id)
     validated_tmdb = _validate_positive_numeric_id(tmdb_id, "tmdb_id")
@@ -156,6 +190,14 @@ def _validate_structured_search_params(
         season=validated_season,
         ep=effective_ep,
         year=validated_year,
+        artist=_validate_structured_text_param(artist, "artist"),
+        album=_validate_structured_text_param(album, "album"),
+        track=_validate_structured_text_param(track, "track"),
+        label=_validate_structured_text_param(label, "label"),
+        genre=_validate_structured_text_param(genre, "genre"),
+        author=_validate_structured_text_param(author, "author"),
+        title=_validate_structured_text_param(title, "title"),
+        publisher=_validate_structured_text_param(publisher, "publisher"),
     )
 
 

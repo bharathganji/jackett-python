@@ -198,6 +198,14 @@ def build_router() -> APIRouter:
         ep: str | None = None,
         episode: str | None = None,
         year: str | None = None,
+        artist: str | None = None,
+        album: str | None = None,
+        track: str | None = None,
+        label: str | None = None,
+        genre: str | None = None,
+        author: str | None = None,
+        title: str | None = None,
+        publisher: str | None = None,
         settings: Settings = Depends(get_request_settings),
     ) -> StreamingResponse:
         structured = _validate_structured_search_params(
@@ -209,12 +217,20 @@ def build_router() -> APIRouter:
             ep=ep,
             episode=episode,
             year=year,
+            artist=artist,
+            album=album,
+            track=track,
+            label=label,
+            genre=genre,
+            author=author,
+            title=title,
+            publisher=publisher,
         )
         validated_categories = _validate_categories(categories)
         validated_query = _validate_query(
             query,
             max_length=settings.MAX_QUERY_LENGTH,
-            allow_empty=structured.has_media_id or bool(validated_categories) or mode == "browse",
+            allow_empty=structured.allows_empty_query or bool(validated_categories) or mode == "browse",
         )
         return create_sse_response(
             event_generator(
@@ -289,6 +305,14 @@ def build_router() -> APIRouter:
         ep: str | None = None,
         episode: str | None = None,
         year: str | None = None,
+        artist: str | None = None,
+        album: str | None = None,
+        track: str | None = None,
+        label: str | None = None,
+        genre: str | None = None,
+        author: str | None = None,
+        title: str | None = None,
+        publisher: str | None = None,
         settings: Settings = Depends(get_request_settings),
     ) -> StreamingResponse:
         """Search a specific indexer."""
@@ -302,12 +326,20 @@ def build_router() -> APIRouter:
             ep=ep,
             episode=episode,
             year=year,
+            artist=artist,
+            album=album,
+            track=track,
+            label=label,
+            genre=genre,
+            author=author,
+            title=title,
+            publisher=publisher,
         )
         validated_categories = _validate_categories(categories)
         validated_query = _validate_query(
             query,
             max_length=settings.MAX_QUERY_LENGTH,
-            allow_empty=structured.has_media_id or bool(validated_categories) or mode == "browse",
+            allow_empty=structured.allows_empty_query or bool(validated_categories) or mode == "browse",
         )
         return create_sse_response(
             single_indexer_event_generator(
@@ -338,6 +370,14 @@ def build_router() -> APIRouter:
         ep: str | None = None,
         episode: str | None = None,
         year: str | None = None,
+        artist: str | None = None,
+        album: str | None = None,
+        track: str | None = None,
+        label: str | None = None,
+        genre: str | None = None,
+        author: str | None = None,
+        title: str | None = None,
+        publisher: str | None = None,
         settings: Settings = Depends(get_request_settings),
     ) -> StreamingResponse:
         """Search multiple specific indexers."""
@@ -354,12 +394,20 @@ def build_router() -> APIRouter:
             ep=ep,
             episode=episode,
             year=year,
+            artist=artist,
+            album=album,
+            track=track,
+            label=label,
+            genre=genre,
+            author=author,
+            title=title,
+            publisher=publisher,
         )
         validated_categories = _validate_categories(categories)
         validated_query = _validate_query(
             query,
             max_length=settings.MAX_QUERY_LENGTH,
-            allow_empty=structured.has_media_id or bool(validated_categories) or mode == "browse",
+            allow_empty=structured.allows_empty_query or bool(validated_categories) or mode == "browse",
         )
         return create_sse_response(
             multiple_indexers_event_generator(
