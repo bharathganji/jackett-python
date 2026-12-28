@@ -1,4 +1,5 @@
 import json
+import logging
 import time
 
 import httpx
@@ -11,11 +12,18 @@ from app.services.auth import (
     JackettAuthError,
     post_with_auth_retry,
 )
-from app.services.http_client import get_http_client, is_secure_url, sanitize_error_text
+from app.services.http_client import (
+    format_pool_diagnostics,
+    get_http_client,
+    is_secure_url,
+    sanitize_error_text,
+)
 from app.services.jackett_client.pool import (
     _build_jackett_headers,
     _get_indexer_test_lock,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class IndexerProbeResult(tuple[bool, float, str | None]):
@@ -84,8 +92,8 @@ async def test_jackett_indexer(
             total_timeout=max(0.0, timeout),
             search_deadline=started + max(0.0, timeout),
         )
+        active_client = client or get_http_client()
         try:
-            active_client = client or get_http_client()
             if active_client is not None:
                 response = await post_with_auth_retry(
                     active_client,
@@ -121,6 +129,8 @@ async def test_jackett_indexer(
             raise
         except httpx.PoolTimeout:
             latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+            pool_diag = format_pool_diagnostics(active_client)
+            logger.warning(f"HTTP connection pool timeout testing indexer {indexer_id!r} ({pool_diag})")
             return IndexerProbeResult(
                 False,
                 latency_ms,

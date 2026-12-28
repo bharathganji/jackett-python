@@ -3,12 +3,17 @@ import ipaddress
 import logging
 import re
 import urllib.request
-from typing import Any
 from urllib.parse import urlparse
 
 import httpx
 
 from app.config import Settings, get_settings
+from app.services.http_pool_guard import (
+    format_pool_diagnostics as format_pool_diagnostics,
+)
+from app.services.http_pool_guard import (
+    install_pool_orphan_guard as install_pool_orphan_guard,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -114,106 +119,6 @@ def is_secure_url(url: str) -> bool:
         pass
 
     return "." not in hostname
-
-
-def _httpcore_version() -> str:
-    try:
-        import httpcore
-
-        return str(getattr(httpcore, "__version__", "unknown"))
-    except ImportError:
-        return "unknown"
-
-
-def _prune_orphaned_connecting_connections(pool: Any) -> int:
-    """
-    Evict httpcore AsyncHTTPConnection entries stranded in CONNECTING state with no owning
-    pool_request (which occurs in httpcore 1.0.x when a task is cancelled between connection
-    assignment and handle_async_request, e.g. while closing expired keepalive connections).
-    """
-    connections = getattr(pool, "_connections", None)
-    requests = getattr(pool, "_requests", None)
-    if not isinstance(connections, list) or not isinstance(requests, list):
-        logger.warning(
-            "Unable to prune orphaned httpcore connections: expected list attributes '_connections' and '_requests' "
-            "on %s (httpx=%s, httpcore=%s)",
-            type(pool).__name__,
-            httpx.__version__,
-            _httpcore_version(),
-        )
-        return 0
-
-    assigned_ids = {id(req.connection) for req in requests if getattr(req, "connection", None) is not None}
-    pruned = 0
-    for conn in list(connections):
-        info_fn = getattr(conn, "info", None)
-        if id(conn) not in assigned_ids and callable(info_fn) and info_fn() == "CONNECTING":
-            connections.remove(conn)
-            pruned += 1
-    return pruned
-
-
-def _iter_client_pools(client: httpx.AsyncClient) -> list[Any]:
-    transports: list[Any] = [getattr(client, "_transport", None)]
-    mounts = getattr(client, "_mounts", None)
-    if isinstance(mounts, dict):
-        transports.extend(mounts.values())
-
-    pools: list[Any] = []
-    seen_ids: set[int] = set()
-    for transport in transports:
-        pool = getattr(transport, "_pool", None)
-        if pool is not None and id(pool) not in seen_ids:
-            seen_ids.add(id(pool))
-            pools.append(pool)
-    return pools
-
-
-def install_pool_orphan_guard(client: httpx.AsyncClient) -> httpx.AsyncClient:
-    """Attach orphan-CONNECTING connection pruning to every httpcore pool on an httpx.AsyncClient."""
-    pools = _iter_client_pools(client)
-    if not pools:
-        logger.warning(
-            "Unable to install httpcore pool orphan guard: no transport '_pool' found on %s (httpx=%s, httpcore=%s)",
-            type(client).__name__,
-            httpx.__version__,
-            _httpcore_version(),
-        )
-        return client
-
-    for pool in pools:
-        original_assign = getattr(pool, "_assign_requests_to_connections", None)
-        if getattr(original_assign, "_orphan_guard_installed", False):
-            continue
-
-        missing_attrs: list[str] = []
-        if not callable(original_assign):
-            missing_attrs.append("_assign_requests_to_connections")
-        if not isinstance(getattr(pool, "_connections", None), list):
-            missing_attrs.append("_connections")
-        if not isinstance(getattr(pool, "_requests", None), list):
-            missing_attrs.append("_requests")
-        if missing_attrs:
-            logger.warning(
-                "Unable to install httpcore pool orphan guard on %s: missing/incompatible attribute(s) %s "
-                "(httpx=%s, httpcore=%s)",
-                type(pool).__name__,
-                ", ".join(missing_attrs),
-                httpx.__version__,
-                _httpcore_version(),
-            )
-            continue
-
-        def _guarded_assign(_pool: Any = pool, _orig: Any = original_assign) -> Any:
-            pruned = _prune_orphaned_connecting_connections(_pool)
-            if pruned:
-                logger.warning("Pruned %d orphaned CONNECTING httpcore connection(s) from pool", pruned)
-            return _orig()
-
-        guarded_any: Any = _guarded_assign
-        guarded_any._orphan_guard_installed = True
-        pool._assign_requests_to_connections = _guarded_assign
-    return client
 
 
 def _resolve_effective_max_connections(current_settings: Settings) -> int:
