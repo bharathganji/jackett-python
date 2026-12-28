@@ -75,6 +75,7 @@ class Settings(BaseSettings):
     MCP_SEARCH_DEADLINE_SECONDS: float = Field(default=30.0, gt=0.0)
     MCP_INSPECT_MAX_FILES: int = Field(default=100, ge=1, le=500)
     MCP_INSPECT_MAX_EXTENSIONS: int = Field(default=50, ge=1, le=500)
+    MCP_INSPECT_MAX_TRACKERS: int = Field(default=20, ge=1, le=100)
     MCP_INSPECT_TOKEN_TTL_SECONDS: float = Field(default=900.0, gt=0.0)
     MCP_INSPECT_TOKEN_MAX_ENTRIES: int = Field(default=4096, ge=1)
     MCP_INSPECT_CACHE_TTL_SECONDS: float = Field(default=300.0, ge=0.0)

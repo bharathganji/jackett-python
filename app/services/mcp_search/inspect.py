@@ -27,6 +27,7 @@ from app.services.mcp_search.schemas import (
     _safe_error,
 )
 from app.services.mcp_serializer import is_internal_or_secret_url, resolve_inspect_token
+from app.services.mcp_url_policy import is_public_tracker_url
 from app.services.resilience import CircuitBreaker
 from app.services.resilience import circuit_breaker as default_circuit_breaker
 from app.services.torrent_proxy.inspect import inspect_jackett_torrent, inspect_magnet_uri
@@ -215,6 +216,13 @@ def _apply_mcp_inspect_caps(
     suspicious = list(raw_meta.get("suspicious_files", []))[:max_files]
     comment = raw_meta.get("comment")
     safe_comment = _safe_error(comment, settings) if isinstance(comment, str) and comment else None
+    extra_internal = (settings.QBITTORRENT_URL, settings.TRANSMISSION_URL)
+    trackers = [
+        tracker
+        for tracker in raw_meta.get("trackers", [])
+        if isinstance(tracker, str)
+        and is_public_tracker_url(tracker, settings.JACKETT_API_URL, extra_internal_urls=extra_internal)
+    ][: settings.MCP_INSPECT_MAX_TRACKERS]
 
     return McpInspectOutput(
         source=raw_meta["source"],
@@ -232,7 +240,7 @@ def _apply_mcp_inspect_caps(
         creation_date=raw_meta.get("creation_date"),
         piece_length=raw_meta.get("piece_length"),
         piece_count=raw_meta.get("piece_count"),
-        trackers=list(raw_meta.get("trackers", [])),
+        trackers=trackers,
         info_hash=raw_meta.get("info_hash"),
     )
 

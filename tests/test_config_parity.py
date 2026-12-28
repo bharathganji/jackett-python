@@ -193,6 +193,7 @@ def test_numeric_settings_preserve_defaults(monkeypatch: pytest.MonkeyPatch) -> 
         "MCP_SEARCH_DEADLINE_SECONDS": 30.0,
         "MCP_INSPECT_MAX_FILES": 100,
         "MCP_INSPECT_MAX_EXTENSIONS": 50,
+        "MCP_INSPECT_MAX_TRACKERS": 20,
         "MCP_INSPECT_TOKEN_TTL_SECONDS": 900.0,
         "MCP_INSPECT_TOKEN_MAX_ENTRIES": 4096,
         "MCP_INSPECT_CACHE_TTL_SECONDS": 300.0,
