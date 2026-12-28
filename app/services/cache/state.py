@@ -53,10 +53,13 @@ indexer_capabilities_map: dict[str, IndexerSearchCapabilities] = {}
 indexer_ids_set: frozenset[str] = frozenset()
 # In-memory negative Torznab cache: (indexer_id, torznab_func, param_scope) -> expires_at_monotonic
 torznab_negative_cache: OrderedDict[tuple[str, str, tuple[str, ...]], float] = OrderedDict()
+torznab_negative_expiry_heap: list[tuple[float, tuple[str, str, tuple[str, ...]]]] = []
 # In-memory negative queryless browse cache: (indexer_id, backend, category_scope) -> expires_at_monotonic
 browse_negative_cache: OrderedDict[tuple[str, str, tuple[str, ...]], float] = OrderedDict()
+browse_negative_expiry_heap: list[tuple[float, tuple[str, str, tuple[str, ...]]]] = []
 # In-memory LRU-bounded TTL cache for normalized public MCP search results: key -> (payload, expires_at_monotonic)
 search_result_cache: OrderedDict[str, tuple[dict[str, Any], float]] = OrderedDict()
+search_result_expiry_heap: list[tuple[float, str]] = []
 # Stale fallback copy of detailed indexers for transient upstream failures
 stale_detailed_indexers: list[DetailedIndexer] | None = None
 # Monotonic generation counter incremented whenever detailed indexers cache changes or is evicted
@@ -142,8 +145,11 @@ def reset_cache_state(reset_disk_cache: bool = False) -> None:
         indexer_memory_cache.clear()
         clear_detailed_derived_state_locked()
         torznab_negative_cache.clear()
+        torznab_negative_expiry_heap.clear()
         browse_negative_cache.clear()
+        browse_negative_expiry_heap.clear()
         search_result_cache.clear()
+        search_result_expiry_heap.clear()
         stale_detailed_indexers = None
         if reset_disk_cache:
             if cache is not UNSET and cache is not None and hasattr(cache, "close"):

@@ -1,10 +1,12 @@
 """MCP indexer listing and safe torrent/magnet inspection."""
 
 import asyncio
+import heapq
 import logging
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Mapping
 from typing import Any
 from weakref import WeakKeyDictionary
 
@@ -12,8 +14,11 @@ import httpx
 from fastapi import HTTPException
 
 from app.api.indexers import load_detailed_indexers
-from app.api.routes import IndexerStatusItem
 from app.config import Settings, get_settings
+from app.services.mcp_search.indexers_cache import (
+    build_cached_mcp_indexer_list,
+    reset_mcp_indexers_cache,
+)
 from app.services.mcp_search.schemas import (
     McpIndexerListOutput,
     McpInspectExtensionItem,
@@ -39,14 +44,17 @@ logger = logging.getLogger(__name__)
 _inspect_cache_lock = threading.Lock()
 # Bounded LRU + TTL store: opaque inspect_token -> (sanitized McpInspectOutput, expires_at_monotonic)
 _inspect_result_cache: OrderedDict[str, tuple[McpInspectOutput, float]] = OrderedDict()
+_inspect_result_expiry_heap: list[tuple[float, str]] = []
 _in_flight_inspects: dict[str, asyncio.Task[McpInspectOutput]] = {}
 _inspect_semaphores: WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[int, asyncio.Semaphore]] = WeakKeyDictionary()
 
 
 def reset_mcp_inspect_state() -> None:
-    """Clear inspect cache, cancel pending single-flight inspect tasks, and reset semaphores."""
+    """Clear inspect cache, derived indexers cache, cancel pending single-flight tasks, and reset semaphores."""
     with _inspect_cache_lock:
         _inspect_result_cache.clear()
+        _inspect_result_expiry_heap.clear()
+    reset_mcp_indexers_cache()
     tasks = list(_in_flight_inspects.values())
     _in_flight_inspects.clear()
     for task in tasks:
@@ -83,11 +91,22 @@ def _get_inspect_semaphore(settings: Settings) -> asyncio.Semaphore:
 
 
 def _prune_inspect_cache_locked(now: float, max_entries: int) -> None:
-    expired = [tok for tok, (_, exp) in _inspect_result_cache.items() if now >= exp]
-    for tok in expired:
-        _inspect_result_cache.pop(tok, None)
+    if not _inspect_result_cache:
+        _inspect_result_expiry_heap.clear()
+        return
+
+    while _inspect_result_expiry_heap and _inspect_result_expiry_heap[0][0] <= now:
+        _, tok = heapq.heappop(_inspect_result_expiry_heap)
+        entry = _inspect_result_cache.get(tok)
+        if entry is not None and entry[1] <= now:
+            _inspect_result_cache.pop(tok, None)
+
     while len(_inspect_result_cache) > max_entries:
         _inspect_result_cache.popitem(last=False)
+
+    if len(_inspect_result_expiry_heap) > max(max_entries * 2, 64):
+        _inspect_result_expiry_heap[:] = [(exp, tok) for tok, (_, exp) in _inspect_result_cache.items()]
+        heapq.heapify(_inspect_result_expiry_heap)
 
 
 def _get_cached_inspect_result(
@@ -128,10 +147,11 @@ def _set_cached_inspect_result(
     with _inspect_cache_lock:
         _inspect_result_cache[token] = (snapshot, expires_at)
         _inspect_result_cache.move_to_end(token)
+        heapq.heappush(_inspect_result_expiry_heap, (expires_at, token))
         _prune_inspect_cache_locked(current_time, max_entries)
 
 
-def _sanitize_indexer_item(raw_indexer: dict[str, Any], settings: Settings) -> dict[str, Any]:
+def _sanitize_indexer_item(raw_indexer: Mapping[str, Any], settings: Settings) -> dict[str, Any]:
     cleaned = dict(raw_indexer)
     site_link = cleaned.get("site_link")
     if isinstance(site_link, str) and is_internal_or_secret_url(
@@ -170,16 +190,7 @@ async def mcp_list_indexers(
         logger.error("MCP list_indexers failed (%s)", type(exc).__name__)
         raise RuntimeError("Failed to load configured indexers") from exc
 
-    items = [
-        IndexerStatusItem.model_validate(
-            {
-                **_sanitize_indexer_item(dict(indexer), current),
-                **active_cb.get_status(indexer["id"]),
-            }
-        )
-        for indexer in detailed_indexers
-    ]
-    return McpIndexerListOutput(indexers=items, total=len(items))
+    return build_cached_mcp_indexer_list(detailed_indexers, active_cb, current, _sanitize_indexer_item)
 
 
 def _apply_mcp_inspect_caps(

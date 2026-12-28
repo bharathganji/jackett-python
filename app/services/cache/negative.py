@@ -1,3 +1,4 @@
+import heapq
 import time
 from collections import OrderedDict
 
@@ -26,6 +27,7 @@ def _is_negative_cached(
 
 def _record_negative_cache_entry(
     store: OrderedDict[_NegativeCacheKey, float],
+    expiry_heap: list[tuple[float, _NegativeCacheKey]],
     key: _NegativeCacheKey,
     *,
     ttl_seconds: float | None = None,
@@ -38,14 +40,24 @@ def _record_negative_cache_entry(
         return
 
     now = time.monotonic()
+    expires_at = now + ttl
     with state.cache_lock:
-        expired_keys = [k for k, exp in store.items() if exp <= now]
-        for expired_key in expired_keys:
-            store.pop(expired_key, None)
-        store[key] = now + ttl
+        if not store:
+            expiry_heap.clear()
+        else:
+            while expiry_heap and expiry_heap[0][0] <= now:
+                _, expired_key = heapq.heappop(expiry_heap)
+                live_exp = store.get(expired_key)
+                if live_exp is not None and live_exp <= now:
+                    store.pop(expired_key, None)
+        store[key] = expires_at
         store.move_to_end(key)
+        heapq.heappush(expiry_heap, (expires_at, key))
         while len(store) > max_entries:
             store.popitem(last=False)
+        if len(expiry_heap) > max(max_entries * 2, 64):
+            expiry_heap[:] = [(exp, entry_key) for entry_key, exp in store.items()]
+            heapq.heapify(expiry_heap)
 
 
 def is_torznab_query_unsupported_in_cache(
@@ -71,6 +83,7 @@ def record_torznab_unsupported_in_cache(
     """Record a Torznab function or parameter-scope rejection in memory with a monotonic TTL and LRU bound."""
     _record_negative_cache_entry(
         state.torznab_negative_cache,
+        state.torznab_negative_expiry_heap,
         (indexer_id, torznab_func, param_scope),
         ttl_seconds=ttl_seconds,
         settings=settings,
@@ -93,6 +106,7 @@ def clear_torznab_negative_cache() -> None:
     """Clear all negative Torznab capability entries from memory."""
     with state.cache_lock:
         state.torznab_negative_cache.clear()
+        state.torznab_negative_expiry_heap.clear()
 
 
 def is_browse_backend_unsupported_in_cache(
@@ -118,6 +132,7 @@ def record_browse_backend_unsupported_in_cache(
     """Record a queryless browse rejection in memory with a monotonic TTL and LRU bound."""
     _record_negative_cache_entry(
         state.browse_negative_cache,
+        state.browse_negative_expiry_heap,
         (indexer_id, backend, category_scope),
         ttl_seconds=ttl_seconds,
         settings=settings,
@@ -140,3 +155,4 @@ def clear_browse_negative_cache() -> None:
     """Clear all negative queryless browse entries from memory."""
     with state.cache_lock:
         state.browse_negative_cache.clear()
+        state.browse_negative_expiry_heap.clear()

@@ -181,12 +181,21 @@ async def ensure_cached_sync_json(
 
     encoded: bytes | None = None
     if normalized_torrents is not None and fragments is not None and len(normalized_torrents) == len(torrents):
-        encoded = assemble_torrents_response_json_from_fragments(
-            client_id,
-            normalized_torrents,
-            fragments,
-            telemetry,
-        )
+        if len(normalized_torrents) >= JSON_ENCODE_OFFLOAD_MIN_ITEMS:
+            encoded = await asyncio.to_thread(
+                assemble_torrents_response_json_from_fragments,
+                client_id,
+                dict(normalized_torrents),
+                dict(fragments),
+                dict(telemetry),
+            )
+        else:
+            encoded = assemble_torrents_response_json_from_fragments(
+                client_id,
+                normalized_torrents,
+                fragments,
+                telemetry,
+            )
     if encoded is None:
         encoded = await encode_torrents_json_fallback(
             client_id,

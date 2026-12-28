@@ -79,33 +79,21 @@ def _extract_entry_labels(entry: dict[str, Any]) -> set[str]:
     return labels
 
 
-def _update_label_counts_for_torrent(
-    label_counts: dict[str, int],
-    old_entry: dict[str, Any] | None,
-    new_entry: dict[str, Any] | None,
-) -> bool:
-    """Update reference-counted labels for one torrent; return True if label membership changed."""
-    old_labels = _extract_entry_labels(old_entry) if old_entry is not None else set()
-    new_labels = _extract_entry_labels(new_entry) if new_entry is not None else set()
-    if old_labels == new_labels:
-        return False
-
+def _apply_label_count_deltas(label_counts: dict[str, int], deltas: dict[str, int]) -> bool:
     membership_changed = False
-    for lbl in old_labels - new_labels:
-        remaining = label_counts.get(lbl, 0) - 1
-        if remaining <= 0:
+    for lbl, delta in deltas.items():
+        if delta == 0:
+            continue
+        prev = label_counts.get(lbl, 0)
+        nxt = prev + delta
+        if nxt <= 0:
             if lbl in label_counts:
                 del label_counts[lbl]
                 membership_changed = True
         else:
-            label_counts[lbl] = remaining
-
-    for lbl in new_labels - old_labels:
-        prev = label_counts.get(lbl, 0)
-        label_counts[lbl] = prev + 1
-        if prev <= 0:
-            membership_changed = True
-
+            label_counts[lbl] = nxt
+            if prev <= 0:
+                membership_changed = True
     return membership_changed
 
 
@@ -182,24 +170,44 @@ async def _apply_tr_full_snapshot(
     state.invalidate_sync_response_cache()
 
 
+def _build_tr_delta_updates(
+    existing_normalized: dict[str, dict[str, Any]],
+    raw_torrents: list[Any],
+) -> tuple[dict[int, str], dict[str, dict[str, Any]], dict[str, bytes], dict[str, int]]:
+    id_to_hash, normalized_map = _build_full_tr_sync_maps(raw_torrents)
+    changed_normalized: dict[str, dict[str, Any]] = {}
+    changed_fragments: dict[str, bytes] = {}
+    label_deltas: dict[str, int] = {}
+    for info_hash, normalized in normalized_map.items():
+        existing = existing_normalized.get(info_hash)
+        if existing == normalized:
+            continue
+        changed_normalized[info_hash] = normalized
+        changed_fragments[info_hash] = encode_torrent_fragment_json(normalized)
+        old_labels = _extract_entry_labels(existing) if existing is not None else set()
+        new_labels = _extract_entry_labels(normalized)
+        for lbl in old_labels - new_labels:
+            label_deltas[lbl] = label_deltas.get(lbl, 0) - 1
+        for lbl in new_labels - old_labels:
+            label_deltas[lbl] = label_deltas.get(lbl, 0) + 1
+    return id_to_hash, changed_normalized, changed_fragments, label_deltas
+
+
 def _commit_tr_delta_maps(
     state: TransmissionSessionState,
     id_to_hash: dict[int, str],
-    normalized_map: dict[str, dict[str, Any]],
+    changed_normalized: dict[str, dict[str, Any]],
+    changed_fragments: dict[str, bytes],
+    label_deltas: dict[str, int],
 ) -> tuple[bool, bool]:
-    changed = False
-    labels_changed = False
     if id_to_hash:
         state.sync_id_to_hash.update(id_to_hash)
-    for info_hash, normalized in normalized_map.items():
-        existing = state.sync_normalized_torrents.get(info_hash)
-        if existing != normalized:
-            state.sync_normalized_torrents[info_hash] = normalized
-            state.sync_torrent_json_fragments[info_hash] = encode_torrent_fragment_json(normalized)
-            if _update_label_counts_for_torrent(state.sync_label_counts, existing, normalized):
-                labels_changed = True
-            changed = True
-    return changed, labels_changed
+    if not changed_normalized:
+        return False, False
+    state.sync_normalized_torrents.update(changed_normalized)
+    state.sync_torrent_json_fragments.update(changed_fragments)
+    labels_changed = _apply_label_count_deltas(state.sync_label_counts, label_deltas) if label_deltas else False
+    return True, labels_changed
 
 
 def _is_tr_sync_generation_stale(
@@ -219,12 +227,19 @@ async def _merge_tr_delta_entries(
     expected_sync_generation: int | None = None,
 ) -> tuple[bool, bool] | None:
     if offload or len(raw_torrents) >= _TR_SYNC_NORMALIZE_OFFLOAD_MIN_ITEMS:
-        id_to_hash, normalized_map = await asyncio.to_thread(_build_full_tr_sync_maps, raw_torrents)
+        id_to_hash, changed_normalized, changed_fragments, label_deltas = await asyncio.to_thread(
+            _build_tr_delta_updates,
+            dict(state.sync_normalized_torrents),
+            raw_torrents,
+        )
     else:
-        id_to_hash, normalized_map = _build_full_tr_sync_maps(raw_torrents)
+        id_to_hash, changed_normalized, changed_fragments, label_deltas = _build_tr_delta_updates(
+            state.sync_normalized_torrents,
+            raw_torrents,
+        )
     if _is_tr_sync_generation_stale(state, expected_sync_generation):
         return None
-    return _commit_tr_delta_maps(state, id_to_hash, normalized_map)
+    return _commit_tr_delta_maps(state, id_to_hash, changed_normalized, changed_fragments, label_deltas)
 
 
 def _remove_tr_delta_ids(state: TransmissionSessionState, removed_ids: list[Any]) -> tuple[bool, bool]:
@@ -238,10 +253,10 @@ def _remove_tr_delta_ids(state: TransmissionSessionState, removed_ids: list[Any]
         if info_hash is not None:
             removed_entry = state.sync_normalized_torrents.pop(info_hash, None)
             state.sync_torrent_json_fragments.pop(info_hash, None)
-            if removed_entry is not None and _update_label_counts_for_torrent(
-                state.sync_label_counts, removed_entry, None
-            ):
-                labels_changed = True
+            if removed_entry is not None:
+                removed_deltas = {lbl: -1 for lbl in _extract_entry_labels(removed_entry)}
+                if removed_deltas and _apply_label_count_deltas(state.sync_label_counts, removed_deltas):
+                    labels_changed = True
             changed = True
     return changed, labels_changed
 

@@ -1,5 +1,6 @@
 """Public MCP result serializer and bounded opaque inspect-token store."""
 
+import heapq
 import secrets
 import threading
 import time
@@ -33,6 +34,7 @@ _TOKEN_PREFIX = "itok_"
 _token_lock = threading.Lock()
 # Bounded LRU + TTL store: opaque_token -> (validated_internal_dl_url, expires_at_monotonic)
 _inspect_token_store: OrderedDict[str, tuple[str, float]] = OrderedDict()
+_inspect_token_expiry_heap: list[tuple[float, str]] = []
 
 _MCP_PASSTHROUGH_FIELDS: tuple[tuple[str, str], ...] = (
     ("Title", "Title"),
@@ -60,14 +62,26 @@ def reset_inspect_token_store() -> None:
     """Clear all opaque inspect tokens from memory (for tests and shutdown)."""
     with _token_lock:
         _inspect_token_store.clear()
+        _inspect_token_expiry_heap.clear()
 
 
 def _prune_expired_tokens_locked(now: float, max_entries: int) -> None:
-    expired = [tok for tok, (_, exp) in _inspect_token_store.items() if now >= exp]
-    for tok in expired:
-        _inspect_token_store.pop(tok, None)
+    if not _inspect_token_store:
+        _inspect_token_expiry_heap.clear()
+        return
+
+    while _inspect_token_expiry_heap and _inspect_token_expiry_heap[0][0] <= now:
+        _, tok = heapq.heappop(_inspect_token_expiry_heap)
+        entry = _inspect_token_store.get(tok)
+        if entry is not None and entry[1] <= now:
+            _inspect_token_store.pop(tok, None)
+
     while len(_inspect_token_store) > max_entries:
         _inspect_token_store.popitem(last=False)
+
+    if len(_inspect_token_expiry_heap) > max(max_entries * 2, 64):
+        _inspect_token_expiry_heap[:] = [(exp, tok) for tok, (_, exp) in _inspect_token_store.items()]
+        heapq.heapify(_inspect_token_expiry_heap)
 
 
 def issue_inspect_token(
@@ -93,6 +107,7 @@ def issue_inspect_token(
     with _token_lock:
         _inspect_token_store[token] = (validated_url, expires_at)
         _inspect_token_store.move_to_end(token)
+        heapq.heappush(_inspect_token_expiry_heap, (expires_at, token))
         _prune_expired_tokens_locked(current_time, current.MCP_INSPECT_TOKEN_MAX_ENTRIES)
 
     return token

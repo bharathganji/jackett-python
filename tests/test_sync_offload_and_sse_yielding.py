@@ -620,3 +620,148 @@ def test_build_cors_config_allows_if_none_match_and_exposes_etag() -> None:
     cfg = build_cors_config("https://ui.example.com", allow_credentials=True)
     assert "If-None-Match" in cfg["allow_headers"]
     assert "ETag" in cfg["expose_headers"]
+
+
+@pytest.mark.asyncio
+async def test_qb_and_tr_delta_pre_encode_fragments_off_event_loop_and_preserve_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from app.services.download_clients import sync_common
+    from app.services.download_clients.qbittorrent import sync_state as qb_sync
+    from app.services.download_clients.transmission import sync_state as tr_sync
+
+    main_tid = threading.get_ident()
+    qb_encode_tids: list[int] = []
+    tr_encode_tids: list[int] = []
+    real_encode = sync_common.encode_torrent_fragment_json
+
+    def spy_qb_encode(torrent: dict[str, Any]) -> bytes:
+        qb_encode_tids.append(threading.get_ident())
+        return real_encode(torrent)
+
+    def spy_tr_encode(torrent: dict[str, Any]) -> bytes:
+        tr_encode_tids.append(threading.get_ident())
+        return real_encode(torrent)
+
+    # 1. qBittorrent: inline vs offloaded parity + fragments encoded off event loop
+    h1, r1 = _make_qb_raw(1, name="One")
+    h2, r2 = _make_qb_raw(2, name="Two")
+    qb_inline = QbSessionState()
+    qb_offload = QbSessionState()
+    await _apply_full_sync_snapshot(qb_inline, {"torrents": {h1: dict(r1)}, "rid": 1}, offload=False)
+    await _apply_full_sync_snapshot(qb_offload, {"torrents": {h1: dict(r1)}, "rid": 1}, offload=False)
+
+    monkeypatch.setattr(qb_sync, "encode_torrent_fragment_json", spy_qb_encode)
+    delta_qb = {"torrents": {h1: {"progress": 0.8}, h2: r2}, "rid": 2}
+    await _apply_incremental_sync_delta(qb_inline, delta_qb, offload=False)
+    qb_encode_tids.clear()
+    await _apply_incremental_sync_delta(qb_offload, delta_qb, offload=True)
+    assert qb_encode_tids
+    assert all(tid != main_tid for tid in qb_encode_tids)
+    assert qb_inline.sync_torrent_json_fragments == qb_offload.sync_torrent_json_fragments
+    assert qb_inline.sync_normalized_torrents == qb_offload.sync_normalized_torrents
+
+    # 2. Transmission: inline vs offloaded parity (including duplicate info_hash last-wins & label deltas)
+    tr_inline = TransmissionSessionState()
+    tr_offload = TransmissionSessionState()
+    init_tr = [
+        {**_make_tr_raw(1), "labels": ["movies", "hd"]},
+        {**_make_tr_raw(2), "labels": ["tv"]},
+    ]
+    await _apply_tr_full_snapshot(tr_inline, init_tr, {}, offload=False)
+    await _apply_tr_full_snapshot(tr_offload, init_tr, {}, offload=False)
+
+    monkeypatch.setattr(tr_sync, "encode_torrent_fragment_json", spy_tr_encode)
+    delta_tr = [
+        {**_make_tr_raw(1), "percentDone": 0.5, "labels": ["movies"]},
+        {**_make_tr_raw(1), "percentDone": 0.9, "labels": ["anime"]},  # duplicate info_hash -> last wins
+        {**_make_tr_raw(3), "labels": ["tv", "4k"]},
+    ]
+    await _apply_tr_delta(tr_inline, delta_tr, None, {}, offload=False)
+    tr_encode_tids.clear()
+    await _apply_tr_delta(tr_offload, delta_tr, None, {}, offload=True)
+    assert tr_encode_tids
+    assert all(tid != main_tid for tid in tr_encode_tids)
+    assert tr_inline.sync_torrent_json_fragments == tr_offload.sync_torrent_json_fragments
+    assert tr_inline.sync_normalized_torrents == tr_offload.sync_normalized_torrents
+    assert tr_inline.sync_label_counts == tr_offload.sync_label_counts
+    assert tr_inline.cached_labels == tr_offload.cached_labels
+
+    # 3. Stale sync_generation leaves Transmission state unmodified
+    tr_offload.sync_generation = 5
+    norm_before = dict(tr_offload.sync_normalized_torrents)
+    frags_before = dict(tr_offload.sync_torrent_json_fragments)
+    labels_before = dict(tr_offload.sync_label_counts)
+    applied = await _apply_tr_delta(
+        tr_offload,
+        [{**_make_tr_raw(99), "labels": ["stale"]}],
+        None,
+        {},
+        offload=True,
+        expected_sync_generation=4,
+    )
+    assert applied is False
+    assert tr_offload.sync_normalized_torrents == norm_before
+    assert tr_offload.sync_torrent_json_fragments == frags_before
+    assert tr_offload.sync_label_counts == labels_before
+
+
+@pytest.mark.asyncio
+async def test_ensure_cached_sync_json_offloads_fragment_assembly_at_threshold_and_stays_inline_below(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from app.services.download_clients import sync_common
+
+    main_tid = threading.get_ident()
+    assembly_tids: list[int] = []
+    real_assemble = sync_common.assemble_torrents_response_json_from_fragments
+
+    def spy_assemble(*args: Any, **kwargs: Any) -> bytes | None:
+        assembly_tids.append(threading.get_ident())
+        return real_assemble(*args, **kwargs)
+
+    monkeypatch.setattr(sync_common, "assemble_torrents_response_json_from_fragments", spy_assemble)
+
+    # Below threshold -> inline on event loop
+    small_state = QbSessionState()
+    small_torrents = dict(_make_qb_raw(i) for i in range(5))
+    await _apply_full_sync_snapshot(small_state, {"torrents": small_torrents, "rid": 1}, offload=False)
+    small_bytes = await sync_common.ensure_cached_sync_json(
+        small_state,
+        "qbittorrent",
+        list(small_state.sync_normalized_torrents.values()),
+        small_state.sync_telemetry,
+        normalized_torrents=small_state.sync_normalized_torrents,
+        fragments=small_state.sync_torrent_json_fragments,
+    )
+    assert assembly_tids == [main_tid]
+    assert small_bytes == sync_common.encode_torrents_response_json(
+        "qbittorrent",
+        list(small_state.sync_normalized_torrents.values()),
+        small_state.sync_telemetry,
+    )
+
+    # At threshold -> offloaded to worker thread with byte-identical output
+    assembly_tids.clear()
+    large_state = QbSessionState()
+    large_torrents = dict(_make_qb_raw(i) for i in range(sync_common.JSON_ENCODE_OFFLOAD_MIN_ITEMS))
+    await _apply_full_sync_snapshot(large_state, {"torrents": large_torrents, "rid": 1}, offload=False)
+    large_bytes = await sync_common.ensure_cached_sync_json(
+        large_state,
+        "qbittorrent",
+        list(large_state.sync_normalized_torrents.values()),
+        large_state.sync_telemetry,
+        normalized_torrents=large_state.sync_normalized_torrents,
+        fragments=large_state.sync_torrent_json_fragments,
+    )
+    assert len(assembly_tids) == 1
+    assert assembly_tids[0] != main_tid
+    assert large_bytes == sync_common.encode_torrents_response_json(
+        "qbittorrent",
+        list(large_state.sync_normalized_torrents.values()),
+        large_state.sync_telemetry,
+    )
