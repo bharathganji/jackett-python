@@ -12,7 +12,10 @@ from app.config import Settings, get_settings
 
 logger = logging.getLogger(__name__)
 
-_APIKEY_PARAM_RE = re.compile(r"(?i)((?:jackett_)?apikey=)([^&\s'\"]+)")
+_SECRET_PARAM_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])((?:jackett_apikey|torrent_pass|passkey|authkey|rsskey|apikey|secret|token|auth|key)=)([^&#\s'\"]+)"
+)
+_URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/?#\s'\"]+)@")
 _POOL_HEADROOM_CONNECTIONS = 5
 _http_client: httpx.AsyncClient | None = None
 _torrent_proxy_client: httpx.AsyncClient | None = None
@@ -39,6 +42,36 @@ def redact_url(url: str | httpx.URL) -> str:
     return parsed.path or "/"
 
 
+def _collect_scrub_targets(
+    api_key: str,
+    base_url: str,
+    settings: Settings | None,
+) -> tuple[list[str], list[str]]:
+    secrets_to_scrub: list[str] = [api_key] if api_key else []
+    urls_to_scrub: list[str] = [base_url.rstrip("/")] if base_url else []
+    if settings is None:
+        return secrets_to_scrub, urls_to_scrub
+
+    for secret in (
+        settings.API_KEY,
+        settings.APP_AUTH_TOKEN,
+        settings.QBITTORRENT_PASSWORD,
+        settings.TRANSMISSION_PASSWORD,
+    ):
+        stripped = secret.strip()
+        if stripped:
+            secrets_to_scrub.append(stripped)
+    for raw_url in (
+        settings.JACKETT_API_URL,
+        settings.QBITTORRENT_URL,
+        settings.TRANSMISSION_URL,
+    ):
+        stripped_url = raw_url.strip().rstrip("/")
+        if stripped_url:
+            urls_to_scrub.append(stripped_url)
+    return secrets_to_scrub, urls_to_scrub
+
+
 def sanitize_error_text(
     text: str,
     api_key: str = "",
@@ -46,40 +79,15 @@ def sanitize_error_text(
     *,
     settings: Settings | None = None,
 ) -> str:
-    """Scrub API keys, apikey/jackett_apikey query params, service secrets, internal URLs, and line breaks."""
-    sanitized = _APIKEY_PARAM_RE.sub(r"\1[REDACTED]", text)
-
-    secrets_to_scrub: list[str] = []
-    urls_to_scrub: list[str] = []
-
-    if api_key:
-        secrets_to_scrub.append(api_key)
-    if base_url:
-        urls_to_scrub.append(base_url.rstrip("/"))
-
-    if settings is not None:
-        for secret in (
-            settings.API_KEY,
-            settings.APP_AUTH_TOKEN,
-            settings.QBITTORRENT_PASSWORD,
-            settings.TRANSMISSION_PASSWORD,
-        ):
-            stripped = secret.strip()
-            if stripped:
-                secrets_to_scrub.append(stripped)
-        for raw_url in (
-            settings.JACKETT_API_URL,
-            settings.QBITTORRENT_URL,
-            settings.TRANSMISSION_URL,
-        ):
-            stripped_url = raw_url.strip().rstrip("/")
-            if stripped_url:
-                urls_to_scrub.append(stripped_url)
+    """Scrub API keys, secret query/fragment params, URL userinfo, service secrets, internal URLs, and line breaks."""
+    sanitized = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", text)
+    sanitized = _SECRET_PARAM_RE.sub(r"\1[REDACTED]", sanitized)
+    secrets_to_scrub, urls_to_scrub = _collect_scrub_targets(api_key, base_url, settings)
 
     for secret in sorted(set(secrets_to_scrub), key=len, reverse=True):
         sanitized = sanitized.replace(secret, "[REDACTED]")
     for internal_url in sorted(set(urls_to_scrub), key=len, reverse=True):
-        sanitized = sanitized.replace(internal_url, "[REDACTED_URL]")
+        sanitized = re.sub(re.escape(internal_url), "[REDACTED_URL]", sanitized, flags=re.IGNORECASE)
 
     sanitized = sanitized.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
     return sanitized.strip()

@@ -22,6 +22,7 @@ from app.api.middleware.mcp_guard_helpers import (
     ip_in_networks,
     origin_matches_pattern,
     parse_trusted_proxy_networks,
+    parse_valid_ip,
 )
 from app.config import Settings
 from app.services.resilience import CircuitBreaker
@@ -660,3 +661,61 @@ async def test_mcp_abuse_middleware_fails_closed_when_inflight_table_is_full() -
     assert (await task_ip2).status_code == 200
     assert (await task_ip1_second).status_code == 200
     assert not wrapped._inflight
+
+
+def test_mcp_guard_helpers_unwrap_ipv4_mapped_ipv6_addresses() -> None:
+    assert parse_valid_ip("::ffff:127.0.0.1") == "127.0.0.1"
+    assert parse_valid_ip("::ffff:203.0.113.42") == "203.0.113.42"
+    assert parse_valid_ip("2001:db8::1") == "2001:db8::1"
+    assert parse_valid_ip("not-an-ip") is None
+
+    v4_networks = parse_trusted_proxy_networks("127.0.0.1/32,10.0.0.0/8")
+    mapped_v6_networks = parse_trusted_proxy_networks("::ffff:127.0.0.1/128")
+    assert ip_in_networks("::ffff:127.0.0.1", v4_networks) is True
+    assert ip_in_networks("::ffff:10.1.2.3", v4_networks) is True
+    assert ip_in_networks("::ffff:127.0.0.1", mapped_v6_networks) is True
+    assert ip_in_networks("::ffff:198.51.100.1", v4_networks) is False
+
+    # Dual-stack proxy peer matches IPv4 CIDR and unwraps ::ffff: XFF hops
+    scope_xff: Scope = {
+        "type": "http",
+        "client": ("::ffff:127.0.0.1", 54321),
+        "headers": [(b"x-forwarded-for", b"::ffff:203.0.113.10, ::ffff:10.0.0.5")],
+    }
+    assert extract_client_ip(scope_xff, v4_networks) == "203.0.113.10"
+
+    # Untrusted dual-stack peer is normalized to canonical IPv4 so IPv4 and dual-stack share one key
+    untrusted_dual_stack: Scope = {"type": "http", "client": ("::ffff:198.51.100.77", 1234), "headers": []}
+    assert extract_client_ip(untrusted_dual_stack, v4_networks) == "198.51.100.77"
+
+    # Missing/empty client preserves "unknown" and malformed peer fails closed
+    assert extract_client_ip({"type": "http", "headers": []}, v4_networks) == "unknown"
+    assert extract_client_ip({"type": "http", "client": ("", 0), "headers": []}, v4_networks) == "unknown"
+    malformed_scope: Scope = {
+        "type": "http",
+        "client": ("not-an-ip", 0),
+        "headers": [(b"x-forwarded-for", b"203.0.113.99")],
+    }
+    assert extract_client_ip(malformed_scope, v4_networks) == "not-an-ip"
+
+
+async def test_mcp_abuse_middleware_dual_stack_ipv4_mapped_proxy_isolates_clients() -> None:
+    wrapped = McpAbuseProtectionMiddleware(
+        _echo_ok_app,
+        rate_limit_rps=1.0,
+        rate_limit_burst=1,
+        trusted_proxy_ips="127.0.0.1/32",
+        clock=lambda: 100.0,
+    )
+    dual_stack_transport = httpx.ASGITransport(app=wrapped, client=("::ffff:127.0.0.1", 443))
+    async with httpx.AsyncClient(transport=dual_stack_transport, base_url="http://localhost") as client:
+        assert (
+            await client.post("/mcp", headers={"X-Forwarded-For": "::ffff:203.0.113.10"}, content=b"a")
+        ).status_code == 200
+        # Same client via native IPv4 XFF shares the canonical bucket -> 429
+        assert (await client.post("/mcp", headers={"X-Forwarded-For": "203.0.113.10"}, content=b"b")).status_code == 429
+        # Distinct client behind dual-stack proxy gets its own bucket -> 200
+        assert (await client.post("/mcp", headers={"X-Forwarded-For": "203.0.113.11"}, content=b"c")).status_code == 200
+        assert "203.0.113.10" in wrapped._buckets
+        assert "203.0.113.11" in wrapped._buckets
+        assert "::ffff:127.0.0.1" not in wrapped._buckets

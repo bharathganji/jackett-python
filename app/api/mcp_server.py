@@ -47,6 +47,7 @@ def create_mcp_server(fastapi_app: FastAPI) -> tuple[MCPServer, Starlette]:
     Create the stateless Streamable HTTP MCPServer exposing exactly three read-only tools:
     list_indexers, search_torrents, and inspect_torrent.
     """
+    current_settings, _ = _resolve_runtime_deps(fastapi_app)
     mcp = MCPServer(
         name="jackett-python",
         version="2.1.0",
@@ -107,8 +108,11 @@ def create_mcp_server(fastapi_app: FastAPI) -> tuple[MCPServer, Starlette]:
         limit: int | None = Field(
             default=None,
             ge=1,
-            le=50,
-            description="Maximum number of results to return (default 20, max 50)",
+            le=current_settings.MCP_SEARCH_MAX_LIMIT,
+            description=(
+                f"Maximum number of results to return "
+                f"(default {current_settings.MCP_SEARCH_DEFAULT_LIMIT}, max {current_settings.MCP_SEARCH_MAX_LIMIT})"
+            ),
         ),
     ) -> McpSearchOutput:
         settings, active_cb = _resolve_runtime_deps(fastapi_app)

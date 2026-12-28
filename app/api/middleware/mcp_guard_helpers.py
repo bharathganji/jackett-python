@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 from starlette.types import Scope, Send
 
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 
 
 def is_mcp_path(path: str) -> bool:
@@ -145,9 +146,15 @@ def parse_trusted_proxy_networks(raw: str) -> tuple[IPNetwork, ...]:
     return tuple(networks)
 
 
+def _unwrap_ipv4_mapped(addr: IPAddress) -> IPAddress:
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
 def parse_valid_ip(candidate: str) -> str | None:
     try:
-        return str(ipaddress.ip_address(candidate))
+        return str(_unwrap_ipv4_mapped(ipaddress.ip_address(candidate)))
     except ValueError:
         return None
 
@@ -159,6 +166,9 @@ def ip_in_networks(ip_str: str, networks: tuple[IPNetwork, ...]) -> bool:
         addr = ipaddress.ip_address(ip_str)
     except ValueError:
         return False
+    unwrapped = _unwrap_ipv4_mapped(addr)
+    if unwrapped != addr:
+        return any(addr in net or unwrapped in net for net in networks)
     return any(addr in net for net in networks)
 
 
@@ -191,9 +201,11 @@ def _extract_cf_connecting_ip(headers: list[tuple[bytes, bytes]]) -> str | None:
 
 def extract_client_ip(scope: Scope, trusted_proxies: tuple[IPNetwork, ...]) -> str:
     client = scope.get("client")
-    peer_ip = str(client[0]).strip() if isinstance(client, (tuple, list)) and client else "unknown"
-    if not trusted_proxies or not ip_in_networks(peer_ip, trusted_proxies):
-        return peer_ip
+    raw_peer_ip = str(client[0]).strip() if isinstance(client, (tuple, list)) and client else ""
+    peer_ip = raw_peer_ip or "unknown"
+    normalized_peer_ip = parse_valid_ip(raw_peer_ip) or peer_ip
+    if not trusted_proxies or not ip_in_networks(raw_peer_ip, trusted_proxies):
+        return normalized_peer_ip
 
     headers = list(scope.get("headers", []))
     untrusted_xff, fallback_valid_xff = _extract_ip_from_xff(headers, trusted_proxies)
@@ -204,4 +216,4 @@ def extract_client_ip(scope: Scope, trusted_proxies: tuple[IPNetwork, ...]) -> s
     if cf_ip is not None:
         return cf_ip
 
-    return fallback_valid_xff if fallback_valid_xff is not None else peer_ip
+    return fallback_valid_xff if fallback_valid_xff is not None else normalized_peer_ip

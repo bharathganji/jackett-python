@@ -43,7 +43,8 @@ def _redact_tracker_text(raw_text: str) -> str | None:
     host = (parsed.hostname or "").lower()
     if not scheme or not host:
         return None
-    return f"{scheme}://{host}"
+    formatted_host = f"[{host}]" if ":" in host else host
+    return f"{scheme}://{formatted_host}"
 
 
 def _redact_tracker_url(raw: object) -> str | None:

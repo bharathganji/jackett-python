@@ -107,6 +107,7 @@ Optional tuning environment variables (with defaults):
 | `MCP_SEARCH_DEADLINE_SECONDS` | `30.0` | Total wall-clock deadline in seconds for an MCP `search_torrents` call (`<= SEARCH_DEADLINE_SECONDS`) |
 | `MCP_INSPECT_MAX_FILES` | `100` | Maximum file entries returned by MCP `inspect_torrent` (`1`–`500`) |
 | `MCP_INSPECT_MAX_EXTENSIONS` | `50` | Maximum aggregated extension entries returned by MCP `inspect_torrent` (`1`–`500`) |
+| `MCP_INSPECT_MAX_TRACKERS` | `20` | Maximum public tracker URLs returned by MCP `inspect_torrent` (`1`–`100`) |
 | `MCP_INSPECT_TOKEN_TTL_SECONDS` | `900.0` | Lifetime in seconds for opaque `inspect_token` values issued by MCP `search_torrents` |
 | `MCP_INSPECT_TOKEN_MAX_ENTRIES` | `4096` | Maximum entries retained in the LRU-bounded opaque `inspect_token` store |
 | `MCP_INSPECT_CACHE_TTL_SECONDS` | `300.0` | TTL in seconds for in-memory MCP `inspect_torrent` metadata caching (`0.0` disables caching) |

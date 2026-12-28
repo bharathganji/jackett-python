@@ -506,3 +506,66 @@ def test_mcp_inspect_torrent_caps_extensions_end_to_end(monkeypatch: pytest.Monk
         assert len(data["extensions"]) == 2
         assert [ext["extension"] for ext in data["extensions"]] == [".mkv", ".flac"]
         assert data["cached"] is False
+
+
+def test_mcp_search_torrents_binds_custom_limit_schema_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = Settings(
+        JACKETT_API_URL=TEST_JACKETT_URL,
+        API_KEY=TEST_API_KEY,
+        APP_AUTH_TOKEN=TEST_APP_AUTH_TOKEN,
+        MCP_SEARCH_DEFAULT_LIMIT=25,
+        MCP_SEARCH_MAX_LIMIT=100,
+    )
+    set_detailed_configured_indexers_in_cache(_make_sample_indexers(), settings=settings)
+
+    async def fake_ensure_auth(*, settings: Settings | None = None) -> tuple[str, frozenset[str]]:
+        return "cookie-123", frozenset({"alpha"})
+
+    async def fake_stream(
+        indexer_id: str,
+        query: str,
+        result_queue: asyncio.Queue[dict[str, Any]],
+        jackett_cookie: str,
+        **kwargs: Any,
+    ) -> None:
+        batch = [{"Title": f"Item {i}", "Seeders": 200 - i, "InfoHash": f"{i:040x}"} for i in range(80)]
+        await result_queue.put({"type": "result_batch", "indexer_id": indexer_id, "data": batch})
+        await result_queue.put({"type": "indexer_complete", "indexer_id": indexer_id, "data": None})
+
+    monkeypatch.setattr(mcp_search_module, "ensure_jackett_auth_and_indexers", fake_ensure_auth)
+    monkeypatch.setattr("app.api.streaming.queue.stream_jackett_results_for_indexer", fake_stream)
+
+    mcp_app = create_app(settings=settings, circuit_breaker_instance=CircuitBreaker(settings=settings))
+    with TestClient(mcp_app, follow_redirects=False) as client:
+        list_resp = client.post("/mcp", headers=MCP_HEADERS, json=_rpc("tools/list", {}, req_id=40))
+        assert list_resp.status_code == 200
+        tools = {tool["name"]: tool for tool in list_resp.json()["result"]["tools"]}
+        limit_prop = tools["search_torrents"]["inputSchema"]["properties"]["limit"]
+        limit_json = json.dumps(limit_prop)
+        assert '"maximum": 100' in limit_json or '"maximum":100' in limit_json
+        assert "default 25, max 100" in limit_prop["description"]
+
+        # limit=75 (> default 50, <= custom max 100) is accepted
+        ok_resp = client.post(
+            "/mcp",
+            headers=MCP_HEADERS,
+            json=_rpc(
+                "tools/call", {"name": "search_torrents", "arguments": {"query": "ubuntu", "limit": 75}}, req_id=41
+            ),
+        )
+        assert ok_resp.status_code == 200
+        ok_result = ok_resp.json()["result"]
+        assert ok_result.get("isError") is not True
+        assert ok_result["structuredContent"]["total_returned"] == 75
+
+        # limit=101 (> custom max 100) is rejected by schema validation
+        bad_resp = client.post(
+            "/mcp",
+            headers=MCP_HEADERS,
+            json=_rpc(
+                "tools/call", {"name": "search_torrents", "arguments": {"query": "ubuntu", "limit": 101}}, req_id=42
+            ),
+        )
+        assert bad_resp.status_code == 200
+        bad_body = bad_resp.json()
+        assert "error" in bad_body or bad_body.get("result", {}).get("isError") is True

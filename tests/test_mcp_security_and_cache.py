@@ -1319,3 +1319,145 @@ def test_min_heap_cache_pruning_lru_touches_overwrites_variable_ttls_and_compact
         )
     assert len(cache_state_module.browse_negative_cache) == 4
     assert len(cache_state_module.browse_negative_expiry_heap) <= 64
+
+
+def test_sanitize_error_text_scrubs_tracker_secret_params_userinfo_and_uppercase_internal_urls() -> None:
+    settings = Settings(
+        JACKETT_API_URL="http://jackett:9117",
+        QBITTORRENT_URL="http://qb.internal:8080",
+        TRANSMISSION_URL="https://tr.internal:9091/transmission/rpc",
+    )
+    raw = (
+        "Tracker failed https://alice:s3cr3t@tracker.example/announce?"
+        "passkey=pk1&authkey=ak2&torrent_pass=tp3&rsskey=rk4&token=tk5&auth=au6&key=ky7&secret=sc8 "
+        "frag=https://tracker.example/page#token=fragtok&monkey=1&author=tolkien "
+        "upstream=HTTP://JACKETT:9117/dl/x?apikey=ap9 "
+        "qb=HTTP://QB.INTERNAL:8080/api tr=HTTPS://TR.INTERNAL:9091/TRANSMISSION/RPC"
+    )
+    cleaned = sanitize_error_text(raw, settings=settings)
+    for forbidden in (
+        "alice:s3cr3t",
+        "pk1",
+        "ak2",
+        "tp3",
+        "rk4",
+        "tk5",
+        "au6",
+        "ky7",
+        "sc8",
+        "fragtok",
+        "ap9",
+        "JACKETT:9117",
+        "QB.INTERNAL:8080",
+        "TR.INTERNAL:9091",
+    ):
+        assert forbidden not in cleaned
+    assert "https://[REDACTED]@tracker.example/announce?" in cleaned
+    assert "monkey=1" in cleaned
+    assert "author=tolkien" in cleaned
+    assert "[REDACTED_URL]" in cleaned
+
+
+@pytest.mark.parametrize(
+    "blocked_url",
+    [
+        "http://127.1/dl/test",
+        "http://0177.0.0.1/dl/test",
+        "http://0x7f.0.0.1/dl/test",
+        "http://10.1/dl/test",
+        "http://2130706433/dl/test",
+        "http://[64:ff9b::7f00:1]/dl/test",
+        "http://[64:ff9b::c0a8:101]/dl/test",
+        "http://[2002:7f00:1::1]/dl/test",
+        "https://tracker.example/torrent#passkey=abc123",
+        "https://tracker.example/torrent#/dl?token=xyz789",
+        "https://tracker.example/torrent#foo=1&torrent_pass=secret",
+    ],
+)
+def test_is_internal_or_secret_url_blocks_nonstandard_ipv4_nat64_6to4_and_fragment_secrets(
+    blocked_url: str,
+) -> None:
+    assert is_internal_or_secret_url(blocked_url, "") is True
+
+
+def test_is_public_tracker_url_validates_schemes_hosts_credentials_and_internal_services() -> None:
+    from app.services.mcp_url_policy import is_public_tracker_url
+
+    jackett_url = "https://jackett.public.example:9117"
+    qb_url = "https://qb.public.example:8443"
+    tr_url = "https://tr.public.example/transmission/rpc"
+    extra = (qb_url, tr_url, "not-a-url", "")
+
+    for allowed in (
+        "https://tracker.opentrackr.org",
+        "http://tracker.opentrackr.org:1337/announce",
+        "udp://tracker.opentrackr.org:1337",
+        "ws://tracker.openwebtorrent.com",
+        "wss://tracker.openwebtorrent.com",
+        "http://[2606:4700:4700::1111]",
+        "http://[64:ff9b::8.8.8.8]",
+    ):
+        assert is_public_tracker_url(allowed, jackett_url, extra_internal_urls=extra) is True
+
+    for rejected in (
+        "",
+        "   ",
+        "ftp://tracker.example/announce",
+        "https://tracker.example/announce\n",
+        "https://tracker.example:99999/announce",
+        "https://user:pass@tracker.example/announce",
+        "https://tracker.example/announce?passkey=abc",
+        "https://tracker.example/announce#token=abc",
+        "https://tracker.example/0123456789abcdef0123456789abcdef/announce",
+        "http://127.0.0.1/announce",
+        "http://127.1/announce",
+        "http://[64:ff9b::7f00:1]/announce",
+        "http://[2001:db8::1]/announce",
+        "udp://jackett.public.example",
+        "https://qb.public.example",
+        "https://tr.public.example",
+    ):
+        assert is_public_tracker_url(rejected, jackett_url, extra_internal_urls=extra) is False
+
+
+def test_redact_tracker_text_preserves_ipv6_brackets_and_mcp_inspect_filters_and_caps_trackers() -> None:
+    from app.services.torrent_proxy.inspect import _redact_tracker_text
+
+    assert _redact_tracker_text("http://[2001:db8::1]:8080/announce?passkey=secret") == "http://[2001:db8::1]"
+    assert _redact_tracker_text("udp://[2606:4700:4700::1111]:6969/announce") == "udp://[2606:4700:4700::1111]"
+    assert _redact_tracker_text("https://tracker.example:443/announce?passkey=abc") == "https://tracker.example"
+
+    settings = Settings(
+        JACKETT_API_URL="https://jackett.public.example:9117",
+        QBITTORRENT_URL="https://qb.public.example:8443",
+        TRANSMISSION_URL="https://tr.public.example/transmission/rpc",
+        MCP_INSPECT_MAX_TRACKERS=3,
+    )
+    raw_meta: dict[str, Any] = {
+        "source": "torrent",
+        "name": "TrackerFilterTest",
+        "total_size": 100,
+        "total_files": 1,
+        "files": [],
+        "extensions": [],
+        "suspicious_files": [],
+        "trackers": [
+            "http://127.0.0.1",
+            "http://127.1",
+            "http://[64:ff9b::7f00:1]",
+            "https://jackett.public.example",
+            "https://qb.public.example",
+            "https://tr.public.example",
+            "https://user:pass@tracker.example",
+            "udp://public1.example",
+            "https://public2.example",
+            "http://[2606:4700:4700::1111]",
+            "wss://public4.example",
+        ],
+    }
+    output = mcp_inspect_module._apply_mcp_inspect_caps(raw_meta, settings)
+    assert output.trackers == [
+        "udp://public1.example",
+        "https://public2.example",
+        "http://[2606:4700:4700::1111]",
+    ]
