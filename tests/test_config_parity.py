@@ -183,6 +183,8 @@ def test_numeric_settings_preserve_defaults(monkeypatch: pytest.MonkeyPatch) -> 
         "DOWNLOAD_BATCH_DEADLINE_SECONDS": 60.0,
         "TORRENT_PROXY_TIMEOUT_SECONDS": 15.0,
         "TORRENT_PROXY_MAX_BYTES": 10 * 1024 * 1024,
+        "TORRENT_INSPECT_CACHE_TTL_SECONDS": 300.0,
+        "TORRENT_INSPECT_CACHE_MAX_ENTRIES": 256,
         "GZIP_MIN_BYTES": 500,
         "GZIP_COMPRESS_LEVEL": 5,
         "MCP_SEARCH_DEFAULT_LIMIT": 20,

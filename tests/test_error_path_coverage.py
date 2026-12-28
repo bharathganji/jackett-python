@@ -449,7 +449,7 @@ def test_mcp_search_framed_entry_decoding_and_queue_processing() -> None:
     ) == [{"Title": "B"}]
     assert _extract_raw_dicts_from_queue_item({"type": "unknown", "data": []}) == []
 
-    collected: list[tuple[dict[str, Any], str | None]] = []
+    collected: list[tuple[dict[str, Any], str]] = []
     completed: set[str] = set()
     failed: set[str] = set()
     errors: dict[str, str] = {}

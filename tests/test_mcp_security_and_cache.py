@@ -1001,3 +1001,321 @@ async def test_lifespan_shutdown_cancels_in_flight_mcp_searches_and_inspects(
     assert inspect_cancelled.is_set()
     assert not mcp_search_module._in_flight_searches
     assert not mcp_inspect_module._in_flight_inspects
+
+
+@pytest.mark.asyncio
+async def test_mcp_deferred_serialization_runs_at_most_max_limit_and_preserves_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.mcp_search import collect as collect_module
+    from app.services.mcp_serializer import (
+        extract_candidate_dl_url as real_extract_dl,
+    )
+    from app.services.mcp_serializer import (
+        serialize_mcp_result as real_serialize,
+    )
+
+    settings = Settings(
+        JACKETT_API_URL=TEST_JACKETT_URL,
+        API_KEY=TEST_API_KEY,
+        MCP_SEARCH_DEFAULT_LIMIT=5,
+        MCP_SEARCH_MAX_LIMIT=5,
+    )
+
+    serialize_calls = 0
+    extract_calls = 0
+
+    def spy_serialize(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal serialize_calls
+        serialize_calls += 1
+        return real_serialize(*args, **kwargs)
+
+    def spy_extract(raw: dict[str, Any]) -> str | None:
+        nonlocal extract_calls
+        extract_calls += 1
+        return real_extract_dl(raw)
+
+    monkeypatch.setattr(collect_module, "serialize_mcp_result", spy_serialize)
+    monkeypatch.setattr(collect_module, "extract_candidate_dl_url", spy_extract)
+
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    batch: list[dict[str, Any]] = [
+        # Tie on Seeders=50, Size=1000, Title="Same" -> arrival order must be preserved
+        {"Title": "Same", "Seeders": 50, "Size": 1000, "Description": f"first {TEST_API_KEY}"},
+        {"Title": "Same", "Seeders": 50, "Size": 1000, "Description": "second"},
+        # Malformed top-K entry (Title non-string triggers ValidationError)
+        {"Title": ["bad"], "Seeders": 999, "Size": 1000, "DownloadLink": f"{TEST_JACKETT_URL}/dl/idx/?id=bad"},
+    ]
+    for i in range(25):
+        batch.append(
+            {
+                "Title": f"Item {i:02d}",
+                "Seeders": i,
+                "Size": 500 + i,
+                "DownloadLink": f"{TEST_JACKETT_URL}/dl/idx/?id={i}",
+            }
+        )
+    await queue.put({"type": "result_batch", "indexer_id": "alpha", "data": batch})
+    await queue.put({"type": "indexer_complete", "indexer_id": "alpha"})
+
+    collected, completed, failed, errors = await collect_module.collect_queue_results(
+        queue,
+        ["alpha"],
+        deduplicator=None,
+        deadline_seconds=5.0,
+        settings=settings,
+    )
+    assert serialize_calls == 0
+    assert extract_calls == 0
+    assert completed == {"alpha"}
+    assert not failed
+    assert not errors
+
+    items, total_found = collect_module.finalize_top_results(collected, settings)
+    assert serialize_calls == settings.MCP_SEARCH_MAX_LIMIT
+    assert extract_calls == len(items)
+    assert len(items) == 4  # 1 malformed skipped out of top 5
+    assert total_found == len(collected) - 1
+    assert items[0]["Title"] == "Same"
+    assert TEST_API_KEY not in str(items[0].get("Description", ""))
+    assert items[1]["Title"] == "Same"
+    assert items[1].get("Description") == "second"
+    assert items[2]["Title"] == "Item 24"
+    assert "inspect_token" in items[2]
+    assert "DownloadLink" not in items[2]
+
+
+@pytest.mark.asyncio
+async def test_mcp_collect_queue_results_yields_cooperatively_on_time_slice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.mcp_search import collect as collect_module
+
+    fake_now = 10.0
+
+    def fake_monotonic() -> float:
+        nonlocal fake_now
+        fake_now += 0.006
+        return fake_now
+
+    sleep_zero_calls = 0
+    real_sleep = asyncio.sleep
+
+    async def spy_sleep(delay: float, *args: Any, **kwargs: Any) -> Any:
+        nonlocal sleep_zero_calls
+        if delay == 0:
+            sleep_zero_calls += 1
+        return await real_sleep(delay, *args, **kwargs)
+
+    monkeypatch.setattr("app.services.mcp_search.collect.time.monotonic", fake_monotonic)
+    monkeypatch.setattr("app.services.mcp_search.collect.asyncio.sleep", spy_sleep)
+
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    for i in range(4):
+        await queue.put({"type": "result", "indexer_id": "alpha", "data": {"Title": f"T{i}", "Seeders": i}})
+    await queue.put({"type": "indexer_complete", "indexer_id": "alpha"})
+
+    settings = Settings(JACKETT_API_URL=TEST_JACKETT_URL, API_KEY=TEST_API_KEY)
+    collected, _, _, _ = await collect_module.collect_queue_results(
+        queue,
+        ["alpha"],
+        deduplicator=None,
+        deadline_seconds=5.0,
+        settings=settings,
+        yield_slice_seconds=0.005,
+    )
+    assert len(collected) == 4
+    assert sleep_zero_calls >= 3
+
+
+@pytest.mark.asyncio
+async def test_mcp_list_indexers_generation_cache_and_invalidation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.api.routes import IndexerStatusItem
+    from app.services.cache import indexers as cache_indexers
+    from app.services.mcp_search import indexers_cache as mcp_indexers_cache
+    from app.services.mcp_search.inspect import mcp_list_indexers
+
+    settings = Settings(JACKETT_API_URL=TEST_JACKETT_URL, API_KEY=TEST_API_KEY)
+    cb = CircuitBreaker(settings=settings)
+    sample_indexers: list[Any] = [
+        {"id": "alpha", "site_link": "https://alpha.example/", "categories": ["Movies"], "description": "ok"},
+        {"id": "beta", "site_link": f"{TEST_JACKETT_URL}/secret", "categories": ["TV"], "description": TEST_API_KEY},
+    ]
+    cache_indexers.set_detailed_configured_indexers_in_cache(sample_indexers, settings=settings)
+
+    sanitize_calls = 0
+    validate_calls = 0
+    real_sanitize = mcp_inspect_module._sanitize_indexer_item
+    real_validate = IndexerStatusItem.model_validate
+
+    def spy_sanitize(raw: Any, cur: Settings) -> dict[str, Any]:
+        nonlocal sanitize_calls
+        sanitize_calls += 1
+        return real_sanitize(raw, cur)
+
+    def spy_validate(obj: Any, *args: Any, **kwargs: Any) -> IndexerStatusItem:
+        nonlocal validate_calls
+        validate_calls += 1
+        return real_validate(obj, *args, **kwargs)
+
+    monkeypatch.setattr(mcp_inspect_module, "_sanitize_indexer_item", spy_sanitize)
+    monkeypatch.setattr("app.services.mcp_search.indexers_cache.IndexerStatusItem.model_validate", spy_validate)
+
+    # 1. Warm cache: repeated calls reuse snapshot (sanitize/validate run once per indexer)
+    out1 = await mcp_list_indexers(settings=settings, circuit_breaker=cb)
+    out2 = await mcp_list_indexers(settings=settings, circuit_breaker=cb)
+    assert out1.total == 2
+    assert out2 == out1
+    assert out1.indexers is not out2.indexers
+    assert sanitize_calls == 2
+    assert validate_calls == 2
+
+    # 2. Circuit breaker generation change invalidates snapshot but reuses base items
+    cb.record_failure("alpha")
+    out3 = await mcp_list_indexers(settings=settings, circuit_breaker=cb)
+    assert out3.indexers[0].consecutive_failures == 1
+    assert sanitize_calls == 2
+    assert validate_calls == 2
+
+    # 3. Open circuit breaker bypasses snapshot for live cooldown_remaining_s while reusing base items
+    fake_now = 200.0
+    monkeypatch.setattr("app.services.resilience.time.monotonic", lambda: fake_now)
+    for _ in range(settings.CIRCUIT_BREAKER_FAILURE_THRESHOLD):
+        cb.record_failure("alpha")
+    open1 = await mcp_list_indexers(settings=settings, circuit_breaker=cb)
+    fake_now += 10.0
+    open2 = await mcp_list_indexers(settings=settings, circuit_breaker=cb)
+    assert open1.indexers[0].circuit_state == "open"
+    assert open2.indexers[0].cooldown_remaining_s < open1.indexers[0].cooldown_remaining_s
+    assert sanitize_calls == 2
+
+    # 4. Settings redaction change invalidates base & snapshot cache
+    alt_settings = Settings(JACKETT_API_URL=TEST_JACKETT_URL, API_KEY="rotated-key")
+    await mcp_list_indexers(settings=alt_settings, circuit_breaker=cb)
+    assert sanitize_calls == 4
+
+    # 5. Catalog cache refresh (cache_generation bump) invalidates base & snapshot cache
+    cache_indexers.set_detailed_configured_indexers_in_cache(sample_indexers, settings=settings)
+    await mcp_list_indexers(settings=settings, circuit_breaker=cb)
+    assert sanitize_calls == 6
+
+    # 6. Monkeypatched loader bypasses derived cache safely
+    async def patched_loader(*, refresh: bool = False, settings: Settings | None = None) -> list[Any]:
+        return [{"id": "patched", "site_link": "https://patched.example/", "categories": ["Movies"]}]
+
+    monkeypatch.setattr(mcp_inspect_module, "load_detailed_indexers", patched_loader)
+    patched_out = await mcp_list_indexers(settings=settings, circuit_breaker=cb)
+    assert [i.id for i in patched_out.indexers] == ["patched"]
+    assert sanitize_calls == 7
+
+    # 7. reset_mcp_inspect_state clears derived caches
+    mcp_inspect_module.reset_mcp_inspect_state()
+    assert mcp_indexers_cache._cached_mcp_base_indexers is None
+    assert mcp_indexers_cache._cached_mcp_indexers_snapshot is None
+
+
+def test_min_heap_cache_pruning_lru_touches_overwrites_variable_ttls_and_compaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services import mcp_serializer as serializer_module
+    from app.services.cache import negative as negative_cache_module
+    from app.services.cache import search as search_cache_module
+    from app.services.cache import state as cache_state_module
+    from app.services.mcp_search.schemas import McpInspectOutput
+
+    # 1. Inspect token store: LRU touch + expiry + high-churn tombstone compaction
+    tok_settings = Settings(
+        JACKETT_API_URL=TEST_JACKETT_URL,
+        API_KEY=TEST_API_KEY,
+        MCP_INSPECT_TOKEN_TTL_SECONDS=10.0,
+        MCP_INSPECT_TOKEN_MAX_ENTRIES=4,
+    )
+    t_old = issue_inspect_token(f"{TEST_JACKETT_URL}/dl/idx/?id=old", settings=tok_settings, now=100.0)
+    t_new = issue_inspect_token(f"{TEST_JACKETT_URL}/dl/idx/?id=new", settings=tok_settings, now=105.0)
+    assert t_old is not None
+    assert t_new is not None
+    # Touch t_old via resolve (moves t_old behind t_new in OrderedDict)
+    assert serializer_module.resolve_inspect_token(t_old, now=106.0) is not None
+    # At t=111.0, t_old is expired even though it is at the back of the OrderedDict
+    issue_inspect_token(f"{TEST_JACKETT_URL}/dl/idx/?id=trigger", settings=tok_settings, now=111.0)
+    assert t_old not in serializer_module._inspect_token_store
+    assert t_new in serializer_module._inspect_token_store
+
+    # High churn triggers tombstone compaction (heap bounded <= max_entries)
+    for i in range(80):
+        issue_inspect_token(f"{TEST_JACKETT_URL}/dl/idx/?id=churn{i}", settings=tok_settings, now=112.0 + i * 0.01)
+    assert len(serializer_module._inspect_token_store) == 4
+    assert len(serializer_module._inspect_token_expiry_heap) <= 64
+
+    # 2. Search cache: overwritten key with longer TTL is NOT evicted by stale heap entry + direct .clear() safety
+    search_settings = Settings(
+        JACKETT_API_URL=TEST_JACKETT_URL,
+        API_KEY=TEST_API_KEY,
+        MCP_SEARCH_CACHE_TTL_SECONDS=60.0,
+        MCP_SEARCH_CACHE_MAX_ENTRIES=4,
+    )
+    search_cache_module.set_search_results_in_cache(
+        "k1", {"v": 1}, ttl_seconds=5.0, settings=search_settings, now=200.0
+    )
+    search_cache_module.set_search_results_in_cache(
+        "k1", {"v": 2}, ttl_seconds=50.0, settings=search_settings, now=201.0
+    )
+    search_cache_module.set_search_results_in_cache(
+        "k2", {"v": 3}, ttl_seconds=50.0, settings=search_settings, now=206.0
+    )
+    assert search_cache_module.get_search_results_from_cache("k1", settings=search_settings, now=206.0) == {"v": 2}
+    cache_state_module.search_result_cache.clear()
+    search_cache_module.set_search_results_in_cache(
+        "k3", {"v": 4}, ttl_seconds=50.0, settings=search_settings, now=207.0
+    )
+    assert search_cache_module.get_search_results_from_cache("k3", settings=search_settings, now=207.0) == {"v": 4}
+
+    # 3. MCP inspect result cache: overwritten key + min-heap expiry
+    sample_out = McpInspectOutput(
+        source="magnet",
+        total_size=0,
+        total_files=0,
+        files=[],
+        extensions=[],
+        suspicious_files=[],
+        trackers=[],
+    )
+    mcp_inspect_module._set_cached_inspect_result(
+        "m1", sample_out, settings=Settings(MCP_INSPECT_CACHE_TTL_SECONDS=5.0), now=300.0
+    )
+    mcp_inspect_module._set_cached_inspect_result(
+        "m1", sample_out, settings=Settings(MCP_INSPECT_CACHE_TTL_SECONDS=50.0), now=301.0
+    )
+    mcp_inspect_module._set_cached_inspect_result(
+        "m2", sample_out, settings=Settings(MCP_INSPECT_CACHE_TTL_SECONDS=50.0), now=306.0
+    )
+    assert (
+        mcp_inspect_module._get_cached_inspect_result(
+            "m1", settings=Settings(MCP_INSPECT_CACHE_TTL_SECONDS=50.0), now=306.0
+        )
+        is not None
+    )
+
+    # 4. Negative caches: variable TTLs, overwrite, and compaction
+    neg_now = 400.0
+    monkeypatch.setattr("app.services.cache.negative.time.monotonic", lambda: neg_now)
+    neg_settings = Settings(NEGATIVE_CACHE_MAX_ENTRIES=4, TORZNAB_UNSUPPORTED_CACHE_TTL_SECONDS=30.0)
+    negative_cache_module.record_torznab_unsupported_in_cache(
+        "idx", "movie", (), ttl_seconds=5.0, settings=neg_settings
+    )
+    negative_cache_module.record_torznab_unsupported_in_cache(
+        "idx", "movie", (), ttl_seconds=50.0, settings=neg_settings
+    )
+    neg_now = 406.0
+    negative_cache_module.record_torznab_unsupported_in_cache(
+        "idx2", "movie", (), ttl_seconds=50.0, settings=neg_settings
+    )
+    assert negative_cache_module.is_torznab_query_unsupported_in_cache("idx", "movie", ()) is True
+    for i in range(70):
+        negative_cache_module.record_browse_backend_unsupported_in_cache(
+            f"b{i}", "api", (), ttl_seconds=50.0, settings=neg_settings
+        )
+    assert len(cache_state_module.browse_negative_cache) == 4
+    assert len(cache_state_module.browse_negative_expiry_heap) <= 64

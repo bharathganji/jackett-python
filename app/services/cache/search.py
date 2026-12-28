@@ -1,4 +1,5 @@
 import hashlib
+import heapq
 import json
 import logging
 import time
@@ -70,11 +71,22 @@ def build_search_cache_key(
 
 
 def _prune_search_cache_locked(now: float, max_entries: int) -> None:
-    expired_keys = [k for k, (_, exp) in state.search_result_cache.items() if now >= exp]
-    for k in expired_keys:
-        state.search_result_cache.pop(k, None)
+    if not state.search_result_cache:
+        state.search_result_expiry_heap.clear()
+        return
+
+    while state.search_result_expiry_heap and state.search_result_expiry_heap[0][0] <= now:
+        _, key = heapq.heappop(state.search_result_expiry_heap)
+        entry = state.search_result_cache.get(key)
+        if entry is not None and entry[1] <= now:
+            state.search_result_cache.pop(key, None)
+
     while len(state.search_result_cache) > max_entries:
         state.search_result_cache.popitem(last=False)
+
+    if len(state.search_result_expiry_heap) > max(max_entries * 2, 64):
+        state.search_result_expiry_heap[:] = [(exp, key) for key, (_, exp) in state.search_result_cache.items()]
+        heapq.heapify(state.search_result_expiry_heap)
 
 
 def get_search_results_from_cache(
@@ -115,9 +127,11 @@ def get_search_results_from_cache(
         return None
 
     bounded_ttl = min(remaining_ttl, current.MCP_SEARCH_CACHE_TTL_SECONDS)
+    expires_at = current_time + bounded_ttl
     with state.cache_lock:
-        state.search_result_cache[cache_key] = (raw_val, current_time + bounded_ttl)
+        state.search_result_cache[cache_key] = (raw_val, expires_at)
         state.search_result_cache.move_to_end(cache_key)
+        heapq.heappush(state.search_result_expiry_heap, (expires_at, cache_key))
         _prune_search_cache_locked(current_time, current.MCP_SEARCH_CACHE_MAX_ENTRIES)
     return raw_val
 
@@ -151,9 +165,11 @@ def set_search_results_in_cache(
         return
 
     current_time = time.monotonic() if now is None else now
+    expires_at = current_time + effective_ttl
     with state.cache_lock:
-        state.search_result_cache[cache_key] = (payload, current_time + effective_ttl)
+        state.search_result_cache[cache_key] = (payload, expires_at)
         state.search_result_cache.move_to_end(cache_key)
+        heapq.heappush(state.search_result_expiry_heap, (expires_at, cache_key))
         _prune_search_cache_locked(current_time, effective_max)
 
     disk_cache = get_disk_cache(settings=current)
@@ -169,3 +185,4 @@ def clear_search_result_cache() -> None:
     """Clear all normalized MCP search results from the in-memory cache."""
     with state.cache_lock:
         state.search_result_cache.clear()
+        state.search_result_expiry_heap.clear()

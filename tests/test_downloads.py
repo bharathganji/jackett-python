@@ -2237,3 +2237,172 @@ def test_qbittorrent_batch_aborts_same_hash_candidates_on_transport_error(
     assert [r["status"] for r in data_abort["results"]] == ["failed", "failed"]
     assert data_abort["duplicates"] == 0
     assert data_abort["failed"] == 2
+
+
+@pytest.mark.asyncio
+async def test_inspect_jackett_torrent_ttl_cache_lru_mutation_isolation_and_error_non_caching(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.torrent_proxy import inspect as inspect_module
+    from app.services.torrent_proxy import inspect_cache as inspect_cache_module
+    from app.services.torrent_proxy.validation import TorrentFetchResult
+
+    fake_now = 100.0
+    monkeypatch.setattr("app.services.torrent_proxy.inspect_cache.time.monotonic", lambda: fake_now)
+
+    settings = Settings(
+        JACKETT_API_URL=TEST_JACKETT_URL,
+        API_KEY="test-api-key",
+        TORRENT_INSPECT_CACHE_TTL_SECONDS=60.0,
+        TORRENT_INSPECT_CACHE_MAX_ENTRIES=2,
+    )
+
+    with pytest.raises(TorrentUrlValidationError):
+        await inspect_module.inspect_jackett_torrent("https://evil.example/dl/bad", settings=settings)
+
+    fetch_calls: list[str] = []
+    fail_once = True
+
+    async def fake_fetch(
+        url: str,
+        *,
+        settings: Settings | None = None,
+        http_client: Any = None,
+        validate_bencode: bool = True,
+    ) -> TorrentFetchResult:
+        nonlocal fail_once
+        fetch_calls.append(url)
+        if "id=err" in url and fail_once:
+            fail_once = False
+            raise TorrentFetchError("upstream error")
+        return TorrentFetchResult(torrent_bytes=SAMPLE_TORRENT_BYTES)
+
+    monkeypatch.setattr(inspect_module, "fetch_jackett_torrent", fake_fetch)
+
+    url1 = f"{TEST_JACKETT_URL}/dl/idx/?id=1&jackett_apikey=secret-token-value"
+    url2 = f"{TEST_JACKETT_URL}/dl/idx/?id=2"
+    url3 = f"{TEST_JACKETT_URL}/dl/idx/?id=3"
+    url_err = f"{TEST_JACKETT_URL}/dl/idx/?id=err"
+
+    # Sequential repeat uses cache (1 fetch instead of 2) and isolates caller mutations
+    first = await inspect_module.inspect_jackett_torrent(url1, settings=settings)
+    first["name"] = "MUTATED"
+    first["files"].append({"index": 99, "path": "evil.exe", "size": 1})
+    second = await inspect_module.inspect_jackett_torrent(url1, settings=settings)
+    assert len(fetch_calls) == 1
+    assert second["name"] != "MUTATED"
+    assert len(second["files"]) == 1
+    assert all("secret-token-value" not in key for key in inspect_cache_module._torrent_inspect_cache)
+
+    # Failed fetches are never cached
+    with pytest.raises(TorrentFetchError):
+        await inspect_module.inspect_jackett_torrent(url_err, settings=settings)
+    await inspect_module.inspect_jackett_torrent(url_err, settings=settings)
+    assert len(fetch_calls) == 3
+
+    # LRU eviction (max_entries=2): touch url1, insert url2 -> url_err evicted; insert url3 -> url2 evicted
+    await inspect_module.inspect_jackett_torrent(url1, settings=settings)
+    await inspect_module.inspect_jackett_torrent(url2, settings=settings)
+    await inspect_module.inspect_jackett_torrent(url1, settings=settings)
+    assert len(fetch_calls) == 4
+    await inspect_module.inspect_jackett_torrent(url3, settings=settings)
+    assert len(fetch_calls) == 5
+    await inspect_module.inspect_jackett_torrent(url2, settings=settings)
+    assert len(fetch_calls) == 6
+
+    # TTL expiry triggers fresh fetch
+    fake_now += 61.0
+    await inspect_module.inspect_jackett_torrent(url2, settings=settings)
+    assert len(fetch_calls) == 7
+
+    # TTL=0 or max_entries=0 disables caching cleanly
+    disabled = Settings(
+        JACKETT_API_URL=TEST_JACKETT_URL,
+        API_KEY="test-api-key",
+        TORRENT_INSPECT_CACHE_TTL_SECONDS=0.0,
+    )
+    await inspect_module.inspect_jackett_torrent(url1, settings=disabled)
+    await inspect_module.inspect_jackett_torrent(url1, settings=disabled)
+    assert len(fetch_calls) == 9
+
+
+@pytest.mark.asyncio
+async def test_inspect_jackett_torrent_single_flight_coalescing_and_shutdown_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.torrent_proxy import (
+        close_in_flight_torrent_inspects,
+        inspect_jackett_torrent,
+    )
+    from app.services.torrent_proxy import inspect as inspect_module
+    from app.services.torrent_proxy import inspect_cache as inspect_cache_module
+    from app.services.torrent_proxy.validation import TorrentFetchResult
+
+    settings = Settings(JACKETT_API_URL=TEST_JACKETT_URL, API_KEY="test-api-key")
+    started = asyncio.Event()
+    release = asyncio.Event()
+    fetch_count = 0
+
+    async def slow_fetch(
+        url: str,
+        *,
+        settings: Settings | None = None,
+        http_client: Any = None,
+        validate_bencode: bool = True,
+    ) -> TorrentFetchResult:
+        nonlocal fetch_count
+        fetch_count += 1
+        started.set()
+        await release.wait()
+        return TorrentFetchResult(torrent_bytes=SAMPLE_TORRENT_BYTES)
+
+    monkeypatch.setattr(inspect_module, "fetch_jackett_torrent", slow_fetch)
+    url = f"{TEST_JACKETT_URL}/dl/idx/?id=coalesce"
+
+    tasks = [asyncio.create_task(inspect_jackett_torrent(url, settings=settings)) for _ in range(5)]
+    await asyncio.wait_for(started.wait(), timeout=5.0)
+    await asyncio.sleep(0)
+
+    # Cancelling one waiter leaves the other 4 coalesced callers intact
+    tasks[0].cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await tasks[0]
+
+    release.set()
+    results = await asyncio.gather(*tasks[1:])
+    assert fetch_count == 1
+    assert len(results) == 4
+    assert all(res["info_hash"] == results[0]["info_hash"] for res in results)
+    assert not inspect_cache_module._in_flight_torrent_inspects
+
+    # Shutdown cleanup cancels detached in-flight tasks
+    inspect_cache_module.reset_torrent_inspect_state()
+    started2 = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def hanging_fetch(
+        url: str,
+        *,
+        settings: Settings | None = None,
+        http_client: Any = None,
+        validate_bencode: bool = True,
+    ) -> TorrentFetchResult:
+        started2.set()
+        try:
+            await asyncio.sleep(60.0)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return TorrentFetchResult(torrent_bytes=SAMPLE_TORRENT_BYTES)
+
+    monkeypatch.setattr(inspect_module, "fetch_jackett_torrent", hanging_fetch)
+    waiter = asyncio.create_task(inspect_jackett_torrent(f"{TEST_JACKETT_URL}/dl/idx/?id=hang", settings=settings))
+    await asyncio.wait_for(started2.wait(), timeout=5.0)
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert inspect_cache_module._in_flight_torrent_inspects
+
+    await close_in_flight_torrent_inspects()
+    assert cancelled.is_set()
+    assert not inspect_cache_module._in_flight_torrent_inspects

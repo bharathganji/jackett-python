@@ -11,11 +11,16 @@ from app.services.bencode import TorrentInspectFileEntry, parse_torrent_for_insp
 from app.services.cpu_pool import run_in_cpu_pool_with_fallback
 from app.services.download_helpers import extract_magnet_infohash
 from app.services.torrent_proxy.fetch import fetch_jackett_torrent
+from app.services.torrent_proxy.inspect_cache import (
+    make_torrent_inspect_cache_key,
+    run_single_flight_torrent_inspect,
+)
 from app.services.torrent_proxy.validation import (
     _CONTROL_CHARS_RE,
     MAX_INSPECT_FILES,
     SUSPICIOUS_EXTENSIONS,
     TorrentFetchError,
+    validate_jackett_torrent_url,
 )
 
 
@@ -264,18 +269,24 @@ async def inspect_jackett_torrent(
     settings: Settings | None = None,
     http_client: httpx.AsyncClient | None = None,
 ) -> dict[str, Any]:
-    """Fetch a Jackett .torrent (or magnet redirect) and validate/inspect it in a single offloaded pass."""
+    """Fetch a Jackett .torrent (or magnet redirect) and validate/inspect it with TTL caching and coalescing."""
     current = settings or get_settings()
-    fetched = await fetch_jackett_torrent(
-        url,
-        settings=current,
-        http_client=http_client,
-        validate_bencode=False,
-    )
-    if fetched.magnet_uri is not None:
-        return inspect_magnet_uri(fetched.magnet_uri)
-    assert fetched.torrent_bytes is not None
-    payload = fetched.torrent_bytes
-    if current.TORZNAB_XML_PARSE_WORKERS > 0 and len(payload) >= current.TORRENT_BENCODE_PROCESS_POOL_MIN_BYTES:
-        return await run_in_cpu_pool_with_fallback(inspect_torrent_bytes, payload, settings=current)
-    return await asyncio.to_thread(inspect_torrent_bytes, payload)
+    validated_url = validate_jackett_torrent_url(url, current.JACKETT_API_URL)
+    cache_key = make_torrent_inspect_cache_key(validated_url)
+
+    async def _fetch_and_inspect() -> dict[str, Any]:
+        fetched = await fetch_jackett_torrent(
+            validated_url,
+            settings=current,
+            http_client=http_client,
+            validate_bencode=False,
+        )
+        if fetched.magnet_uri is not None:
+            return inspect_magnet_uri(fetched.magnet_uri)
+        assert fetched.torrent_bytes is not None
+        payload = fetched.torrent_bytes
+        if current.TORZNAB_XML_PARSE_WORKERS > 0 and len(payload) >= current.TORRENT_BENCODE_PROCESS_POOL_MIN_BYTES:
+            return await run_in_cpu_pool_with_fallback(inspect_torrent_bytes, payload, settings=current)
+        return await asyncio.to_thread(inspect_torrent_bytes, payload)
+
+    return await run_single_flight_torrent_inspect(cache_key, _fetch_and_inspect, settings=current)

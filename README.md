@@ -96,6 +96,8 @@ Optional tuning environment variables (with defaults):
 | `DOWNLOAD_BATCH_DEADLINE_SECONDS` | `60.0` | Total monotonic deadline for a `POST /downloads/send` batch |
 | `TORRENT_PROXY_TIMEOUT_SECONDS` | `15.0` | Total monotonic timeout for proxied Jackett `.torrent` fetches |
 | `TORRENT_PROXY_MAX_BYTES` | `10485760` | Maximum allowed `.torrent` payload size in bytes (10 MiB) |
+| `TORRENT_INSPECT_CACHE_TTL_SECONDS` | `300.0` | In-memory TTL in seconds for cached torrent inspection metadata (`0` disables caching) |
+| `TORRENT_INSPECT_CACHE_MAX_ENTRIES` | `256` | Maximum number of cached torrent inspection entries (`0` disables caching) |
 | `GZIP_ENABLED` | `true` | Enable selective ASGI gzip compression for eligible JSON/text responses |
 | `GZIP_MIN_BYTES` | `500` | Minimum uncompressed response body size in bytes before applying gzip |
 | `GZIP_COMPRESS_LEVEL` | `5` | Standard library gzip compression level (`1`–`9`) |

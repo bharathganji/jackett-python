@@ -120,9 +120,10 @@ async def _apply_full_sync_snapshot(
 def _build_delta_sync_updates(
     existing_raw: dict[str, dict[str, Any]],
     raw_torrents: dict[str, Any],
-) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], list[str], bool]:
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, bytes], list[str], bool]:
     merged_raw: dict[str, dict[str, Any]] = {}
     normalized_updates: dict[str, dict[str, Any]] = {}
+    fragment_updates: dict[str, bytes] = {}
     dropped_hashes: list[str] = []
     changed = False
     for torrent_hash, patch in raw_torrents.items():
@@ -136,24 +137,26 @@ def _build_delta_sync_updates(
         normalized = normalize_qb_torrent(merged)
         if normalized is not None:
             normalized_updates[torrent_hash] = normalized
+            fragment_updates[torrent_hash] = encode_torrent_fragment_json(normalized)
         else:
             dropped_hashes.append(torrent_hash)
         changed = True
-    return merged_raw, normalized_updates, dropped_hashes, changed
+    return merged_raw, normalized_updates, fragment_updates, dropped_hashes, changed
 
 
 def _commit_delta_sync_updates(
     state: QbSessionState,
     merged_raw: dict[str, dict[str, Any]],
     normalized_updates: dict[str, dict[str, Any]],
+    fragment_updates: dict[str, bytes],
     dropped_hashes: list[str],
 ) -> None:
     if merged_raw:
         state.sync_raw_torrents.update(merged_raw)
     if normalized_updates:
         state.sync_normalized_torrents.update(normalized_updates)
-        for torrent_hash, normalized in normalized_updates.items():
-            state.sync_torrent_json_fragments[torrent_hash] = encode_torrent_fragment_json(normalized)
+    if fragment_updates:
+        state.sync_torrent_json_fragments.update(fragment_updates)
     for dropped_hash in dropped_hashes:
         state.sync_normalized_torrents.pop(dropped_hash, None)
         state.sync_torrent_json_fragments.pop(dropped_hash, None)
@@ -171,17 +174,17 @@ async def _merge_delta_torrents(
             for torrent_hash in raw_torrents
             if (existing := state.sync_raw_torrents.get(torrent_hash)) is not None
         }
-        merged_raw, normalized_updates, dropped_hashes, changed = await asyncio.to_thread(
+        merged_raw, normalized_updates, fragment_updates, dropped_hashes, changed = await asyncio.to_thread(
             _build_delta_sync_updates,
             existing_snapshot,
             raw_torrents,
         )
     else:
-        merged_raw, normalized_updates, dropped_hashes, changed = _build_delta_sync_updates(
+        merged_raw, normalized_updates, fragment_updates, dropped_hashes, changed = _build_delta_sync_updates(
             state.sync_raw_torrents,
             raw_torrents,
         )
-    _commit_delta_sync_updates(state, merged_raw, normalized_updates, dropped_hashes)
+    _commit_delta_sync_updates(state, merged_raw, normalized_updates, fragment_updates, dropped_hashes)
     return changed
 
 

@@ -24,6 +24,7 @@ from app.services.jackett_client import (
 from app.services.mcp_search.inspect import reset_mcp_inspect_state
 from app.services.mcp_search.search import reset_in_flight_searches
 from app.services.mcp_serializer import reset_inspect_token_store
+from app.services.torrent_proxy import reset_torrent_inspect_state
 
 TEST_APP_AUTH_TOKEN = "test-app-auth-token"
 TEST_API_KEY = "test-jackett-api-key"
@@ -209,6 +210,7 @@ def hermetic_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Ite
     reset_download_client_state()
     reset_inspect_token_store()
     reset_mcp_inspect_state()
+    reset_torrent_inspect_state()
     reset_in_flight_searches()
     close_cpu_pool()
 
@@ -225,5 +227,6 @@ def hermetic_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Ite
     reset_download_client_state()
     reset_inspect_token_store()
     reset_mcp_inspect_state()
+    reset_torrent_inspect_state()
     reset_in_flight_searches()
     close_cpu_pool()

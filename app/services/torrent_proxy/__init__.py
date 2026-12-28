@@ -4,6 +4,10 @@ from app.services.torrent_proxy.inspect import (
     inspect_magnet_uri,
     inspect_torrent_bytes,
 )
+from app.services.torrent_proxy.inspect_cache import (
+    close_in_flight_torrent_inspects,
+    reset_torrent_inspect_state,
+)
 from app.services.torrent_proxy.stream import (
     ManagedTorrentStream,
     open_jackett_torrent_stream,
@@ -38,11 +42,13 @@ __all__ = [
     "TorrentTimeoutError",
     "TorrentTooLargeError",
     "TorrentUrlValidationError",
+    "close_in_flight_torrent_inspects",
     "fetch_jackett_torrent",
     "inspect_jackett_torrent",
     "inspect_magnet_uri",
     "inspect_torrent_bytes",
     "open_jackett_torrent_stream",
+    "reset_torrent_inspect_state",
     "sanitize_torrent_filename",
     "validate_bencoded_torrent",
     "validate_jackett_torrent_url",

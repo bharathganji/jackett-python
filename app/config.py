@@ -60,6 +60,8 @@ class Settings(BaseSettings):
     DOWNLOAD_BATCH_DEADLINE_SECONDS: float = Field(default=60.0, gt=0.0)
     TORRENT_PROXY_TIMEOUT_SECONDS: float = Field(default=15.0, gt=0.0)
     TORRENT_PROXY_MAX_BYTES: int = Field(default=10 * 1024 * 1024, ge=1)
+    TORRENT_INSPECT_CACHE_TTL_SECONDS: float = Field(default=300.0, ge=0.0)
+    TORRENT_INSPECT_CACHE_MAX_ENTRIES: int = Field(default=256, ge=0)
 
     # HTTP response compression settings
     GZIP_ENABLED: bool = True

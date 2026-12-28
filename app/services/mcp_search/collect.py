@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import time
 from typing import Any
 
 from pydantic import ValidationError
@@ -18,6 +19,15 @@ from app.services.mcp_serializer import (
 from app.services.utils import ResultDeduplicator
 
 logger = logging.getLogger(__name__)
+DEFAULT_MCP_DRAIN_SLICE_SECONDS = 0.005
+
+
+async def _maybe_yield_drain_slice(slice_started_at: float, yield_slice_seconds: float) -> float:
+    """Yield control cooperatively when synchronous queue draining reaches the time-slice budget."""
+    if yield_slice_seconds > 0.0 and (time.monotonic() - slice_started_at) >= yield_slice_seconds:
+        await asyncio.sleep(0)
+        return time.monotonic()
+    return slice_started_at
 
 
 def _decode_framed_entry(entry: Any) -> dict[str, Any] | None:
@@ -62,7 +72,7 @@ def _process_mcp_queue_item(
     item: dict[str, Any],
     *,
     deduplicator: ResultDeduplicator | None,
-    collected: list[tuple[dict[str, Any], str | None]],
+    collected: list[tuple[dict[str, Any], str]],
     completed_indexers: set[str],
     failed_indexers: set[str],
     indexer_errors: dict[str, str],
@@ -74,14 +84,7 @@ def _process_mcp_queue_item(
         for raw_entry in _extract_raw_dicts_from_queue_item(item):
             if deduplicator is not None and deduplicator.is_duplicate(raw_entry):
                 continue
-            serialized = serialize_mcp_result(
-                raw_entry,
-                indexer_id=indexer_id,
-                settings=settings,
-                include_inspect_token=False,
-            )
-            dl_url = extract_candidate_dl_url(raw_entry)
-            collected.append((serialized, dl_url))
+            collected.append((raw_entry, indexer_id))
         return
 
     if item_type == "indexer_complete":
@@ -100,14 +103,16 @@ async def collect_queue_results(
     deduplicator: ResultDeduplicator | None,
     deadline_seconds: float,
     settings: Settings,
-) -> tuple[list[tuple[dict[str, Any], str | None]], set[str], set[str], dict[str, str]]:
-    collected: list[tuple[dict[str, Any], str | None]] = []
+    yield_slice_seconds: float = DEFAULT_MCP_DRAIN_SLICE_SECONDS,
+) -> tuple[list[tuple[dict[str, Any], str]], set[str], set[str], dict[str, str]]:
+    collected: list[tuple[dict[str, Any], str]] = []
     completed: set[str] = set()
     failed: set[str] = set()
     indexer_errors: dict[str, str] = {}
     total_indexers = len(target_indexers)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + max(0.0, deadline_seconds)
+    slice_started_at = time.monotonic()
 
     while len(completed) + len(failed) < total_indexers:
         remaining = deadline - loop.time()
@@ -126,6 +131,7 @@ async def collect_queue_results(
             indexer_errors=indexer_errors,
             settings=settings,
         )
+        slice_started_at = await _maybe_yield_drain_slice(slice_started_at, yield_slice_seconds)
 
     for idx_id in target_indexers:
         if idx_id not in completed and idx_id not in failed:
@@ -136,22 +142,29 @@ async def collect_queue_results(
 
 
 def finalize_top_results(
-    collected: list[tuple[dict[str, Any], str | None]],
+    collected: list[tuple[dict[str, Any], str]],
     settings: Settings,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Sort, slice to MCP_SEARCH_MAX_LIMIT, validate items, and defer inspect_token minting."""
+    """Sort raw candidates, slice to MCP_SEARCH_MAX_LIMIT, serialize, validate, and mint inspect tokens."""
     collected.sort(key=lambda pair: _sort_key_for_result(pair[0]))
     top_entries = collected[: settings.MCP_SEARCH_MAX_LIMIT]
     validated_items: list[dict[str, Any]] = []
     skipped_count = 0
 
-    for item_dict, dl_url in top_entries:
+    for raw_entry, indexer_id in top_entries:
+        item_dict = serialize_mcp_result(
+            raw_entry,
+            indexer_id=indexer_id,
+            settings=settings,
+            include_inspect_token=False,
+        )
         try:
             McpSearchResultItem.model_validate(item_dict)
         except ValidationError as exc:
             skipped_count += 1
             logger.warning("Skipping malformed MCP search result (%s)", type(exc).__name__)
             continue
+        dl_url = extract_candidate_dl_url(raw_entry)
         if dl_url is not None:
             token = issue_inspect_token(dl_url, settings=settings)
             if token is not None:

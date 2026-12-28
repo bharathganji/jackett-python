@@ -74,6 +74,7 @@ from app.services.mcp_search import (
 )
 from app.services.mcp_serializer import reset_inspect_token_store
 from app.services.resilience import CircuitBreaker, circuit_breaker, get_indexer_semaphore
+from app.services.torrent_proxy import close_in_flight_torrent_inspects, reset_torrent_inspect_state
 
 __all__ = [
     "AUTHENTICATION_ERROR",
@@ -168,6 +169,7 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
     finally:
         await close_in_flight_searches()
         await close_in_flight_inspects()
+        await close_in_flight_torrent_inspects()
         await close_auth_tasks()
         await asyncio.to_thread(close_torznab_xml_pool)
         await close_download_http_client()
@@ -175,6 +177,7 @@ async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
         await asyncio.to_thread(close_cache)
         reset_inspect_token_store()
         reset_mcp_inspect_state()
+        reset_torrent_inspect_state()
         reset_indexer_test_locks()
 
 
