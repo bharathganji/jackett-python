@@ -10,9 +10,11 @@ from app.config import Settings
 from app.services.download_clients.http import close_download_http_client, init_download_http_client
 from app.services.http_client import (
     close_http_client,
+    format_pool_diagnostics,
     init_http_client,
     install_pool_orphan_guard,
 )
+from app.services.http_pool_guard import _prune_orphaned_connections
 from app.services.jackett_client.pool import _is_retryable_exception
 from app.services.jackett_client.retry import _run_indexer_fetch_with_retries
 from app.services.jackett_client.stream import _classify_stream_error, stream_jackett_results_for_indexer
@@ -302,8 +304,6 @@ def test_orphan_guard_logs_warning_when_transport_or_pool_attributes_missing(
 ) -> None:
     from types import SimpleNamespace
 
-    from app.services.http_client import _prune_orphaned_connecting_connections
-
     with caplog.at_level("WARNING", logger="app.services.http_client"):
         # 1. Client with MockTransport (no _pool attribute)
         mock_client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _req: httpx.Response(200)))
@@ -325,7 +325,276 @@ def test_orphan_guard_logs_warning_when_transport_or_pool_attributes_missing(
             for rec in caplog.records
         )
 
-        # 3. Direct call to _prune_orphaned_connecting_connections with incompatible pool
+        # 3. Direct call to _prune_orphaned_connections with incompatible pool
         caplog.clear()
-        assert _prune_orphaned_connecting_connections(SimpleNamespace()) == 0
+        assert _prune_orphaned_connections(SimpleNamespace()) == []
         assert any("Unable to prune orphaned httpcore connections" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_orphan_guard_recovers_new_state_cancellation_leak_and_closes_socket(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """
+    Reproduces the httpcore==1.0.9 NEW-state cancellation leak against a real local TCP server:
+    cancelling a request task right after _connect() returns leaves AsyncHTTP11Connection in NEW
+    state before AsyncHTTP11Connection.handle_async_request() enters its cleanup try/except block.
+    Verifies install_pool_orphan_guard() recovers the pool slot, closes the server-side socket,
+    and logs a redacted warning without URLs or hostnames.
+    """
+    first_conn_eof = asyncio.Event()
+    connection_index = 0
+
+    async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal connection_index
+        conn_num = connection_index
+        connection_index += 1
+        try:
+            data = await reader.read(4096)
+            if conn_num == 0:
+                if data == b"":
+                    first_conn_eof.set()
+                return
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            await writer.drain()
+        except Exception:  # noqa: BLE001
+            if conn_num == 0:
+                first_conn_eof.set()
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(_handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    url = f"http://127.0.0.1:{port}/api?apikey=super-secret-key"
+
+    try:
+        limits = httpx.Limits(max_connections=1, max_keepalive_connections=1)
+        async with install_pool_orphan_guard(httpx.AsyncClient(limits=limits)) as client:
+            pool: Any = getattr(getattr(client, "_transport", None), "_pool", None)
+            assert pool is not None
+
+            orig_create_connection = pool.create_connection
+            injected = False
+
+            def _wrapped_create_connection(origin: Any) -> Any:
+                nonlocal injected
+                conn = orig_create_connection(origin)
+                if not injected:
+                    injected = True
+                    orig_connect = conn._connect
+
+                    async def _connect_and_cancel(request: Any) -> Any:
+                        stream = await orig_connect(request)
+                        current = asyncio.current_task()
+                        assert current is not None
+                        # Cancel right as _connect returns so AsyncHTTPConnection assigns
+                        # AsyncHTTP11Connection in NEW state and then hits the cancellation
+                        # checkpoint in AsyncHTTP11Connection._state_lock before try/except.
+                        current.cancel()
+                        return stream
+
+                    conn._connect = _connect_and_cancel
+                return conn
+
+            pool.create_connection = _wrapped_create_connection
+
+            with caplog.at_level("WARNING", logger="app.services.http_client"):
+                task = asyncio.create_task(client.get(url, timeout=1.0))
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+            # Pruned connection must be evicted from pool and logged with redacted NEW state.
+            assert pool._connections == []
+            prune_logs = [rec.message for rec in caplog.records if "Pruned" in rec.message]
+            assert any("NEW=1" in msg for msg in prune_logs), f"Expected NEW=1 in logs: {prune_logs}"
+            for msg in prune_logs:
+                assert "127.0.0.1" not in msg
+                assert "http://" not in msg
+                assert "super-secret-key" not in msg
+
+            # Underlying TCP socket must be closed by httpcore._close_connections(closing).
+            await asyncio.wait_for(first_conn_eof.wait(), timeout=2.0)
+
+            # Subsequent request must succeed using the recovered pool slot (no PoolTimeout).
+            resp = await client.get(url, timeout=1.0)
+            assert resp.status_code == 200
+            assert resp.text == "ok"
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+def test_orphan_guard_prunes_unowned_non_idle_connections_and_respects_http2(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from types import SimpleNamespace
+
+    class _FakeConn:
+        def __init__(self, info_str: str, *, idle: bool = False, closed: bool = False, http2: bool = False) -> None:
+            self._info_str = info_str
+            self._idle = idle
+            self._closed = closed
+            self._http2 = http2
+
+        def info(self) -> str:
+            return self._info_str
+
+        def is_idle(self) -> bool:
+            return self._idle
+
+        def is_closed(self) -> bool:
+            return self._closed
+
+    orphan_connecting = _FakeConn("CONNECTING")
+    orphan_new = _FakeConn("'https://jackett.internal:9117', HTTP/1.1, NEW, Request Count: 0")
+    orphan_active = _FakeConn("'https://jackett.internal:9117', HTTP/1.1, ACTIVE, Request Count: 1")
+    owned_active = _FakeConn("'https://jackett.internal:9117', HTTP/1.1, ACTIVE, Request Count: 2")
+    idle_keepalive = _FakeConn("'https://jackett.internal:9117', HTTP/1.1, IDLE, Request Count: 3", idle=True)
+    closed_conn = _FakeConn("'https://jackett.internal:9117', HTTP/1.1, CLOSED, Request Count: 1", closed=True)
+
+    expired_conn = _FakeConn("'https://jackett.internal:9117', HTTP/1.1, IDLE, Request Count: 4", idle=True)
+
+    fake_pool: Any = SimpleNamespace(
+        _http2=False,
+        _connections=[
+            orphan_connecting,
+            orphan_new,
+            orphan_active,
+            owned_active,
+            idle_keepalive,
+            closed_conn,
+        ],
+        _requests=[SimpleNamespace(connection=owned_active, is_queued=lambda: False)],
+        _assign_requests_to_connections=lambda: [expired_conn],
+    )
+    fake_client: Any = SimpleNamespace(_transport=SimpleNamespace(_pool=fake_pool), _mounts={})
+    install_pool_orphan_guard(fake_client)
+
+    with caplog.at_level("WARNING", logger="app.services.http_client"):
+        closing = fake_pool._assign_requests_to_connections()
+
+    # Pruned orphans are removed from _connections and appended to closing_connections.
+    assert fake_pool._connections == [owned_active, idle_keepalive, closed_conn]
+    assert closing == [expired_conn, orphan_connecting, orphan_new, orphan_active]
+
+    prune_logs = [rec.message for rec in caplog.records if "Pruned" in rec.message]
+    assert len(prune_logs) == 1
+    assert "Pruned 3 orphaned httpcore connection(s)" in prune_logs[0]
+    assert "ACTIVE=1,CONNECTING=1,NEW=1" in prune_logs[0]
+    assert "jackett.internal" not in prune_logs[0]
+    assert "https://" not in prune_logs[0]
+
+    # HTTP/2 multiplexing pools are skipped safely.
+    h2_orphan = _FakeConn("'https://jackett.internal:9117', HTTP/2, ACTIVE, Request Count: 1", http2=True)
+    h2_pool: Any = SimpleNamespace(_http2=True, _connections=[h2_orphan], _requests=[])
+    assert _prune_orphaned_connections(h2_pool) == []
+    assert h2_pool._connections == [h2_orphan]
+
+
+@pytest.mark.asyncio
+async def test_format_pool_diagnostics_and_pool_timeout_logs_are_redacted(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from types import SimpleNamespace
+
+    from app.services.jackett_client.probe import test_jackett_indexer
+
+    class _FakeConn:
+        def __init__(self, info_str: str | None, *, idle: bool = False, closed: bool = False) -> None:
+            self._info_str = info_str
+            self._idle = idle
+            self._closed = closed
+
+        def info(self) -> Any:
+            return self._info_str
+
+        def is_idle(self) -> bool:
+            return self._idle
+
+        def is_closed(self) -> bool:
+            return self._closed
+
+    fake_pool = SimpleNamespace(
+        _max_connections=4,
+        _connections=[
+            _FakeConn("CONNECTING"),
+            _FakeConn("'https://secret-host.local:9117', HTTP/1.1, NEW, Request Count: 0"),
+            _FakeConn("'https://secret-host.local:9117', HTTP/1.1, ACTIVE, Request Count: 2"),
+            _FakeConn(None, idle=True),
+            _FakeConn(None, closed=True),
+            _FakeConn("unrecognized-host.local"),
+        ],
+        _requests=[
+            SimpleNamespace(is_queued=lambda: False),
+            SimpleNamespace(is_queued=lambda: True),
+            SimpleNamespace(is_queued=lambda: True),
+        ],
+    )
+    fake_client: Any = SimpleNamespace(_transport=SimpleNamespace(_pool=fake_pool), _mounts={})
+
+    diag = format_pool_diagnostics(fake_client)
+    assert "connections=6/4" in diag
+    assert "requests=1 active/2 queued" in diag
+    assert "ACTIVE=1" in diag
+    assert "CLOSED=1" in diag
+    assert "CONNECTING=1" in diag
+    assert "IDLE=1" in diag
+    assert "NEW=1" in diag
+    assert "UNKNOWN=1" in diag
+    assert "secret-host.local" not in diag
+    assert "unrecognized-host.local" not in diag
+    assert "https://" not in diag
+    assert "9117" not in diag
+
+    # None / mock transport / empty pool / unbounded pool fallbacks
+    assert format_pool_diagnostics(None) == "pool=unavailable"
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _req: httpx.Response(200)))
+    assert format_pool_diagnostics(mock_client) == "pool=unavailable"
+    empty_pool = SimpleNamespace(_max_connections=10**12, _connections=[], _requests=[])
+    assert (
+        format_pool_diagnostics(SimpleNamespace(_transport=SimpleNamespace(_pool=empty_pool), _mounts={}))  # type: ignore[arg-type]
+        == "connections=0 requests=0 active/0 queued states=none"
+    )
+    bad_pool = SimpleNamespace(_connections="not-a-list", _requests=None)
+    assert (
+        format_pool_diagnostics(SimpleNamespace(_transport=SimpleNamespace(_pool=bad_pool), _mounts={}))  # type: ignore[arg-type]
+        == "pool=unavailable"
+    )
+
+    # Stream PoolTimeout warning includes redacted pool diagnostics and omits secrets/URLs.
+    with caplog.at_level("WARNING", logger="app.services.jackett_client.stream"):
+        _classify_stream_error(
+            httpx.PoolTimeout("pool saturated"),
+            "knaben",
+            api_key="top-secret-apikey",
+            base_url="https://secret-host.local:9117",
+            client=fake_client,
+        )
+    stream_logs = [rec.message for rec in caplog.records if "HTTP connection pool timeout" in rec.message]
+    assert len(stream_logs) == 1
+    assert "connections=6/4" in stream_logs[0]
+    assert "NEW=1" in stream_logs[0]
+    assert "secret-host.local" not in stream_logs[0]
+    assert "top-secret-apikey" not in stream_logs[0]
+
+    # Probe PoolTimeout warning includes redacted pool diagnostics and omits secrets/URLs.
+    caplog.clear()
+
+    class _PoolTimeoutTransportWithPool(httpx.AsyncBaseTransport):
+        def __init__(self, pool: Any) -> None:
+            self._pool = pool
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            raise httpx.PoolTimeout("pool exhausted")
+
+    settings = Settings(JACKETT_API_URL="https://secret-host.local:9117", API_KEY="top-secret-apikey")
+    with caplog.at_level("WARNING", logger="app.services.jackett_client.probe"):
+        async with httpx.AsyncClient(transport=_PoolTimeoutTransportWithPool(fake_pool)) as probe_client:
+            res = await test_jackett_indexer("knaben", "cookie-val", client=probe_client, settings=settings)
+    assert res.should_record_circuit_failure is False
+    probe_logs = [rec.message for rec in caplog.records if "HTTP connection pool timeout" in rec.message]
+    assert len(probe_logs) == 1
+    assert "connections=6/4" in probe_logs[0]
+    assert "NEW=1" in probe_logs[0]
+    assert "secret-host.local" not in probe_logs[0]
+    assert "top-secret-apikey" not in probe_logs[0]

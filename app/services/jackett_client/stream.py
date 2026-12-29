@@ -9,7 +9,7 @@ import httpx
 from app.config import Settings, get_settings
 from app.services.auth import IndexerQueueTimeoutError, JackettAuthError
 from app.services.cpu_pool import CpuPoolExecutionError
-from app.services.http_client import is_secure_url, sanitize_error_text
+from app.services.http_client import format_pool_diagnostics, get_http_client, is_secure_url, sanitize_error_text
 from app.services.jackett_client.pool import INVALID_RESPONSE_FORMAT
 from app.services.jackett_client.search import (
     _fetch_results_from_jackett,
@@ -87,6 +87,7 @@ def _classify_stream_error(
     *,
     api_key: str,
     base_url: str,
+    client: httpx.AsyncClient | None = None,
 ) -> tuple[bool, str]:
     """
     Classify an upstream indexer exception into (should_record_circuit_failure, safe_error_message)
@@ -106,7 +107,8 @@ def _classify_stream_error(
         logger.error(f"HTTP error fetching from indexer {indexer_id!r}: status={exc.response.status_code}")
         return True, f"Upstream indexer error (HTTP {exc.response.status_code})"
     if isinstance(exc, httpx.PoolTimeout):
-        logger.warning(f"HTTP connection pool timeout fetching from indexer {indexer_id!r}")
+        pool_diag = format_pool_diagnostics(client or get_http_client())
+        logger.warning(f"HTTP connection pool timeout fetching from indexer {indexer_id!r} ({pool_diag})")
         return False, "HTTP connection pool timeout while connecting to upstream indexer"
     if isinstance(exc, httpx.TimeoutException):
         logger.warning(f"Timeout fetching from indexer {indexer_id!r}")
@@ -261,6 +263,7 @@ async def stream_jackett_results_for_indexer(
             indexer_id,
             api_key=api_key,
             base_url=base_url,
+            client=client,
         )
         if record_failure:
             active_cb.record_failure(indexer_id)
